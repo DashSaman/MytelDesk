@@ -410,7 +410,18 @@
     },
     "levelMic": "Microfone (sua voz)",
     "levelSpeaker": "Alto-falante (volume recebido)",
-    "lastCall": "Última chamada"
+    "lastCall": "Última chamada",
+    "webrtc": {
+      "autoDisabled": "A configuração automática de chamadas pelo navegador está desligada. Peça ao administrador para ativar o WebRTC neste ramal.",
+      "pendingApply": "O ramal já está configurado para chamadas pelo navegador, mas o PBX ainda não aplicou a alteração. Tente novamente em instantes.",
+      "provisionFailed": "A configuração de chamadas pelo navegador para este ramal falhou. Tente novamente; se continuar falhando, envie os detalhes abaixo ao administrador.",
+      "readyNow": "Seu ramal já está pronto para chamadas pelo navegador.",
+      "retry": "Tentar novamente",
+      "shadow": "O Desk está em modo somente leitura e não pode alterar as configurações do PBX. Peça ao administrador para ativar o WebRTC neste ramal.",
+      "sharedExtension": "Este ramal também é usado em um telefone de mesa ou em um aplicativo, por isso as chamadas pelo navegador estão desativadas nele. Peça ao administrador para separá-los.",
+      "title": "Chamadas pelo navegador indisponíveis",
+      "unknown": "Não foi possível verificar se este ramal aceita chamadas pelo navegador. Tente novamente ou fale com o administrador."
+    }
   },
   "users": {
     "title": "Todos os usuários",

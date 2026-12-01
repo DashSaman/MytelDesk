@@ -162,3 +162,35 @@ test('the softphone views never render the SIP identity (a sidecar id like 2w is
   assert.equal(occurrences(text,'{config?.extension')+occurrences(text,'{config.extension'),0,`${entry} shows display_extension, never the SIP identity`);
  }
 });
+
+// ── Locales: the nine softphone.webrtc texts in all six languages ──────────
+const WEBRTC_KEYS=['autoDisabled','pendingApply','provisionFailed','readyNow','retry','shadow','sharedExtension','title','unknown'];
+const locale=lang=>JSON.parse(fs.readFileSync(path.join(frontend,'src/i18n/locales',lang,'translation.json'),'utf8')).softphone?.webrtc;
+test('all six locales carry the nine softphone.webrtc texts as non-empty strings',()=>{
+ for(const lang of ['ar','en','es','fa','pt','uk']){
+  const webrtc=locale(lang);
+  assert.ok(webrtc,`${lang} has softphone.webrtc`);
+  assert.deepEqual(Object.keys(webrtc),WEBRTC_KEYS,`${lang} has exactly the nine keys, alphabetical`);
+  for(const key of WEBRTC_KEYS)assert.ok(typeof webrtc[key]==='string'&&webrtc[key].trim()!=='',`${lang}.${key} is a non-empty string`);
+ }
+});
+test('the English texts are the canonical ones',()=>{
+ const en=locale('en');
+ assert.equal(en.title,'Browser calls unavailable');assert.equal(en.retry,'Retry');
+});
+test('the Persian texts are pure Persian: no Latin letter or digit, no dash, no Arabic yeh, kaf or tatweel',()=>{
+ const fa=locale('fa');
+ for(const [key,value] of Object.entries(fa)){
+  assert.equal(/[A-Za-z0-9]/.test(value),false,`fa.${key} contains an ASCII letter or digit`);
+  assert.equal(/[\u2013\u2014\u064A\u0643\u0640]/.test(value),false,`fa.${key} contains a dash or an Arabic-form letter`);
+ }
+});
+test('the Persian texts keep their ZWNJ',()=>{
+ const fa=locale('fa');
+ // One test per word, so a lost joiner names the key and the word.
+ const words={autoDisabled:['راه\u200Cاندازی','وب\u200Cآر\u200Cتی\u200Cسی'],provisionFailed:['راه\u200Cاندازی'],
+  shadow:['فقط\u200Cخواندنی','وب\u200Cآر\u200Cتی\u200Cسی'],unknown:['می\u200Cکند']};
+ for(const [key,list] of Object.entries(words))for(const word of list)assert.ok(fa[key].includes(word),`fa.${key} lost a ZWNJ in "${word}"`);
+ assert.ok(fa.autoDisabled.includes('\u200C')&&fa.shadow.includes('\u200C'));
+ assert.ok(fa.unknown.includes('می\u200Cکند'));
+});

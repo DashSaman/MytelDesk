@@ -410,7 +410,18 @@
     },
     "levelMic": "Micrófono (tu voz)",
     "levelSpeaker": "Altavoz (volumen entrante)",
-    "lastCall": "Última llamada"
+    "lastCall": "Última llamada",
+    "webrtc": {
+      "autoDisabled": "La configuración automática de llamadas desde el navegador está desactivada. Pide al administrador que active WebRTC para esta extensión.",
+      "pendingApply": "La extensión ya está configurada para llamadas desde el navegador, pero la PBX aún no ha aplicado el cambio. Vuelve a intentarlo en un momento.",
+      "provisionFailed": "La configuración de llamadas desde el navegador para esta extensión falló. Vuelve a intentarlo; si sigue fallando, entrega los detalles de abajo al administrador.",
+      "readyNow": "Tu extensión ya está lista para llamadas desde el navegador.",
+      "retry": "Reintentar",
+      "shadow": "El Desk está en modo de solo lectura y no puede cambiar la configuración de la PBX. Pide al administrador que active WebRTC para esta extensión.",
+      "sharedExtension": "Esta extensión también se usa en un teléfono de escritorio o en una app, así que las llamadas desde el navegador están desactivadas. Pide al administrador que las separe.",
+      "title": "Llamadas desde el navegador no disponibles",
+      "unknown": "No se pudo comprobar si esta extensión admite llamadas desde el navegador. Vuelve a intentarlo o consulta al administrador."
+    }
   },
   "users": {
     "title": "Todos los usuarios",
