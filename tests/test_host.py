@@ -198,5 +198,30 @@ class SystemdTests(unittest.TestCase):
                 host.render_systemd(**dict(SYSTEMD_ARGS, **{key: "false"}))
 
 
+class GrantsTests(unittest.TestCase):
+    def test_schema_and_global_grants_satisfy_the_check(self):
+        for text in ("GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO `myteldesk`@`localhost`\n",
+                     "GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION\n",
+                     "GRANT SELECT ON `asterisk`.* TO `myteldesk`@`localhost`\n"
+                     "GRANT INSERT, UPDATE, DELETE ON `asterisk`.* TO `myteldesk`@`127.0.0.1`\n"):
+            with self.subTest(text=text):
+                self.assertEqual(host.missing_grants(text), [])
+
+    def test_missing_write_privileges_are_named_in_upper_case(self):
+        text = ("GRANT SELECT ON `asterisk`.* TO `opdesk`@`localhost`\n"
+                "GRANT ALL PRIVILEGES ON `myteldesk`.* TO `opdesk`@`localhost`\n"
+                "GRANT SELECT ON `asteriskcdrdb`.* TO `opdesk`@`localhost`\n")
+        # A deterministic sorted list; the installer words its message in GRANT order.
+        self.assertEqual(host.missing_grants(text), ["DELETE", "INSERT", "UPDATE"])
+
+    def test_table_level_other_schema_and_empty_output_never_count(self):
+        for text in ("GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.`sip` TO `opdesk`@`localhost`\n",
+                     "GRANT SELECT ON TABLE `asterisk`.`sip` TO `opdesk`@`localhost`\n",
+                     "1 row in set (0.00 sec)\n",
+                     ""):
+            with self.subTest(text=text):
+                self.assertEqual(host.missing_grants(text), ["DELETE", "INSERT", "SELECT", "UPDATE"])
+
+
 if __name__ == "__main__":
     unittest.main()

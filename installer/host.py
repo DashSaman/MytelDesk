@@ -116,6 +116,38 @@ def validate_public_url(url, base="/MytellDesk/"):
         raise ValueError("Public URL must be an HTTPS origin or /MytellDesk/ URL without credentials, query or fragment") from None
 
 
+GRANT_LINE = re.compile(r"^\s*grant\s+(.+?)\s+on\s+(?:table\s+|function\s+|procedure\s+)?([\w`*]+)\s*\.\s*([\w`*]+)?\s+to\s", re.I)
+DESK_GRANTS = ("SELECT", "INSERT", "UPDATE", "DELETE")
+
+
+def missing_grants(text):
+    """Which of SELECT/INSERT/UPDATE/DELETE the Desk database account lacks on asterisk.
+
+    Only GRANT lines on the whole schema (ON `asterisk`.*) and global ones (ON *.*)
+    count. Table-level grants and other schemas never do. The result is the sorted
+    upper-case list of what is missing, so [] means the account can write PBX
+    settings. Pure parsing of SHOW GRANTS output: nothing is executed.
+    """
+    granted = set()
+    for line in (text or "").replace("`", "").splitlines():
+        match = GRANT_LINE.match(line)
+        if not match:
+            continue
+        schema, table = match.group(2), match.group(3) or "*"
+        if schema == "asterisk":
+            if table != "*":
+                continue
+        elif (schema, table) != ("*", "*"):
+            continue
+        for name in match.group(1).split(","):
+            name = name.strip().upper()
+            if name in ("ALL", "ALL PRIVILEGES"):
+                granted.update(DESK_GRANTS)
+            elif name in DESK_GRANTS:
+                granted.add(name)
+    return sorted(set(DESK_GRANTS) - granted)
+
+
 def _port(value):
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
         raise ValueError("Port must be an integer from 1 to 65535")

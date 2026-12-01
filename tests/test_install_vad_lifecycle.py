@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import sys
@@ -52,6 +53,11 @@ class VadInstallLifecycle(unittest.TestCase):
         patches=[mock.patch.object(mod,'Path',side_effect=translated),mock.patch.object(mod,'ROOT',self.root),mock.patch.object(mod,'CONFIG',self.config),mock.patch.object(mod,'DATA',self.data),mock.patch.object(mod,'UNIT',self.unit),mock.patch.object(mod,'PROXY',self.proxy),mock.patch.object(mod,'AMI',self.ami),mock.patch.object(mod,'ENV',self.env),mock.patch.object(mod,'STATE',self.state_file),mock.patch.object(mod,'verify_bundle',return_value=self.manifest),mock.patch.object(mod,'root_owned'),mock.patch.object(mod,'ensure_runtime',side_effect=node),mock.patch.object(mod,'run',side_effect=command),mock.patch.object(mod,'mysql',return_value=''),mock.patch.object(mod,'root_database_password',return_value='fake'),mock.patch.object(mod,'wait_health',return_value={'status':'ok','ami_connected':True}),mock.patch.object(mod,'verify_app'),mock.patch.object(mod,'verify_proxy'),mock.patch.object(mod,'backup_database'),mock.patch.object(mod,'render_systemd',return_value='[Service]\nUser=asterisk\n'),mock.patch.object(mod,'render_apache',return_value='# own prefix only\n'),mock.patch.object(mod,'render_env',side_effect=lambda d:''.join(k+'='+str(v)+'\n' for k,v in sorted(d.items()))),mock.patch.object(mod,'read_state',side_effect=lambda:json.loads(self.state_file.read_text()) if self.state_file.exists() else None),mock.patch.object(mod.os,'chown',create=True),mock.patch.object(mod.os,'uname',return_value=SimpleNamespace(machine='x86_64'),create=True),mock.patch.dict(sys.modules,{'pwd':SimpleNamespace(getpwnam=lambda _:SimpleNamespace(pw_uid=1000)),'grp':SimpleNamespace(getgrnam=lambda _:SimpleNamespace(gr_gid=1000))})]
         if os.name=='nt':patches.append(mock.patch.object(Path,'symlink_to',lambda p,target,*a,**k:p.write_text(str(target))))
         for patch in patches:patch.start();self.addCleanup(patch.stop)
+        # Every doctor check is its own function; none of them reaches the host here.
+        self.checks={}
+        for name in ('check_webrtc_http','check_webrtc_transport','check_sip_ws_upgrade','check_dtls_certificate','check_db_grants'):
+            patch=mock.patch.object(mod,name,return_value=None,create=True)
+            self.checks[name]=patch.start();self.addCleanup(patch.stop)
         provision_patch=mock.patch.object(mod,'ensure_vad',return_value=self.vad,create=True)
         self.provision=provision_patch.start();self.addCleanup(provision_patch.stop)
         doctor_patch=mock.patch.object(mod,'doctor_vad',return_value={'status':'ok','engine':'silero'},create=True)
@@ -308,6 +314,64 @@ class VadInstallLifecycle(unittest.TestCase):
     def test_doctor_requires_working_vad(self):
         self.existing();self.doctor.side_effect=RuntimeError('VAD not ready')
         with self.assertRaisesRegex(RuntimeError,'VAD not ready'):mod.doctor()
+
+    GRANT_FAILURE='Desk database account myteldesk lacks INSERT, UPDATE, DELETE on the asterisk schema'
+
+    def ready_for_doctor(self):
+        state=self.existing();state['recording_module']=self.recording.record
+        self.state_file.write_text(json.dumps(state))
+
+    def test_install_stops_before_any_service_change_when_grants_do_not_hold(self):
+        # A fresh install generates its own database password; read it from the environment.
+        applied=[]
+        def refuse(_values):
+            applied.extend(call[0] for call in mod.mysql.call_args_list)
+            raise RuntimeError(self.GRANT_FAILURE)
+        self.checks['check_db_grants'].side_effect=refuse
+        with mock.patch('sys.stdout', io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError,self.GRANT_FAILURE):mod.install(self.bundle,'https://pbx.example')
+        self.assertNotIn('Installation verified:',output.getvalue())
+        self.assertFalse(any(argv[:2] in (['systemctl','enable'],['systemctl','restart']) for argv in self.calls))
+        # The grants, applied as root, were already handed to MariaDB when the check ran.
+        self.assertIn((mod.database_sql(mod.read_key_values(self.env)['DB_PASSWORD']),'fake'),applied)
+
+    def test_reinstall_is_not_reported_healthy_when_grants_do_not_hold(self):
+        self.existing(version='1.1.0',tree='a'*40)
+        with self.env.open('a') as stream:
+            stream.write(''.join(key + '=' + value + '\n' for key, value in self.vad.items()))
+        self.checks['check_db_grants'].side_effect=RuntimeError(self.GRANT_FAILURE)
+        with mock.patch('sys.stdout', io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError,'lacks INSERT, UPDATE, DELETE'):mod.install(self.bundle,'https://pbx.example')
+        self.assertNotIn('Already installed',output.getvalue())
+        mod.wait_health.assert_not_called()
+
+    def test_doctor_prints_one_ok_line_per_check_when_all_pass(self):
+        self.ready_for_doctor()
+        with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
+        lines=output.getvalue().splitlines()
+        self.assertEqual(re.findall(r'^OK: ([a-z_]+)$',output.getvalue(),re.M),
+            ['service','health','database','schema','httpd','proxy','vad','recording','db_grants'])
+        self.assertTrue(lines[-1].startswith('OK: service, local health'),lines[-1])
+        self.assertTrue(lines[-1].endswith(' https://pbx.example/MytellDesk/'),lines[-1])
+        mod.verify_app.assert_called_once_with('fake',mock.ANY,'myteldesk')
+
+    def test_doctor_never_prints_the_root_password(self):
+        self.ready_for_doctor();mod.root_database_password.return_value='root-secret-fixture'
+        with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
+        self.assertNotIn('root-secret-fixture',output.getvalue())
+        self.assertIn('OK: database',output.getvalue().splitlines())
+        # Obtained once and reused by the schema check; never handed to the line printer.
+        mod.root_database_password.assert_called_once()
+        mod.verify_app.assert_called_once_with('root-secret-fixture',mock.ANY,'myteldesk')
+
+    def test_doctor_prints_each_failure_and_fails_on_a_broken_grant(self):
+        self.ready_for_doctor()
+        self.checks['check_db_grants'].side_effect=RuntimeError(self.GRANT_FAILURE)
+        with mock.patch('sys.stdout', io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError,r'1 doctor check\(s\) failed'):mod.doctor()
+        # The separator is the em dash U+2014, exactly as the phase context specifies.
+        self.assertIn('FAIL: db_grants \u2014 ' + self.GRANT_FAILURE,output.getvalue().splitlines())
+        self.recording.doctor.assert_called_once()
 
 
 if __name__=='__main__':unittest.main()

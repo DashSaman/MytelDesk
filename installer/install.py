@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from host import detect_platform, read_key_values, render_apache, render_systemd, validate_public_url
+from host import detect_platform, read_key_values, render_apache, render_systemd, validate_public_url, missing_grants
 from vad import ensure_vad, doctor_vad
 from recording import prepare as prepare_recording_module, from_intent as recording_from_intent, apply_native as apply_native_recording, for_restore as recording_for_restore
 
@@ -314,6 +314,28 @@ def root_database_password():
         raise RuntimeError('Cannot authenticate local MariaDB root using native PBX configuration')
 
 
+def desk_grants(values):
+    # The Desk account's password reaches the mysql client only through its
+    # environment, never the command line; the client's error text is not surfaced.
+    environ = dict(os.environ); environ['MYSQL_PWD'] = values['DB_PASSWORD']
+    argv = ['mysql', '--batch', '--skip-column-names', '--user=' + values['DB_USER'],
+            '--host=' + values.get('DB_HOST', '127.0.0.1'), '--port=' + values.get('DB_PORT', '3306')]
+    result = run(argv, 'SHOW GRANTS FOR CURRENT_USER();', env=environ, timeout=60, check=False)
+    if result.returncode:
+        raise RuntimeError('cannot connect as the Desk database account {} (exit {}); check DB_USER, DB_PASSWORD, DB_HOST and DB_PORT in the Desk environment'.format(
+            values['DB_USER'], result.returncode))
+    return result.stdout
+
+
+def check_db_grants(values):
+    # INST-02: proven with the Desk's own account, exactly as the backend connects.
+    missing = missing_grants(desk_grants(values))
+    if missing:
+        # Named in the order of the installer's own GRANT statement, as the operator writes it.
+        lacking = [name for name in ('SELECT', 'INSERT', 'UPDATE', 'DELETE') if name in missing]
+        raise RuntimeError('Desk database account {} lacks {} on the asterisk schema'.format(values['DB_USER'], ', '.join(lacking)))
+
+
 def fetch_verified(url, path, expected):
     if not url.startswith('https://') or not re.fullmatch('[0-9a-f]{64}', expected):
         raise ValueError('Invalid runtime download')
@@ -421,6 +443,14 @@ def progress(number, message):
     print('[{}/9] {}'.format(number, message), flush=True)
 
 
+def emit(text, stream=None):
+    # Doctor lines carry an em dash; Python 3.6 under a C locale must not abort the run.
+    try:
+        print(text, file=stream, flush=True)
+    except UnicodeEncodeError:
+        print(text.encode('ascii', 'replace').decode('ascii'), file=stream, flush=True)
+
+
 def ami_enabled(output):
     return bool(re.search(r'^\s*(?:Manager \(AMI\)|Enabled):\s*Yes\s*$', output, re.I | re.M))
 
@@ -435,21 +465,21 @@ def default_url():
     return validate_public_url('https://' + address)
 
 
-def verify_app(password, release):
+def verify_app(password, release, database='myteldesk'):
     tables = re.findall(r'^\s*CREATE TABLE IF NOT EXISTS\s+`?([A-Za-z0-9_]+)', (release / 'backend/schema.sql').read_text(), re.M)
     if not tables: raise RuntimeError('Application schema has no recognized table definitions')
-    present = set(mysql('SHOW TABLES;', password, 'myteldesk').splitlines())
+    present = set(mysql('SHOW TABLES;', password, database).splitlines())
     if set(tables) - present:
         raise RuntimeError('Application database migration incomplete')
-    if int(mysql('SELECT COUNT(*) FROM users WHERE is_active=1 AND role=\'admin\';', password, 'myteldesk') or 0) < 1:
+    if int(mysql('SELECT COUNT(*) FROM users WHERE is_active=1 AND role=\'admin\';', password, database) or 0) < 1:
         raise RuntimeError('Application has no active administrator')
 
 
-def backup_database(password, directory):
+def backup_database(password, directory, database='myteldesk'):
     environ = dict(os.environ); environ['MYSQL_PWD'] = password
     # Only the owned application schema. Call history/PBX databases are untouched.
-    result = run(['mysqldump', '--user=root', '--single-transaction', '--routines', '--events', 'myteldesk'], env=environ)
-    atomic(directory / 'myteldesk.sql', result.stdout)
+    result = run(['mysqldump', '--user=root', '--single-transaction', '--routines', '--events', str(database)], env=environ)
+    atomic(directory / (str(database) + '.sql'), result.stdout)
 
 
 def wait_health(timeout=300):
@@ -596,9 +626,10 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     if state and state.get('version') == manifest['version'] and state.get('tree') == manifest['source_tree'] and state.get('status') == 'ready':
         existing_values = read_key_values(ENV)
         if all(existing_values.get(key) == value for key, value in vad_environment.items()):
+            check_db_grants(existing_values)
             doctor_vad(release, existing_values, run, service_user='asterisk')
             recording.doctor()
-            wait_health(20); verify_app(password, release); verify_proxy(public_url)
+            wait_health(20); verify_app(password, release, existing_values.get('DB_OpDesk', 'myteldesk')); verify_proxy(public_url)
             print('Already installed and healthy. URL: ' + public_url)
             return
     progress(4, 'Preparing dedicated secrets and database grants')
@@ -637,9 +668,12 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         state['status'] = 'prepared'
         save_state(state)
     mysql(database_sql(values['DB_PASSWORD']), password)
+    # INST-02 gate: the grants were just applied and no transaction has started,
+    # so a failure here changes no service and needs no rollback.
+    check_db_grants(values)
     transaction = Transaction()
     previous = dict(state)
-    if previous.get('status') == 'ready': backup_database(password, transaction.directory)
+    if previous.get('status') == 'ready': backup_database(password, transaction.directory, values.get('DB_OpDesk', 'myteldesk'))
     was_active = run(['systemctl', 'is-active', '--quiet', 'myteldesk'], check=False).returncode == 0
     previous_current = os.readlink(str(ROOT / 'current')) if (ROOT / 'current').is_symlink() else None
     atomic(transaction.directory / 'previous-state.json', json.dumps(previous))
@@ -691,7 +725,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         # deployments keep their normal activation/rollback time budget.
         if previous.get('status') == 'ready': wait_health()
         else: wait_health(timeout=900)
-        verify_app(password, release)
+        verify_app(password, release, values.get('DB_OpDesk', 'myteldesk'))
         doctor_vad(release, values, run, service_user='asterisk')
         apply_native_recording(release, run)
         recording.doctor()
@@ -737,15 +771,53 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
 def doctor():
     state = read_state()
     if not state or state.get('status') != 'ready': raise RuntimeError('No completed MytelDesk installation found')
-    run(['systemctl', 'is-active', '--quiet', 'myteldesk'])
-    wait_health(15)
-    verify_app(root_database_password(), Path(state['release']))
-    run(['httpd', '-t'])
-    verify_proxy(state['public_url'])
-    doctor_vad(Path(state['release']), read_key_values(ENV), run, service_user='asterisk')
-    if not state.get('recording_module'): raise RuntimeError('Native recording generation module ownership is missing; run the reviewed installer upgrade')
-    prepare_recording_module(Path(state['release']),run,state['recording_module']).doctor()
-    print('OK: service, local health, AMI, application schema, administrator and CPU voice analysis. ' + state['public_url'])
+    values = read_key_values(ENV)
+    database = values.get('DB_OpDesk', 'myteldesk')
+    failures = []
+
+    def report(name, function, *args, **kwargs):
+        # One line per check. Every check runs; each failure is named again at the end.
+        try:
+            result = function(*args, **kwargs)
+        except Exception as error:
+            failures.append(name + ' — ' + str(error))
+            emit('FAIL: ' + name + ' — ' + str(error))
+            return
+        if isinstance(result, str) and result:
+            emit('WARN: ' + name + ' — ' + result)
+        else:
+            emit('OK: ' + name)
+
+    root = {}
+
+    def root_password():
+        # One MariaDB root authentication per doctor run; later checks reuse it.
+        if 'password' not in root: root['password'] = root_database_password()
+        return root['password']
+
+    def database_ready():
+        # Returns None on purpose: report() prints a returned string, and this is the root password.
+        root_password()
+
+    def application():
+        verify_app(root_password(), Path(state['release']), database)
+
+    def recording_doctor():
+        if not state.get('recording_module'): raise RuntimeError('Native recording generation module ownership is missing; run the reviewed installer upgrade')
+        prepare_recording_module(Path(state['release']),run,state['recording_module']).doctor()
+
+    report('service', run, ['systemctl', 'is-active', '--quiet', 'myteldesk'])
+    report('health', wait_health, 15)
+    report('database', database_ready)
+    report('schema', application)
+    report('httpd', run, ['httpd', '-t'])
+    report('proxy', verify_proxy, state['public_url'])
+    report('vad', doctor_vad, Path(state['release']), values, run, service_user='asterisk')
+    report('recording', recording_doctor)
+    report('db_grants', check_db_grants, values)
+    if failures:
+        raise RuntimeError('{} doctor check(s) failed: '.format(len(failures)) + '; '.join(failures))
+    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis and database grants. ' + state['public_url'])
 
 
 def uninstall():
@@ -832,5 +904,5 @@ if __name__ == '__main__':
     try:
         main()
     except (Exception, KeyboardInterrupt) as error:
-        print('MytelDesk installation stopped: ' + str(error), file=sys.stderr)
+        emit('MytelDesk installation stopped: ' + str(error), sys.stderr)
         sys.exit(1)
