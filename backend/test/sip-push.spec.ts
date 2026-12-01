@@ -52,6 +52,8 @@ interface FakeAmi {
   actions: Array<Record<string, string>>;
   /** extension -> ContactStatusDetail rows */
   contacts: Record<string, Array<Record<string, string>>>;
+  /** extension -> its EndpointDetail headers; null for an endpoint Asterisk does not have */
+  endpoints: Record<string, Record<string, string> | null>;
   registered: Array<Record<string, string>>;
   sockets: net.Socket[];
   server: net.Server;
@@ -69,6 +71,7 @@ async function startFakeAmi(): Promise<FakeAmi> {
     port: 0,
     actions: [],
     contacts: {},
+    endpoints: {},
     registered: [],
     sockets: [],
     server: net.createServer(),
@@ -99,10 +102,15 @@ async function startFakeAmi(): Promise<FakeAmi> {
           for (const c of fake.registered) sock.write(block({ Event: 'ContactList', ActionID: id, ...c }));
           sock.write(block({ Event: 'ContactListComplete', ActionID: id, EventList: 'Complete' }));
         } else if (msg.Action === 'PJSIPShowEndpoint') {
-          sock.write(block({ Response: 'Success', ActionID: id, EventList: 'start' }));
-          sock.write(block({ Event: 'EndpointDetail', ActionID: id, ObjectName: msg.Endpoint }));
-          for (const c of fake.contacts[msg.Endpoint] ?? []) sock.write(block({ Event: 'ContactStatusDetail', ActionID: id, ...c }));
-          sock.write(block({ Event: 'EndpointDetailComplete', ActionID: id, EventList: 'Complete' }));
+          const detail = fake.endpoints[msg.Endpoint];
+          if (detail === null) {
+            sock.write(block({ Response: 'Error', ActionID: id, Message: 'Endpoint not found' }));
+          } else {
+            sock.write(block({ Response: 'Success', ActionID: id, EventList: 'start' }));
+            sock.write(block({ Event: 'EndpointDetail', ActionID: id, ObjectName: msg.Endpoint, ...(detail ?? {}) }));
+            for (const c of fake.contacts[msg.Endpoint] ?? []) sock.write(block({ Event: 'ContactStatusDetail', ActionID: id, ...c }));
+            sock.write(block({ Event: 'EndpointDetailComplete', ActionID: id, EventList: 'Complete' }));
+          }
         }
       }
     });
@@ -246,6 +254,35 @@ describe('gateway over a fake AMI', () => {
 
   test('no binding and no token: no hold', async () => {
     expect(await sipPush.wake('300', 'uid-4', '0100', '', 10)).toBe(false);
+  });
+
+  test('liveEndpointDetail: the live fields of one endpoint', async () => {
+    const live = {
+      MediaEncryption: 'dtls',
+      IceSupport: 'true',
+      UseAvpf: 'true',
+      RtcpMux: 'true',
+      DtlsCertFile: '/etc/asterisk/keys/asterisk.pem',
+      DtlsAutoGenerateCert: 'No',
+      Transport: '',
+      Allow: '(ulaw|alaw|gsm|opus|g729)',
+    };
+    fake.endpoints['100'] = live;
+    const detail = await sipPush.liveEndpointDetail('100');
+    expect(detail).toMatchObject({ ObjectName: '100', ...live });
+    expect(detail).not.toHaveProperty('URI'); // contacts are endpointContacts()
+    const shown = fake.actions.filter((a) => a.Action === 'PJSIPShowEndpoint');
+    expect(shown[shown.length - 1]).toMatchObject({ Endpoint: '100' });
+  });
+
+  test('liveEndpointDetail: null for an endpoint Asterisk does not have', async () => {
+    fake.endpoints['999'] = null;
+    expect(await sipPush.liveEndpointDetail('999')).toBeNull();
+  });
+
+  test('without an AMI client the live state is unknown', async () => {
+    await sipPush.stop();
+    expect(await sipPush.liveEndpointDetail('100')).toBeNull();
   });
 });
 

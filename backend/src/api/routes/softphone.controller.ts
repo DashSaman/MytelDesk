@@ -15,6 +15,15 @@ import type { Principal } from '../../core/security';
 import * as dbm from '../../db/db-manager';
 import type { Row } from '../../db/pool';
 import { pbxApplyCommand, reloadAsteriskSip } from '../../services/dialplan';
+import {
+  codecsNeedFix,
+  ensureExtensionWebrtc,
+  NOTICE,
+  notice,
+  provisionExtensionWebrtc,
+  sanitizeError,
+} from '../../services/webrtc-readiness';
+import type { EnsureResult, WebrtcNotice, WebrtcProvisioning } from '../../services/webrtc-readiness';
 import { publicHost } from '../../services/sip-push';
 import { HttpError } from '../http-error';
 import { respond } from '../respond';
@@ -494,22 +503,78 @@ export function mayChangeExtension(currentUser: Principal, ext: string): boolean
   return false;
 }
 
+/**
+ * GET /api/webrtc/config. The three original fields keep their meaning; the rest say whether
+ * the extension can carry the browser's media and what was done about it:
+ *   webrtc_ready   true only when Asterisk's loaded endpoint (live AMI state, else the PBX
+ *                  database profile) has DTLS media encryption, ICE, AVPF, rtcp-mux and a
+ *                  usable certificate
+ *   provisioning   what became of it (WebrtcProvisioning); 'none' without an extension
+ *   notice         null, or {code, message, detail?} naming the reason when not ready
+ *   ice_servers    the STUN/TURN list the browser should use
+ */
+export interface WebrtcConfigOut {
+  server: string;
+  extension: string | null;
+  extension_secret: string | null;
+  webrtc_ready: boolean;
+  provisioning: WebrtcProvisioning;
+  notice: WebrtcNotice | null;
+  ice_servers: IceServerOut[];
+}
+
 @Controller()
 export class SoftphoneController {
   /**
    * The browser softphone's config: the PBX WebSocket URL, the caller's extension and its
-   * SIP secret. See /api/extension-config for the full, transport-aware version.
+   * SIP secret, plus the WebRTC readiness answer (services/webrtc-readiness.ts), which
+   * provisions a browser-only extension when that is safe. See /api/extension-config for the
+   * full, transport-aware version.
    */
   @Get('/api/webrtc/config')
   @Auth('user')
-  async webrtcConfig(@Req() req: Request) {
+  async webrtcConfig(@Req() req: Request): Promise<WebrtcConfigOut> {
     const currentUser = principal(req);
     const server = await webrtcServerUrl(req);
     const creds = await dbm.getUserWebrtcCredentials(currentUser.id as number);
-    if (!creds) return { server, extension: null, extension_secret: null };
+    const ice_servers = await webrtcIceServers();
+    if (!creds) {
+      return { server, extension: null, extension_secret: null, webrtc_ready: false, provisioning: 'none', notice: null, ice_servers };
+    }
     const ext = creds.extension ?? null;
     const secret = ext ? await dbm.getExtensionSecretFromDb(ext) : null;
-    return { server, extension: ext, extension_secret: secret };
+    if (!ext) {
+      return { server, extension: ext, extension_secret: secret, webrtc_ready: false, provisioning: 'none', notice: null, ice_servers };
+    }
+    let readiness: EnsureResult;
+    try {
+      readiness = await ensureExtensionWebrtc({
+        extension: ext,
+        pbx: await pbxSetting(),
+        actor: {
+          actorExt: currentUser.extension || currentUser.username || null,
+          actorUserId: typeof currentUser.id === 'number' ? currentUser.id : null,
+        },
+      });
+    } catch (e) {
+      log.error('WebRTC readiness for extension %s failed: %s', ext, e);
+      readiness = {
+        webrtc_ready: false,
+        provisioning: 'unknown',
+        notice: notice(NOTICE.unknown, 'The WebRTC state of this extension could not be read.'),
+        source: 'none',
+      };
+    }
+    setRedactedAuditDetail(req, { extension: ext, webrtc: 'auto', provisioning: readiness.provisioning });
+    return {
+      server,
+      extension: ext,
+      extension_secret: secret,
+      webrtc_ready: readiness.webrtc_ready,
+      provisioning: readiness.provisioning,
+      notice: readiness.notice,
+      ice_servers,
+    };
   }
 
   /**

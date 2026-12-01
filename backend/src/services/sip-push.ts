@@ -505,6 +505,24 @@ export async function endpointContacts(extension: string): Promise<EndpointConta
   return contacts;
 }
 
+/**
+ * The live PJSIP endpoint as Asterisk loaded it: the `EndpointDetail` headers of one
+ * PJSIPShowEndpoint (MediaEncryption, IceSupport, UseAvpf, RtcpMux, DtlsCertFile,
+ * DtlsAutoGenerateCert, Allow, Transport, ...), or null when AMI could not answer: no
+ * client, a late reply, an error response, or an endpoint Asterisk does not have. Never
+ * carries ContactStatusDetail rows -- the contacts are endpointContacts().
+ */
+export async function liveEndpointDetail(extension: string, timeout = 2.0): Promise<Record<string, string> | null> {
+  if (!ami) return null;
+  const res = await ami.action('PJSIPShowEndpoint', { Endpoint: extension }, timeout);
+  if (res === null || res.response === null || res.response.Response !== 'Success') return null;
+  const detail = res.events.find((ev) => ev.Event === 'EndpointDetail');
+  if (!detail) return null;
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(detail)) out[key] = Array.isArray(value) ? value.join('\n') : value;
+  return out;
+}
+
 function expirePending(): void {
   const now = monotonic();
   for (const [uid, p] of [...pending.entries()]) if (now - p.started > PENDING_TTL) pending.delete(uid);

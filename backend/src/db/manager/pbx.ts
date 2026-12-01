@@ -17,11 +17,12 @@
  * transaction as the write) instead of reading 0 as "no row".
  */
 
+import * as fs from 'fs';
 import * as path from 'path';
 import type { PoolConnection } from 'mysql2/promise';
 import { getLogger, pyStr } from '../../core/logger';
 import { pyInt, truthy } from '../../core/py';
-import { dbErrno, execute, query, queryOne, withConnection, withTransaction } from '../pool';
+import { dbErrno, execute, placeholders, query, queryOne, withConnection, withTransaction } from '../pool';
 import type { Executor, Params, Row } from '../pool';
 
 const log = getLogger('db_manager');
@@ -641,7 +642,8 @@ const ISSABEL_WEBRTC_ON: [string, string][] = [
   ['rtcp_mux', 'yes'],
   ['transport', 'transport-wss'],
 ];
-const ISSABEL_WEBRTC_OFF: [string, string][] = [
+/** The stock plain Issabel profile: disable returns the endpoint to what Issabel created. */
+export const ISSABEL_WEBRTC_OFF: [string, string][] = [
   ['allow', ''],
   ['dtls_cert_file', ''],
   ['dtls_private_key', ''],
@@ -652,6 +654,187 @@ const ISSABEL_WEBRTC_OFF: [string, string][] = [
   ['rtcp_mux', 'no'],
   ['transport', 'transport-udp'],
 ];
+
+// ---------------------------------------------------------------------------
+// WebRTC profile: the strict write
+// ---------------------------------------------------------------------------
+
+/** Issabel's own DTLS certificate, the one its WebRTC endpoints are configured with. */
+export const ISSABEL_DTLS_CERTIFICATE = '/etc/asterisk/keys/asterisk.pem';
+
+/** The codec list written when an endpoint has none a browser can offer. */
+export const BROWSER_CODEC_LIST = 'ulaw,alaw,g722,opus';
+
+/**
+ * True when this process can read Issabel's DTLS certificate. The Desk service runs as the
+ * `asterisk` account, so a file this process cannot read is a file Asterisk cannot read.
+ */
+export function dtlsCertificateAvailable(): boolean {
+  try {
+    fs.accessSync(ISSABEL_DTLS_CERTIFICATE, fs.constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The Issabel WebRTC keywords, in write order. `transport` is written BLANK on purpose:
+ * Asterisk then selects the transport from each registered contact (WebSocket for a browser,
+ * UDP for a desk phone). The named `transport-wss` this replaced made every request to a
+ * non-WebSocket contact fail with PJSIP_ETPNOTSUITABLE.
+ *
+ * With `certificate` the rows name Issabel's certificate file; without it (unreadable here)
+ * Asterisk generates one. `allow` is written only with `fixCodecs`, when the endpoint has no
+ * codec a browser can offer.
+ */
+export function issabelWebrtcOnKeywords(opts: { certificate: boolean; fixCodecs: boolean }): [string, string][] {
+  const keywords: [string, string][] = [
+    ['media_encryption', 'dtls'],
+    ['ice_support', 'yes'],
+    ['use_avpf', 'yes'],
+    ['rtcp_mux', 'yes'],
+    ['dtls_verify', 'fingerprint'],
+  ];
+  if (opts.certificate) {
+    keywords.push(['dtls_cert_file', ISSABEL_DTLS_CERTIFICATE], ['dtls_private_key', ISSABEL_DTLS_CERTIFICATE], ['dtls_auto_generate_cert', 'no']);
+  } else {
+    keywords.push(['dtls_auto_generate_cert', 'yes']);
+  }
+  keywords.push(['transport', '']);
+  if (opts.fixCodecs) keywords.push(['allow', BROWSER_CODEC_LIST]);
+  return keywords;
+}
+
+/** What a strict WebRTC write came to: every row written and read back, or the driver's error. */
+export type WebrtcWriteResult = { ok: true } | { ok: false; error: string };
+
+/**
+ * Read the rows just written and refuse any that is missing or reads back differently: an
+ * INSERT/UPDATE the driver did not raise for, a lost write, a trigger rewriting the value.
+ * Throwing rolls the transaction back, so the PBX never sees half a profile.
+ */
+async function verifySipRows(conn: PoolConnection, ext: string, targets: [string, string][]): Promise<void> {
+  const keywords = targets.map(([keyword]) => keyword);
+  const rows = await query(
+    `SELECT keyword, data FROM sip WHERE id = ? AND keyword IN (${placeholders(keywords.length)})`,
+    [ext, ...keywords],
+    conn,
+  );
+  const written = new Map(rows.map((r) => [String(r.keyword), r.data]));
+  for (const [keyword, value] of targets) {
+    const data = written.get(keyword);
+    if (data === undefined) throw new Error(`no sip row ${keyword} for extension ${ext} after the write`);
+    if (String(data) !== value) throw new Error(`sip row ${keyword} of extension ${ext} reads back differently after the write`);
+  }
+}
+
+/**
+ * Write an extension's WebRTC profile into asterisk.sip, strictly: every row in ONE
+ * transaction, read back before the commit, and a failure anywhere fails the whole write.
+ * Never reloads -- the caller applies the configuration (services/webrtc-readiness.ts).
+ *
+ *   Issabel:  issabelWebrtcOnKeywords(), or ISSABEL_WEBRTC_OFF; every row is inserted when
+ *             missing (flags 0, which the native no-default schema requires) and updated
+ *             otherwise, so untouched rows keep their flags.
+ *   FreePBX:  rtcp_mux, avpf, icesupport, media_encryption (UPDATE only: FreePBX always has
+ *             the rows) plus certman_mapping, which a FreePBX without the Certificate
+ *             Manager module does not have.
+ *
+ * `certificate` defaults to dtlsCertificateAvailable(), `fixCodecs` to false. The PBX flavour
+ * comes only from `pbx` (the PBX setting, never the raw environment).
+ */
+export async function writeExtensionWebrtc(
+  extension: string,
+  enabled: boolean,
+  pbx: string | null,
+  opts: { certificate?: boolean; fixCodecs?: boolean } = {},
+): Promise<WebrtcWriteResult> {
+  const ext = pyStr(extension ?? '').trim();
+  if (!ext || extension === null || extension === undefined) return { ok: false, error: 'extension required' };
+  const certificate = opts.certificate ?? dtlsCertificateAvailable();
+  const fixCodecs = opts.fixCodecs ?? false;
+  const isIssabel = (pbx || '').trim().toLowerCase() === 'issabel';
+  let targets: [string, string][] = [];
+  try {
+    await withTransaction(async (conn) => {
+      if (isIssabel) {
+        targets = enabled ? issabelWebrtcOnKeywords({ certificate, fixCodecs }) : ISSABEL_WEBRTC_OFF;
+        for (const [keyword, value] of targets) await setSipKeywordRow(conn, ext, keyword, value, true);
+      } else {
+        const flag = enabled ? 'yes' : 'no';
+        const enc = enabled ? 'dtls' : 'no';
+        targets = [
+          ['rtcp_mux', flag],
+          ['avpf', flag],
+          ['icesupport', flag],
+          ['media_encryption', enc],
+        ];
+        for (const [keyword, value] of targets) await setSipKeywordRow(conn, ext, keyword, value, false);
+        // certman_mapping binds the DTLS certificate. A FreePBX without the Certificate
+        // Manager module has no such table; the keywords above still apply.
+        try {
+          if (enabled) {
+            await execute(
+              "REPLACE INTO certman_mapping (id, cid, verify, setup, rekey, auto_generate_cert) VALUES (?, 2, 'fingerprint', 'actpass', 0, 0)",
+              [ext],
+              conn,
+            );
+          } else {
+            await execute('DELETE FROM certman_mapping WHERE id = ?', [ext], conn);
+          }
+        } catch (e) {
+          if (dbErrno(e) !== ERR_NO_SUCH_TABLE) throw e;
+          log.debug('write_extension_webrtc: no certman_mapping table (%s)', ext);
+        }
+      }
+      await verifySipRows(conn, ext, targets);
+    }, 'pbx');
+    log.info(
+      'write_extension_webrtc: extension %s (%s) %s, %d sip rows written and verified',
+      ext,
+      isIssabel ? 'Issabel' : 'FreePBX',
+      enabled ? 'enabled' : 'disabled',
+      targets.length,
+    );
+    return { ok: true };
+  } catch (err) {
+    log.error('write_extension_webrtc (%s): %s', ext, err);
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+/**
+ * True when a Desk user (the app database's own `users` table) has this extension: the
+ * existence check behind the WebRTC toggle's "not found". False for a blank extension and
+ * when the table could not be read.
+ */
+export async function deskHasExtension(extension: string): Promise<boolean> {
+  const ext = pyStr(extension ?? '').trim();
+  if (!ext) return false;
+  try {
+    return await withConnection((conn) => rowExists('users', 'extension = ?', [ext], conn));
+  } catch (e) {
+    log.warning('desk_has_extension (%s): %s', ext, e);
+    return false;
+  }
+}
+
+/**
+ * Set the Desk's own WebRTC flag (app database `users.webrtc`) -- its only writer. Called
+ * after a WebRTC write to the PBX succeeded, never before. False on a DB error.
+ */
+export async function setUsersWebrtcFlag(extension: string, flag: 'yes' | 'no'): Promise<boolean> {
+  const ext = pyStr(extension ?? '').trim();
+  if (!ext) return false;
+  try {
+    await execute('UPDATE users SET webrtc = ? WHERE extension = ?', [flag, ext]);
+    return true;
+  } catch (e) {
+    log.warning('set_users_webrtc_flag (%s): %s', ext, e);
+    return false;
+  }
+}
 
 /**
  * Single place for WebRTC enable/disable and its SIP options.

@@ -1,0 +1,541 @@
+/**
+ * WebRTC readiness: can the extension Asterisk loaded carry the browser's secure media, and
+ * if not, may the Desk fix it?
+ *
+ * A browser always offers `UDP/TLS/RTP/SAVPF` (DTLS-SRTP, ICE, rtcp-mux). A stock Issabel or
+ * FreePBX endpoint is a plain profile (`media_encryption=no`, `ice_support=no`,
+ * `use_avpf=no`, `rtcp_mux=no`, no DTLS certificate), so every call fails with `488 Not
+ * Acceptable Here` and nothing tells the user why. This module answers `GET
+ * /api/webrtc/config` with the truth and repairs what is safe to repair:
+ *
+ *   * Readiness comes from Asterisk's LIVE endpoint (AMI PJSIPShowEndpoint); the PBX database
+ *     profile is only the fallback when AMI cannot answer. Rows show intent, AMI shows what
+ *     Asterisk loaded.
+ *   * Automatic provisioning runs only for an extension whose registered contacts are all
+ *     WebSocket contacts (or that has none): `media_encryption=dtls` would break a desk phone
+ *     or mobile app sharing the number.
+ *   * Provisioning is a strict verified write (db-manager writeExtensionWebrtc), one apply
+ *     (dialplan reloadAsteriskSipDetail) and a live re-check. Nothing is reported as success
+ *     that was not observed.
+ *   * A failed or not-yet-live attempt is remembered for PROVISION_RETRY_SECONDS: the Issabel
+ *     apply regenerates the whole PBX configuration and must not run on every page load.
+ *
+ * Nothing here imports the controller; the controller imports this module.
+ */
+
+import * as fs from 'fs';
+import { auditDetailText, redactAuditDetail } from '../core/audit';
+import { env } from '../core/config';
+import { getLogger } from '../core/logger';
+import { monotonic } from '../core/py';
+import { shadowMode } from '../core/shadow';
+import * as dbm from '../db/db-manager';
+import { reloadAsteriskSipDetail } from './dialplan';
+import { endpointContacts, liveEndpointDetail } from './sip-push';
+import type { EndpointContact } from './sip-push';
+
+const log = getLogger('services.webrtc_readiness');
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+/**
+ * What became of the extension's WebRTC capability in this answer.
+ *   none            the user has no extension
+ *   ready           already capable
+ *   provisioned     changed and verified live in this request
+ *   pending_apply   changed in the database, Asterisk does not show it yet
+ *   blocked         not changed on purpose (no SIP account, shadow mode)
+ *   failed          a write or the apply failed
+ *   disabled        automatic provisioning is switched off
+ *   unknown         readiness or the registered devices could not be determined
+ *   pending_sidecar also registered from a desk phone or mobile app; browser access for
+ *                   shared extensions is delivered by the browser sidecar (plan 05-03)
+ */
+export type WebrtcProvisioning =
+  | 'none'
+  | 'ready'
+  | 'provisioned'
+  | 'pending_apply'
+  | 'blocked'
+  | 'failed'
+  | 'disabled'
+  | 'unknown'
+  | 'pending_sidecar';
+
+/** Where the readiness answer came from: Asterisk's live endpoint, the PBX database, or nothing. */
+export type ReadinessSource = 'live' | 'database' | 'none';
+
+/** A short, stable-coded explanation for the UI (it translates by code) and the administrator. */
+export interface WebrtcNotice {
+  code: string;
+  /** A short English sentence for administrators. */
+  message: string;
+  /** The sanitized error behind a failure; never a stack trace or an SQL statement. */
+  detail?: string;
+}
+
+/** The endpoint facts readiness is judged on, from live state or from the database profile. */
+export interface EndpointFacts {
+  media_encryption: string;
+  ice: boolean;
+  avpf: boolean;
+  rtcp_mux: boolean;
+  certificate: boolean;
+  codecs: string[];
+}
+
+/** What is registered on the extension: browsers only, mixed with other devices, or unknown. */
+export type ContactClass = 'browser-only' | 'mixed' | 'unknown';
+
+/** One strict write plus one apply: done, or failed at a named stage with the error text. */
+export type ProvisionOutcome = { ok: true } | { ok: false; stage: 'write' | 'apply'; error: string };
+
+export interface EnsureInput {
+  extension: string;
+  /** The PBX flavour (the PBX setting), never the raw environment variable. */
+  pbx: string | null;
+  actor?: { actorExt: string | null; actorUserId: number | null } | null;
+}
+
+export interface EnsureResult {
+  webrtc_ready: boolean;
+  provisioning: WebrtcProvisioning;
+  notice: WebrtcNotice | null;
+  source: ReadinessSource;
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/** The stable notice codes; the UI translates by code. */
+export const NOTICE = {
+  sharedExtension: 'webrtc.sharedExtension',
+  unknown: 'webrtc.unknown',
+  autoDisabled: 'webrtc.autoDisabled',
+  shadow: 'webrtc.shadow',
+  provisionFailed: 'webrtc.provisionFailed',
+  pendingApply: 'webrtc.pendingApply',
+  sidecarPending: 'webrtc.sidecarPending',
+} as const;
+
+/** Audio codecs a browser can offer; an endpoint needs at least one of them. */
+export const BROWSER_AUDIO_CODECS: readonly string[] = ['opus', 'ulaw', 'alaw', 'g722'];
+
+/** How long a failed or not-yet-live attempt is answered again instead of repeated. */
+export const PROVISION_RETRY_SECONDS = 30;
+
+// ---------------------------------------------------------------------------
+// Pure helpers (no network, no database)
+// ---------------------------------------------------------------------------
+
+/** true, yes or 1 -- trimmed, case-insensitive: every spelling Asterisk and the PBX GUIs use. */
+export function isTrueValue(v: unknown): boolean {
+  const s = String(v ?? '').trim().toLowerCase();
+  return s === 'true' || s === 'yes' || s === '1';
+}
+
+/**
+ * True when Asterisk can present a DTLS certificate: it generates one, or the configured file
+ * exists and this process can read it. The Desk runs as the `asterisk` account, so a file
+ * this process cannot read is a file Asterisk cannot read.
+ */
+export function certificateUsable(certFile: unknown, autoGenerate: unknown): boolean {
+  if (isTrueValue(autoGenerate)) return true;
+  const file = String(certFile ?? '').trim();
+  if (!file) return false;
+  try {
+    fs.accessSync(file, fs.constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A codec list as Asterisk writes it -- `opus,ULAW&alaw`, `(ulaw|alaw|gsm)`, `ulaw;alaw` -- as
+ * lowercase names in priority order, first occurrence wins.
+ */
+export function parseCodecList(v: unknown): string[] {
+  const out: string[] = [];
+  for (const part of String(v ?? '').split(/[,|&()]/)) {
+    const codec = part.trim().toLowerCase();
+    if (codec && !out.includes(codec)) out.push(codec);
+  }
+  return out;
+}
+
+/** One header of a live endpoint or one row of a profile, by case-insensitive name. */
+function pick(record: Readonly<Record<string, unknown>> | null | undefined, name: string): string {
+  if (!record) return '';
+  const text = (value: unknown): string => (Array.isArray(value) ? value.join('\n') : String(value ?? ''));
+  if (record[name] !== undefined) return text(record[name]);
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(record)) {
+    if (key.toLowerCase() === wanted) return text(value);
+  }
+  return '';
+}
+
+/** The endpoint facts from the EndpointDetail headers of AMI PJSIPShowEndpoint. */
+export function readinessFromLiveDetail(detail: Readonly<Record<string, unknown>> | null | undefined): EndpointFacts {
+  return {
+    media_encryption: pick(detail, 'MediaEncryption').trim().toLowerCase(),
+    ice: isTrueValue(pick(detail, 'IceSupport')),
+    avpf: isTrueValue(pick(detail, 'UseAvpf')),
+    rtcp_mux: isTrueValue(pick(detail, 'RtcpMux')),
+    certificate: certificateUsable(pick(detail, 'DtlsCertFile'), pick(detail, 'DtlsAutoGenerateCert')),
+    codecs: parseCodecList(pick(detail, 'Allow')),
+  };
+}
+
+/** The endpoint facts from asterisk.sip rows, in the Issabel and the FreePBX spelling. */
+export function readinessFromProfile(profile: Record<string, string> | null | undefined): EndpointFacts {
+  const row = (name: string): string => (profile && profile[name] !== undefined && profile[name] !== null ? String(profile[name]) : '');
+  return {
+    media_encryption: row('media_encryption').trim().toLowerCase(),
+    ice: isTrueValue(row('ice_support')) || isTrueValue(row('icesupport')),
+    avpf: isTrueValue(row('use_avpf')) || isTrueValue(row('avpf')),
+    rtcp_mux: isTrueValue(row('rtcp_mux')),
+    certificate: certificateUsable(row('dtls_cert_file'), row('dtls_auto_generate_cert')),
+    codecs: parseCodecList(row('allow')),
+  };
+}
+
+/** Ready exactly when the endpoint can carry DTLS-SRTP over ICE with rtcp-mux and a certificate. */
+export function isWebRTCReady(facts: EndpointFacts): boolean {
+  return facts.media_encryption === 'dtls' && facts.ice && facts.avpf && facts.rtcp_mux && facts.certificate;
+}
+
+/** True when at least one of the codecs is one a browser can offer. */
+export function hasBrowserCodec(codecs: readonly string[] | null | undefined): boolean {
+  return (codecs ?? []).some((c) => BROWSER_AUDIO_CODECS.includes(c));
+}
+
+/**
+ * The `transport` parameter of a Contact URI, lowercased, or null when it has none (a
+ * registration by IP). Parsed the way sip-push's parsePnParams does: angle brackets stripped,
+ * everything from `?` dropped, parameters split on `;`, names case-insensitive.
+ */
+export function contactTransport(uri: string | null | undefined): string | null {
+  if (!uri) return null;
+  let body = uri.trim();
+  if (body.startsWith('<')) body = body.includes('>') ? body.slice(1, body.indexOf('>')) : body.slice(1);
+  body = body.split('?')[0];
+  for (const part of body.split(';').slice(1)) {
+    const eq = part.indexOf('=');
+    const name = (eq === -1 ? part : part.slice(0, eq)).trim().toLowerCase();
+    if (name === 'transport') return (eq === -1 ? '' : part.slice(eq + 1)).trim().toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * browser-only: no contact at all, or only WebSocket contacts (a plain page reload may drop
+ * every contact for a moment, which is why none is allowed). mixed: any other contact --
+ * UDP/TCP/TLS, or none named, which is a registration by IP: a desk phone or a mobile app.
+ * unknown: AMI could not list them.
+ */
+export function classifyContacts(contacts: readonly EndpointContact[] | null | undefined): ContactClass {
+  if (contacts === null || contacts === undefined) return 'unknown';
+  for (const contact of contacts) {
+    const transport = contactTransport(contact?.uri);
+    if (transport !== 'ws' && transport !== 'wss') return 'mixed';
+  }
+  return 'browser-only';
+}
+
+/** A notice; `detail` is present only when there is one. */
+export function notice(code: string, message: string, detail?: string | null): WebrtcNotice {
+  const out: WebrtcNotice = { code, message };
+  if (detail) out.detail = detail;
+  return out;
+}
+
+// password=..., passwd: ... any secret-named assignment, quoted or bare, up to the next separator
+const SECRET_ASSIGNMENT = /\b(password|passwd|secret|token)(\s*=\s*)("[^"]*"|'[^']*'|[^\s,;)&]*)/gi;
+
+/**
+ * Database and command error text made safe to show a signed-in agent: whitespace collapsed,
+ * every password/passwd/secret/token assignment replaced by `<redacted>`, cut at 300
+ * characters. `no details` when nothing is left. Callers pass only an error message here --
+ * never a stack trace, never an SQL statement.
+ */
+export function sanitizeError(text: unknown): string {
+  const collapsed = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const redacted = collapsed.replace(SECRET_ASSIGNMENT, '$1$2<redacted>');
+  return Array.from(redacted).slice(0, 300).join('') || 'no details';
+}
+
+/**
+ * True when automatic WebRTC provisioning is switched off: the setting WEBRTC_AUTO_PROVISION
+ * (environment variable of the same name as fallback) is false, 0 or no. Anything else,
+ * including unset, keeps it on.
+ */
+export async function autoProvisionDisabled(): Promise<boolean> {
+  const raw = (await dbm.getSetting('WEBRTC_AUTO_PROVISION', env('WEBRTC_AUTO_PROVISION', ''))) ?? '';
+  return ['false', '0', 'no'].includes(String(raw).trim().toLowerCase());
+}
+
+/**
+ * True when the extension's effective codec list has no codec a browser can offer: its own
+ * `allow` row, else (empty or unreadable profile) the PBX-wide list.
+ */
+export async function codecsNeedFix(profile: Record<string, string> | null): Promise<boolean> {
+  const own = parseCodecList(profile ? profile.allow : '');
+  if (own.length) return !hasBrowserCodec(own);
+  const pbxWide = await dbm.getPbxDefaultCodecs();
+  return !hasBrowserCodec(pbxWide ?? []);
+}
+
+// ---------------------------------------------------------------------------
+// Provisioning: one strict write, one apply
+// ---------------------------------------------------------------------------
+
+/**
+ * Enable or disable WebRTC on an extension in the PBX: the strict verified write, then -- only
+ * after it succeeded -- the Desk's own flag, then one apply of the PBX configuration. Never
+ * reports success for a write or an apply that failed.
+ */
+export async function provisionExtensionWebrtc(
+  extension: string,
+  enabled: boolean,
+  pbx: string | null,
+  opts: { fixCodecs: boolean },
+): Promise<ProvisionOutcome> {
+  if (shadowMode()) {
+    // The callers refuse first; this is the last line of defence for the one function that writes.
+    log.error('WebRTC write for extension %s refused: this Desk instance runs in shadow mode', extension);
+    return { ok: false, stage: 'write', error: 'shadow mode: this Desk instance never changes the PBX' };
+  }
+  const written = await dbm.writeExtensionWebrtc(extension, enabled, pbx, { fixCodecs: opts.fixCodecs });
+  if (!written.ok) {
+    log.error('WebRTC write for extension %s failed: %s', extension, written.error);
+    return { ok: false, stage: 'write', error: written.error };
+  }
+  await dbm.setUsersWebrtcFlag(extension, enabled ? 'yes' : 'no');
+  const applied = await reloadAsteriskSipDetail(pbx);
+  if (!applied.ok) {
+    log.error('WebRTC settings for extension %s were written but the PBX did not apply them: %s', extension, applied.error);
+    return { ok: false, stage: 'apply', error: applied.error ?? 'no details' };
+  }
+  log.info('WebRTC settings for extension %s written and applied', extension);
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration of GET /api/webrtc/config
+// ---------------------------------------------------------------------------
+
+interface Remembered {
+  provisioning: WebrtcProvisioning;
+  notice: WebrtcNotice | null;
+  at: number;
+}
+
+/** extension -> the provisioning run in progress (concurrent requests share it). */
+const inflight = new Map<string, Promise<EnsureResult>>();
+/** extension -> the last failed or not-yet-live outcome, answered again inside the retry window. */
+const remembered = new Map<string, Remembered>();
+
+/** Forget the in-flight runs and the remembered outcomes (the tests call it). */
+export function resetProvisioningState(): void {
+  inflight.clear();
+  remembered.clear();
+}
+
+function ready(source: ReadinessSource): EnsureResult {
+  return { webrtc_ready: true, provisioning: 'ready', notice: null, source };
+}
+
+function notReady(provisioning: WebrtcProvisioning, n: WebrtcNotice | null, source: ReadinessSource): EnsureResult {
+  return { webrtc_ready: false, provisioning, notice: n, source };
+}
+
+/** One provisioning attempt: the write, the apply, the live re-check, the log line and the audit row. */
+async function provision(
+  ext: string,
+  pbx: string | null,
+  source: ReadinessSource,
+  liveCodecs: string[],
+  profile: Record<string, string> | null | undefined,
+  actor: EnsureInput['actor'],
+): Promise<EnsureResult> {
+  // Which codecs the endpoint offers: the live Allow list when it has one, else the profile's
+  // allow row (read here when the database fallback did not), else the PBX-wide list.
+  let fixCodecs: boolean;
+  if (liveCodecs.length) {
+    fixCodecs = !hasBrowserCodec(liveCodecs);
+  } else {
+    const own = profile === undefined ? await dbm.getExtensionSipProfile(ext) : profile;
+    fixCodecs = await codecsNeedFix(own);
+  }
+
+  const outcome = await provisionExtensionWebrtc(ext, true, pbx, { fixCodecs });
+  let result: EnsureResult;
+  if (!outcome.ok) {
+    const message =
+      outcome.stage === 'write'
+        ? 'WebRTC could not be written into the PBX for this extension.'
+        : 'The WebRTC settings were saved, but the PBX did not apply them.';
+    result = notReady('failed', notice(NOTICE.provisionFailed, message, sanitizeError(outcome.error)), source);
+  } else {
+    // The live re-check decides: Asterisk shows the new profile, or it does not yet.
+    const after = await liveEndpointDetail(ext);
+    const now = after ? readinessFromLiveDetail(after) : null;
+    const nowSource: ReadinessSource = after ? 'live' : source;
+    result =
+      now && isWebRTCReady(now)
+        ? { webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live' }
+        : notReady(
+            'pending_apply',
+            notice(
+              NOTICE.pendingApply,
+              'The WebRTC settings were saved, but Asterisk has not loaded them yet. Apply the configuration in the PBX, then retry.',
+            ),
+            nowSource,
+          );
+  }
+
+  if (result.provisioning === 'failed' || result.provisioning === 'pending_apply') {
+    remembered.set(ext, { provisioning: result.provisioning, notice: result.notice, at: monotonic() });
+  } else {
+    remembered.delete(ext);
+  }
+
+  log.info('WebRTC auto-provision for extension %s: %s (source=%s)', ext, result.provisioning, source);
+
+  // GET requests are never recorded by the audit middleware (core/audit.ts), so the attempt
+  // writes its own row. Best-effort: an audit problem must not undo a provisioning that worked.
+  const detail = auditDetailText(
+    redactAuditDetail({
+      trigger: 'webrtc-config',
+      extension: ext,
+      provisioning: result.provisioning,
+      source: result.source,
+      notice: result.notice ? result.notice.code : null,
+      error: result.notice && result.notice.detail ? result.notice.detail : null,
+    }),
+  );
+  try {
+    await dbm.insertAuditLog('update', 'extension', {
+      actorExt: actor?.actorExt ?? null,
+      actorUserId: actor?.actorUserId ?? null,
+      entityId: ext,
+      summary: `auto-provision WebRTC: ${result.provisioning}`,
+      detail,
+    });
+  } catch (e) {
+    log.error('audit log write failed: %s (audit record lost)', e);
+  }
+  return result;
+}
+
+/**
+ * The readiness answer for one extension, provisioning it when that is allowed:
+ *
+ *  1. Live endpoint (AMI). Ready -> done. Not ready -> step 4.
+ *  2. (AMI silent) Database profile. Unreadable -> unknown.
+ *  3. Ready profile -> done.
+ *  4. Shadow mode never changes the PBX.
+ *  5. Automatic provisioning switched off.
+ *  6. No SIP account in the PBX: writing keyword rows would create a broken partial endpoint.
+ *  7. Registered devices unknown -> unknown.
+ *  8. A desk phone or mobile app is registered -> pending_sidecar, nothing written.
+ *  9./10./11. Retry memory, one run per extension, then the write, the apply and the re-check.
+ */
+export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureResult> {
+  const ext = String(input.extension ?? '').trim();
+  const pbx = input.pbx ?? null;
+
+  // 1. What Asterisk loaded.
+  const detail = await liveEndpointDetail(ext);
+  let source: ReadinessSource;
+  let liveCodecs: string[] = [];
+  let profile: Record<string, string> | null | undefined;
+  if (detail) {
+    const facts = readinessFromLiveDetail(detail);
+    if (isWebRTCReady(facts)) return ready('live');
+    liveCodecs = facts.codecs;
+    source = 'live';
+  } else {
+    // 2. AMI could not answer: the database profile, which shows intent only.
+    profile = await dbm.getExtensionSipProfile(ext);
+    if (profile === null) {
+      return notReady(
+        'unknown',
+        notice(NOTICE.unknown, 'The WebRTC state of this extension could not be read from Asterisk or the PBX database.'),
+        'none',
+      );
+    }
+    source = 'database';
+    // 3.
+    if (isWebRTCReady(readinessFromProfile(profile))) return ready('database');
+  }
+
+  // 4.
+  if (shadowMode()) {
+    return notReady('blocked', notice(NOTICE.shadow, 'This Desk instance runs in shadow mode and never changes the PBX.'), source);
+  }
+  // 5.
+  if (await autoProvisionDisabled()) {
+    return notReady(
+      'disabled',
+      notice(
+        NOTICE.autoDisabled,
+        'Automatic WebRTC provisioning is switched off (WEBRTC_AUTO_PROVISION). Ask the administrator to enable WebRTC for this extension.',
+      ),
+      source,
+    );
+  }
+  // 6.
+  if (source === 'database' && !(profile && profile.secret)) {
+    return notReady(
+      'blocked',
+      notice(NOTICE.unknown, `The PBX has no SIP account for extension ${ext}, so WebRTC cannot be enabled for it.`),
+      source,
+    );
+  }
+  // 7.
+  const contacts = await endpointContacts(ext);
+  if (contacts === null) {
+    return notReady(
+      'unknown',
+      notice(NOTICE.unknown, 'The devices registered on this extension could not be read, so WebRTC was not enabled automatically.'),
+      source,
+    );
+  }
+  // 8.
+  if (classifyContacts(contacts) === 'mixed') {
+    // TODO(05-03): browser sidecar. The companion endpoint, its block in the custom config
+    // file, the AMI `pjsip reload` and the dial-string change are delivered by plan 05-03.
+    // Until then this branch only reports the pending state: `media_encryption=dtls` on the
+    // shared endpoint would break the desk phone or mobile app registered on it.
+    return notReady(
+      'pending_sidecar',
+      notice(
+        NOTICE.sidecarPending,
+        'This extension is also registered from a desk phone or mobile app. Browser access for shared extensions is provided by the browser sidecar (plan 05-03).',
+      ),
+      source,
+    );
+  }
+  // 9. The last attempt of this extension failed or is not live yet, and is still fresh:
+  // answer it again rather than applying the whole PBX configuration once more.
+  const memo = remembered.get(ext);
+  if (memo && monotonic() - memo.at < PROVISION_RETRY_SECONDS) {
+    return { webrtc_ready: false, provisioning: memo.provisioning, notice: memo.notice, source };
+  }
+  // 10. One run per extension; a concurrent request awaits the same one.
+  const running = inflight.get(ext);
+  if (running) return running;
+
+  // 11.
+  const run: Promise<EnsureResult> = provision(ext, pbx, source, liveCodecs, profile, input.actor).finally(() => {
+    if (inflight.get(ext) === run) inflight.delete(ext);
+  });
+  inflight.set(ext, run);
+  return run;
+}

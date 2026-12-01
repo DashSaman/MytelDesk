@@ -306,15 +306,26 @@ async function findAmportal(): Promise<string | null> {
   return null;
 }
 
+/** What applying the PBX configuration came to: ok, or the failure text the warning logged. */
+export interface ReloadOutcome {
+  ok: boolean;
+  error: string | null;
+}
+
 /**
- * Apply PBX configuration (SIP/WebRTC changes made in the PBX database).
+ * Apply PBX configuration (SIP/WebRTC changes made in the PBX database) and say what came
+ * of it.
  *   Issabel: standalone uses the native do_reload adapter and verifies completion;
  *            otherwise `amportal a r` (the GUI's "Apply Config": module_admin reload, which runs
  *            retrieve_conf and reloads Asterisk); without amportal,
  *            `retrieve_conf && asterisk -rx "core reload"`.
  *   FreePBX: `fwconsole reload`.
+ *
+ * `error` is the command's own text (stderr, else stdout, else `no output`) or a short
+ * description of what went wrong, for callers that report the failure to a user. No stack
+ * trace and no command line.
  */
-export async function reloadAsteriskSip(pbxType: string | null = null): Promise<boolean> {
+export async function reloadAsteriskSipDetail(pbxType: string | null = null): Promise<ReloadOutcome> {
   const kind = pbxKind(pbxType);
   try {
     let result: CompletedProcess;
@@ -327,19 +338,19 @@ export async function reloadAsteriskSip(pbxType: string | null = null): Promise<
           const evidence = completed as { status?: unknown; num_errors?: unknown; reload_needed?: unknown } | null;
           if (!evidence || evidence.status !== true || evidence.num_errors !== 0 || evidence.reload_needed !== false) {
             log.warning('Native Issabel Apply did not confirm error-free completion and cleared pending state');
-            return false;
+            return { ok: false, error: 'Native Issabel Apply did not confirm error-free completion' };
           }
         }
       } else {
         const amportal = await findAmportal();
         if (amportal) {
-        log.info("PBX=Issabel detected; running 'amportal a r'...");
-        result = await subprocessRun(['sudo', amportal, 'a', 'r'], { timeout: 120 });
-      } else {
-        log.info('PBX=Issabel detected; running \'retrieve_conf\' and \'asterisk -rx "core reload"\'...');
-        // A fixed command line: the shell is part of the command, nothing is built from input.
-        const cmd = '/var/lib/asterisk/bin/retrieve_conf && asterisk -rx "core reload"';
-        result = await subprocessRun(['sudo', 'bash', '-c', cmd], { timeout: 60 });
+          log.info("PBX=Issabel detected; running 'amportal a r'...");
+          result = await subprocessRun(['sudo', amportal, 'a', 'r'], { timeout: 120 });
+        } else {
+          log.info("PBX=Issabel detected; running 'retrieve_conf' and 'asterisk -rx \"core reload\"'...");
+          // A fixed command line: the shell is part of the command, nothing is built from input.
+          const cmd = '/var/lib/asterisk/bin/retrieve_conf && asterisk -rx "core reload"';
+          result = await subprocessRun(['sudo', 'bash', '-c', cmd], { timeout: 60 });
         }
       }
     } else {
@@ -348,17 +359,33 @@ export async function reloadAsteriskSip(pbxType: string | null = null): Promise<
     }
     if (result.returncode === 0) {
       log.info('Successfully reloaded Asterisk SIP / config');
-      return true;
+      return { ok: true, error: null };
     }
     const msg = (result.stderr || '').trim() || (result.stdout || '').trim() || 'no output';
     log.warning('SIP/config reload command failed (PBX=%s): %s', kind, msg);
-    return false;
+    return { ok: false, error: msg };
   } catch (e) {
-    if (e instanceof SubprocessTimeoutError) log.warning('Timeout while reloading SIP/config (PBX=%s)', kind);
-    else if ((e as NodeJS.ErrnoException).code === 'ENOENT') log.warning('Reload command not found (PBX=%s): %s', kind, e);
-    else log.warning('Error reloading SIP/config (PBX=%s): %s', kind, e);
-    return false;
+    let error: string;
+    if (e instanceof SubprocessTimeoutError) {
+      log.warning('Timeout while reloading SIP/config (PBX=%s)', kind);
+      error = `Timeout while reloading SIP/config (after ${e.timeout} seconds)`;
+    } else if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      log.warning('Reload command not found (PBX=%s): %s', kind, e);
+      error = 'Reload command not found';
+    } else {
+      log.warning('Error reloading SIP/config (PBX=%s): %s', kind, e);
+      error = e instanceof Error ? e.message : String(e);
+    }
+    return { ok: false, error };
   }
+}
+
+/**
+ * reloadAsteriskSipDetail as a boolean, for callers that only need to know whether the
+ * configuration was applied.
+ */
+export async function reloadAsteriskSip(pbxType: string | null = null): Promise<boolean> {
+  return (await reloadAsteriskSipDetail(pbxType)).ok;
 }
 
 /**

@@ -31,15 +31,28 @@ jest.mock(
       { extension: '101', name: 'Bob', webrtc: 'no' },
     ]),
     setExtensionWebrtc: jest.fn(async () => true),
+    deskHasExtension: jest.fn(async () => true),
+    writeExtensionWebrtc: jest.fn(async () => ({ ok: true })),
+    setUsersWebrtcFlag: jest.fn(async () => true),
+    insertAuditLog: jest.fn(async () => true),
   }));
 jest.mock('../src/core/security', () => ({ principalOf: (req: { principal?: unknown }) => req.principal ?? null }));
-jest.mock('../src/services/dialplan', () => ({ reloadAsteriskSip: jest.fn(async () => true) }));
-jest.mock('../src/services/sip-push', () => ({ publicHost: jest.fn(async () => '') }));
+jest.mock('../src/services/dialplan', () => ({
+  reloadAsteriskSip: jest.fn(async () => true),
+  reloadAsteriskSipDetail: jest.fn(async () => ({ ok: true, error: null })),
+  pbxApplyCommand: jest.fn(() => 'fwconsole reload'),
+}));
+jest.mock('../src/services/sip-push', () => ({
+  publicHost: jest.fn(async () => ''),
+  liveEndpointDetail: jest.fn(),
+  endpointContacts: jest.fn(async () => []),
+}));
 jest.mock('../src/api/respond', () => ({ respond: (data: unknown) => ({ data }) }));
 
 import * as dbm from '../src/db/db-manager';
-import { publicHost } from '../src/services/sip-push';
-import { reloadAsteriskSip } from '../src/services/dialplan';
+import { endpointContacts, liveEndpointDetail, publicHost } from '../src/services/sip-push';
+import { reloadAsteriskSip, reloadAsteriskSipDetail } from '../src/services/dialplan';
+import { resetProvisioningState } from '../src/services/webrtc-readiness';
 import { AUTH_POLICY } from '../src/api/routing';
 import { DEFAULT_STUN_SERVERS, pjsipTransportType, SoftphoneController } from '../src/api/routes/softphone.controller';
 
@@ -48,12 +61,42 @@ const mocked = (fn: unknown) => fn as jest.Mock;
 const AGENT = { id: 7, username: 'ann', role: 'agent', extension: '100', allowed_agent_extensions: ['100'] };
 const USER_ROW = { id: 7, username: 'ann', extension: '100', name: 'Ann', role: 'agent', is_active: 1, password_hash: 'hash:pw' };
 
+// The live endpoint of AMI PJSIPShowEndpoint, as Asterisk 20 on Issabel answers it.
+const READY_DETAIL: Record<string, string> = {
+  ObjectName: '100',
+  MediaEncryption: 'dtls',
+  IceSupport: 'true',
+  UseAvpf: 'true',
+  RtcpMux: 'true',
+  DtlsCertFile: '',
+  DtlsAutoGenerateCert: 'Yes',
+  Transport: '',
+  Allow: '(ulaw|alaw|gsm|opus|g729)',
+};
+const PLAIN_DETAIL: Record<string, string> = {
+  ObjectName: '100',
+  MediaEncryption: 'no',
+  IceSupport: 'false',
+  UseAvpf: 'false',
+  RtcpMux: 'false',
+  DtlsCertFile: '',
+  DtlsAutoGenerateCert: 'No',
+  Transport: 'transport-udp',
+  Allow: '(ulaw|alaw|gsm)',
+};
+const WS_CONTACT = {
+  id: 'c1',
+  uri: 'sip:jesd58h7@127.0.0.1:39480;transport=ws;x-ast-orig-host=6as8g8oscmdr.invalid:0',
+  user_agent: 'SIP.js/0.21.1',
+  expires: 600,
+};
+
 function req(over: Record<string, unknown> = {}, headers: Record<string, string> = { host: '10.0.0.5' }) {
   const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
   return { params: {}, query: {}, body: {}, principal: AGENT, header: (n: string) => lower[n.toLowerCase()], ...over } as never;
 }
 
-const ENV_KEYS = ['OPDESK_DOMAIN', 'NGINX_HTTPS_PORT', 'WEBRTC_PBX_SERVER', 'OPDESK_BASE_PATH'];
+const ENV_KEYS = ['OPDESK_DOMAIN', 'NGINX_HTTPS_PORT', 'WEBRTC_PBX_SERVER', 'OPDESK_BASE_PATH', 'WEBRTC_AUTO_PROVISION', 'OPDESK_SHADOW', 'PBX'];
 beforeEach(() => {
   jest.clearAllMocks();
   for (const k of Object.keys(settings)) delete settings[k];
@@ -63,6 +106,14 @@ beforeEach(() => {
   mocked(dbm.getUserByExtension).mockResolvedValue({ ...USER_ROW });
   mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE });
   mocked(publicHost).mockResolvedValue('');
+  // Readiness: a capable live endpoint, nothing to provision.
+  resetProvisioningState();
+  mocked(liveEndpointDetail).mockResolvedValue({ ...READY_DETAIL });
+  mocked(endpointContacts).mockResolvedValue([]);
+  mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: true, error: null });
+  mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: true });
+  mocked(dbm.deskHasExtension).mockResolvedValue(true);
+  mocked(dbm.setUsersWebrtcFlag).mockResolvedValue(true);
 });
 
 describe('/api/webrtc/config', () => {
@@ -92,7 +143,15 @@ describe('/api/webrtc/config', () => {
   test('host from the request, plus the Nginx port when the Host header has none', async () => {
     process.env.NGINX_HTTPS_PORT = '8443';
     mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: '100' });
-    expect(await ctl.webrtcConfig(req())).toEqual({ server: 'wss://10.0.0.5:8443/sip-ws', extension: '100', extension_secret: 's3cret' });
+    expect(await ctl.webrtcConfig(req())).toEqual({
+      server: 'wss://10.0.0.5:8443/sip-ws',
+      extension: '100',
+      extension_secret: 's3cret',
+      webrtc_ready: true,
+      provisioning: 'ready',
+      notice: null,
+      ice_servers: DEFAULT_STUN_SERVERS,
+    });
   });
 
   test('a bare IP becomes the configured domain; the legacy :8089 setting is ignored', async () => {
@@ -100,7 +159,43 @@ describe('/api/webrtc/config', () => {
     settings.WEBRTC_PBX_SERVER = 'wss://10.0.0.5:8089/ws';
     mocked(dbm.getUserWebrtcCredentials).mockResolvedValue(null);
     const r = req({}, { 'x-forwarded-host': '10.0.0.5:8443, proxy', host: 'ignored' });
-    expect(await ctl.webrtcConfig(r)).toEqual({ server: 'wss://pbx.example.com:8443/sip-ws', extension: null, extension_secret: null });
+    expect(await ctl.webrtcConfig(r)).toEqual({
+      server: 'wss://pbx.example.com:8443/sip-ws',
+      extension: null,
+      extension_secret: null,
+      webrtc_ready: false,
+      provisioning: 'none',
+      notice: null,
+      ice_servers: DEFAULT_STUN_SERVERS,
+    });
+  });
+
+  test('an endpoint that already carries WebRTC answers ready and touches nothing', async () => {
+    mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: '100' });
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({
+      server: 'wss://10.0.0.5/sip-ws',
+      extension: '100',
+      extension_secret: 's3cret',
+      webrtc_ready: true,
+      provisioning: 'ready',
+      notice: null,
+    });
+    expect(out.ice_servers).toEqual(DEFAULT_STUN_SERVERS);
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+
+  test('a browser-only extension is provisioned by the first call and the answer says so', async () => {
+    mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: '100' });
+    mocked(liveEndpointDetail).mockResolvedValueOnce({ ...PLAIN_DETAIL }).mockResolvedValue({ ...READY_DETAIL });
+    mocked(endpointContacts).mockResolvedValue([WS_CONTACT]);
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: true, provisioning: 'provisioned', notice: null, extension: '100', extension_secret: 's3cret' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, null, { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith(null);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
   });
 
   test('a stored URL wins', async () => {
