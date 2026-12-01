@@ -280,6 +280,32 @@ describe('gateway over a fake AMI', () => {
     expect(await sipPush.liveEndpointDetail('999')).toBeNull();
   });
 
+  test('every ContactStatus event reaches the listener, including Removed', async () => {
+    const listener = jest.fn();
+    sipPush.setContactStatusListener(listener);
+    const removed = { Event: 'ContactStatus', ContactStatus: 'Removed', AOR: '100', URI: PN_URI, EndpointName: '100' };
+    fake.push(removed);
+    await waitFor(() => listener.mock.calls.length > 0);
+    expect(listener).toHaveBeenCalledTimes(1);
+    // the message as parsed, its string values unchanged
+    expect(listener.mock.calls[0][0]).toMatchObject({ ContactStatus: 'Removed', AOR: '100', URI: PN_URI, EndpointName: '100' });
+
+    sipPush.setContactStatusListener(null);
+    fake.push(removed);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  test("a listener that throws does not break the gateway's own handling", async () => {
+    sipPush.registeredAt.delete('100');
+    sipPush.setContactStatusListener(() => {
+      throw new Error('listener bug');
+    });
+    fake.push({ Event: 'ContactStatus', ContactStatus: 'Created', AOR: '100', URI: PN_URI, EndpointName: '100' });
+    await waitFor(() => sipPush.registeredAt.has('100'));
+    sipPush.setContactStatusListener(null);
+  });
+
   test('without an AMI client the live state is unknown', async () => {
     await sipPush.stop();
     expect(await sipPush.liveEndpointDetail('100')).toBeNull();

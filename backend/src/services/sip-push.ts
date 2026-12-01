@@ -370,6 +370,21 @@ export const pending = new Map<string, PendingWake>(); // dialplan UNIQUEID -> w
 export const registeredAt = new Map<string, number>(); // extension -> time a mobile contact was last Created
 const settings = { marker: DEFAULT_MARKER, enabled: false };
 
+/** Receives every ContactStatus event before onContactStatus applies its own filter. */
+export type ContactStatusListener = (ev: AmiMessage) => void;
+let contactStatusListener: ContactStatusListener | null = null;
+
+/**
+ * Register the listener that is called for every ContactStatus event the gateway's AMI client
+ * routes here, or remove it with null. It runs before this module's own handling, which only
+ * acts on Created and Reachable: the WebRTC zombie guard (services/webrtc-zombie-guard) needs
+ * the other statuses too, Removed above all. A listener that throws cannot break the gateway's
+ * own handling.
+ */
+export function setContactStatusListener(fn: ContactStatusListener | null): void {
+  contactStatusListener = fn;
+}
+
 /** Apply the Mobile Wake settings that matter at run time (the dialplan holds the rest). */
 export function configure(opts: { marker?: string | null; enabled?: boolean | null } = {}): void {
   if (opts.marker !== null && opts.marker !== undefined) settings.marker = opts.marker.trim();
@@ -436,8 +451,19 @@ async function remember(extension: string, pn: PnParams, uri: string, userAgent 
   await reloadBindings();
 }
 
-/** A ContactStatus event: a Created mobile contact marks the extension ready; a pn-* URI is learned. */
+/**
+ * A ContactStatus event: a Created mobile contact marks the extension ready; a pn-* URI is learned.
+ * The listener registered with setContactStatusListener sees every event first, including the
+ * statuses this function ignores below.
+ */
 export function onContactStatus(ev: AmiMessage): void {
+  if (contactStatusListener) {
+    try {
+      contactStatusListener(ev);
+    } catch (e) {
+      log.debug('ContactStatus listener error: %s', e);
+    }
+  }
   const status = String(ev.ContactStatus ?? '');
   const uri = String(ev.URI ?? '');
   const extension = String(ev.AOR || ev.EndpointName || '');

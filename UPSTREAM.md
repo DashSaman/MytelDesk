@@ -36,6 +36,16 @@ Automatic provisioning can be switched off with `WEBRTC_AUTO_PROVISION`. Covered
 tests `backend/test/webrtc-readiness.spec.ts` and the extended route, database-layer and
 gateway tests.
 
+**2026-12-01:** the backend gained a zombie-call guard (new module
+`backend/src/services/webrtc-zombie-guard.ts`). Closing the browser tab in the middle of a
+call does not end the call in Asterisk, so the RFC 8599 gateway's Manager client
+(`backend/src/services/sip-push.ts`) now hands every contact status event to a registered
+listener, and the guard hangs up a channel of a WebRTC-only extension that is ringing or up
+while that extension has no registered contact left: ten seconds after the event, through the
+Manager interface, with one log line and one audit row per hung-up channel. The application
+lifespan (`backend/src/core/lifespan.ts`) starts and stops it. Covered by the new test
+`backend/test/webrtc-zombie-guard.spec.ts` and the extended gateway test.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and

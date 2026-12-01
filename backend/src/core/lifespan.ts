@@ -8,6 +8,7 @@
  *   4. Push service + SIP push
  *   5. Call-recording dialplan (when enabled)
  *   6. AMI monitor -> state bridge, agent presence, background jobs (services/realtime.ts)
+ *   7. WebRTC zombie guard (hangs up the calls of browser-only extensions that lost their contact)
  * Shutdown runs the other way round and never throws.
  *
  * OPDESK_SHADOW=1 (core/shadow.ts) runs all of this against a copy of the app database
@@ -26,6 +27,7 @@ import { enableMobileWake, enableQos, enableRecording, recordingHookConflicts } 
 import { startRealtime, stopRealtime } from '../services/realtime';
 import * as sipPush from '../services/sip-push';
 import { stopVadWorker } from '../services/vad-runner';
+import * as zombieGuard from '../services/webrtc-zombie-guard';
 import { env } from './config';
 import { getLogger } from './logger';
 import { runtime } from './runtime';
@@ -148,6 +150,9 @@ export async function startup(): Promise<void> {
     await startRealtime({ crmConnector: runtime.crmConnector, crmSyncConfig: await loadCrmSyncConfig() });
   });
 
+  // 7. After the realtime step, which it needs: the guard hangs up through runtime.monitor.
+  await optional('WebRTC zombie guard', () => zombieGuard.startZombieGuard());
+
   for (const [name, fn] of startupSteps) await optional(name, fn);
   log.info('Startup complete');
 }
@@ -163,6 +168,8 @@ export async function shutdown(): Promise<void> {
   };
   for (const [name, fn] of [...shutdownSteps].reverse()) await step(name, fn);
 
+  // Before the realtime step, so the guard stops before the monitor disconnects.
+  await step('WebRTC zombie guard', () => zombieGuard.stopZombieGuard());
   await step('realtime', () => stopRealtime());
   // Close every open socket so clients reconnect to the next process.
   await step('websockets', () => closeWebSockets());
