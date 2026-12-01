@@ -1,8 +1,9 @@
 import { useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { Headphones, X } from 'lucide-react';
+import { Headphones, X, AlertTriangle, RotateCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useWebPhoneContext } from '../contexts/WebPhoneContext';
+import { noticeTextKey } from '../lib/webrtcConfig';
 import { Softphone } from './Softphone';
 import { isTopmostTrap, useFocusTrap, useInert } from './ui/focus';
 
@@ -28,7 +29,15 @@ export function FloatingSoftphone({ open, onOpenChange }: FloatingSoftphoneProps
     hasActiveCall,
     isCallAnswered,
     isOutgoingRinging,
+    notice,
+    configLoading,
+    refetchConfig,
   } = useWebPhoneContext();
+
+  // A documented code shows its localized reason; an unknown code shows the
+  // server's administrator message instead.
+  const noticeKey = notice ? noticeTextKey(notice.code) : null;
+  const noticeLine = noticeKey ? t(noticeKey) : (notice?.adminText ?? '');
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
@@ -111,13 +120,36 @@ export function FloatingSoftphone({ open, onOpenChange }: FloatingSoftphoneProps
         <Softphone />
       </motion.div>
 
+      {/* Readiness notice (WEBRTC-07): outside the popover, so it stays visible while the
+          dialer is closed. Retry only refetches the config; App.tsx's auto-connect effect
+          connects once the refetched config is ready (a second explicit connect would
+          replace the phone mid-handshake). */}
+      {notice && !open && (
+        <div className="softphone-webrtc-chip" role="status" aria-live="polite">
+          <AlertTriangle size={16} className="softphone-webrtc-chip-icon" aria-hidden />
+          <span className="softphone-webrtc-chip-text">
+            <strong>{t('softphone.webrtc.title')}</strong>
+            {noticeLine && <span>{noticeLine}</span>}
+          </span>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            disabled={configLoading}
+            onClick={() => { void refetchConfig(); }}
+          >
+            <RotateCw size={14} />
+            {t('softphone.webrtc.retry')}
+          </button>
+        </div>
+      )}
+
       <button
         type="button"
         className={fabClass}
         onClick={() => onOpenChange(!open)}
         aria-label={open ? t('softphone.closeDialer') : t('softphone.openDialer')}
         aria-pressed={open}
-        title={isConnected ? t('header.softphoneRegistered') : t('header.softphoneNotRegistered')}
+        title={notice ? t('softphone.webrtc.title') : isConnected ? t('header.softphoneRegistered') : t('header.softphoneNotRegistered')}
       >
         {open && !incomingCall && !inCall ? <X size={24} /> : <Headphones size={24} />}
         <span className="softphone-fab-dot" aria-hidden />

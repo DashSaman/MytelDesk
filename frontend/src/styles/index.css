@@ -3635,6 +3635,52 @@ select.form-input option:checked {
   box-shadow: 0 12px 48px rgb(var(--scrim-rgb) / 0.6);
 }
 
+/* Readiness notice chip (WEBRTC-07): beside the FAB on its inline-start side, so it
+   mirrors in RTL with no direction rule. Its offsets repeat the FAB's own ones above
+   (inline-end offset + 58px width + 12px gap); change them together. */
+.softphone-webrtc-chip {
+  position: fixed;
+  inset-block-end: calc(20px + env(safe-area-inset-bottom, 0px));
+  inset-inline-end: calc(clamp(16px, 4vw, 28px) + 58px + 12px);
+  z-index: var(--z-fab);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-inline-size: min(340px, calc(100vw - clamp(16px, 4vw, 28px) - 58px - 12px - 16px));
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--accent-warning);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  font-size: var(--text-sm);
+  line-height: 1.7; /* Persian needs a taller line box than the Latin 1.5 */
+  overflow-wrap: anywhere;
+}
+
+.softphone-webrtc-chip-icon {
+  flex: 0 0 auto;
+  color: var(--accent-warning);
+}
+
+.softphone-webrtc-chip-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.softphone-webrtc-chip-text strong {
+  font-size: var(--text-md);
+}
+
+/* The administrator line inside the popover's Alert (English, left to right). */
+.softphone-webrtc-detail {
+  font-size: var(--text-xs);
+  overflow-wrap: anywhere;
+}
+
 /* ── Contact Center Mode: agent presence bar (softphone + reusable) ────────── */
 .agent-bar {
   display: flex;

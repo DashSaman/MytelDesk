@@ -24,6 +24,7 @@ import {
 import type { LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useWebPhoneContext } from '../contexts/WebPhoneContext';
+import { noticeTextKey } from '../lib/webrtcConfig';
 import { useAudioLevels } from '../hooks/useAudioLevels';
 import { AgentStatusHeader } from './AgentStatusHeader';
 import { Alert } from './ui';
@@ -78,6 +79,8 @@ export function Softphone() {
     hasActiveCall,
     isCallAnswered,
     isOutgoingRinging,
+    notice,
+    webrtcReady,
     makeCall,
     hangup,
     addDigit,
@@ -147,6 +150,12 @@ export function Softphone() {
   }, [outcome]);
   const outcomeNotice = outcome && outcome.seq !== expiredOutcomeSeq ? outcome.status : null;
 
+  // The dial pad needs a registration and an extension that can carry WebRTC media: while
+  // the server says it cannot, no call can succeed even with a number entered.
+  const dialDisabled = !isConnected || !webrtcReady;
+  // A documented notice code has a localized reason; null for any other code.
+  const noticeKey = notice ? noticeTextKey(notice.code) : null;
+
   // Force a fresh registration: drop the current (possibly stuck) WebPhone first so
   // connect()'s "already connecting" guard doesn't swallow the attempt.
   const reconnect = () => {
@@ -201,7 +210,7 @@ export function Softphone() {
       onCall={hasActiveCall}
       ringing={!!incomingCall}
       {...(withConfigActions
-        ? { onRefresh: refetchConfig, refreshDisabled: configLoading, onReconnect: reconnect }
+        ? { onRefresh: refetchConfig, refreshDisabled: configLoading, ...(webrtcReady ? { onReconnect: reconnect } : {}) }
         : {})}
     />
   );
@@ -454,7 +463,7 @@ export function Softphone() {
                   type="button"
                   className="softphone-dialpad-key"
                   onClick={() => addDigit(digit)}
-                  disabled={!isConnected}
+                  disabled={dialDisabled}
                 >
                   <span className="softphone-dialpad-digit">{digit}</span>
                   {letters && <span className="softphone-dialpad-letters">{letters}</span>}
@@ -469,7 +478,7 @@ export function Softphone() {
             type="button"
             className="softphone-bottom-btn softphone-call-btn"
             onClick={hasActiveCall ? hangup : () => makeCall()}
-            disabled={!isConnected || (!hasActiveCall && !dialNumber.trim() && !lastDialedNumber)}
+            disabled={dialDisabled || (!hasActiveCall && !dialNumber.trim() && !lastDialedNumber)}
             title={hasActiveCall ? t('common.endCall') : t('softphone.answer')}
             aria-label={hasActiveCall ? t('common.endCall') : t('softphone.answer')}
           >
@@ -491,6 +500,30 @@ export function Softphone() {
       {/* Config / Connect strip */}
       {configError && (
         <Alert className="softphone-alert">{configError}</Alert>
+      )}
+      {/* Why the browser phone cannot be used (WEBRTC-07): the full reason, with retry. */}
+      {notice && (
+        <Alert
+          className="softphone-alert"
+          tone="warning"
+          action={
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              disabled={configLoading}
+              onClick={() => { void refetchConfig(); }}
+            >
+              {t('softphone.webrtc.retry')}
+            </button>
+          }
+        >
+          <strong>{t('softphone.webrtc.title')}</strong>
+          {noticeKey && <div>{t(noticeKey)}</div>}
+          {/* The administrator text is English: its own left-to-right island inside the RTL page. */}
+          {notice.adminText && (
+            <div className="u-fg-muted softphone-webrtc-detail" dir="ltr">{notice.adminText}</div>
+          )}
+        </Alert>
       )}
       {status === 'error' && config?.server?.trim().startsWith('wss://') && (() => {
         const s = config.server.trim().replace(/^wss:\/\//, '').split('/')[0];
