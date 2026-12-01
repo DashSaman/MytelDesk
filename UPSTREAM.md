@@ -41,7 +41,8 @@ gateway tests.
 call does not end the call in Asterisk, so the RFC 8599 gateway's Manager client
 (`backend/src/services/sip-push.ts`) now hands every contact status event to a registered
 listener, and the guard hangs up a channel of a WebRTC-only extension that is ringing or up
-while that extension has no registered contact left: ten seconds after the event, through the
+while that extension has no registered contact left: ten seconds after the event, and every
+five minutes over the extensions of the active Desk users as the safety net, through the
 Manager interface, with one log line and one audit row per hung-up channel. The application
 lifespan (`backend/src/core/lifespan.ts`) starts and stops it. Covered by the new test
 `backend/test/webrtc-zombie-guard.spec.ts` and the extended gateway test.

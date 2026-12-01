@@ -20,7 +20,9 @@
  * A read that fails answers "nothing to do", never a hang-up.
  *
  * Triggers: every ContactStatus event of that AOR (after ZOMBIE_GRACE_SECONDS: a plain page
- * reload drops every contact for a moment, so the browser may be coming back).
+ * reload drops every contact for a moment, so the browser may be coming back), and -- as the
+ * safety net for an event that never reached the Desk -- a sweep every ZOMBIE_SWEEP_SECONDS
+ * over the extensions of the active Desk users.
  *
  * The reads go through the gateway's AMI client (services/sip-push), the one state-changing
  * action -- Hangup -- through the call monitor's connection, as hangupCall does. A shadow
@@ -32,7 +34,7 @@
 
 import { auditDetailText, redactAuditDetail } from '../core/audit';
 import { getLogger } from '../core/logger';
-import { createTask } from '../core/py';
+import { createTask, truthy } from '../core/py';
 import { runtime } from '../core/runtime';
 import { shadowMode } from '../core/shadow';
 import * as dbm from '../db/db-manager';
@@ -48,6 +50,9 @@ const log = getLogger('services.webrtc_zombie_guard');
 
 /** Seconds between a ContactStatus event and the check of its AOR: the browser may be coming back. */
 export const ZOMBIE_GRACE_SECONDS = 10;
+
+/** Seconds between two sweeps over the extensions of the active Desk users. */
+export const ZOMBIE_SWEEP_SECONDS = 300;
 
 /** One channel of AMI CoreShowChannels, as far as the decision reads it. */
 export interface ChannelRow {
@@ -118,6 +123,10 @@ export function zombieChannels(
 const grace = new Map<string, ReturnType<typeof setTimeout>>();
 /** The extensions being checked right now: one check per extension at a time. */
 const checking = new Set<string>();
+/** The sweep interval while the guard runs. */
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+/** True while a sweep runs: one sweep at a time. */
+let sweeping = false;
 let running = false;
 
 /** A timer must never keep the process alive. unref() exists on Node, not under every fake timer. */
@@ -215,9 +224,51 @@ export function onContactStatus(ev: AmiMessage): void {
   grace.set(aor, timer);
 }
 
+// ---------------------------------------------------------------------------
+// The sweep (the safety net for an event that never reached the Desk)
+// ---------------------------------------------------------------------------
+
 /**
- * Start the guard: it listens to the ContactStatus events from now on. It hangs up through the
- * call monitor, so without one (the realtime step could not connect) nothing is registered.
+ * The extensions to sweep: those of the active Desk users, distinct, in first-seen order.
+ * `users` are the rows of db-manager getAllUsers; only `extension` and `is_active` are read.
+ */
+export function activeDeskExtensions(users: readonly Readonly<Record<string, unknown>>[] | null | undefined): string[] {
+  const out: string[] = [];
+  for (const user of users ?? []) {
+    if (!truthy(user?.is_active)) continue;
+    const extension = String(user.extension ?? '').trim();
+    if (extension && !out.includes(extension)) out.push(extension);
+  }
+  return out;
+}
+
+/**
+ * Check every extension of an active Desk user, one after the other. Answers how many channels
+ * were hung up. One sweep at a time: a second call while one runs answers 0 at once. A failed
+ * user read is logged and changes nothing.
+ */
+export async function sweepZombies(): Promise<number> {
+  if (sweeping) return 0;
+  sweeping = true;
+  try {
+    const users = await dbm.getAllUsers();
+    let hung = 0;
+    for (const extension of activeDeskExtensions(users)) {
+      hung += (await checkExtensionZombies(extension)).length;
+    }
+    return hung;
+  } catch (e) {
+    log.error('zombie guard: sweep failed: %s', e);
+    return 0;
+  } finally {
+    sweeping = false;
+  }
+}
+
+/**
+ * Start the guard: it listens to the ContactStatus events from now on, and sweeps the active
+ * Desk users' extensions every ZOMBIE_SWEEP_SECONDS. It hangs up through the call monitor, so
+ * without one (the realtime step could not connect) nothing is registered.
  */
 export function startZombieGuard(): void {
   if (running) return;
@@ -227,22 +278,31 @@ export function startZombieGuard(): void {
   }
   running = true;
   sipPush.setContactStatusListener((ev) => onContactStatus(ev));
-  log.info('zombie guard started (grace %ss)', ZOMBIE_GRACE_SECONDS);
+  sweepTimer = setInterval(() => {
+    if (running) createTask(sweepZombies());
+  }, ZOMBIE_SWEEP_SECONDS * 1000);
+  unrefTimer(sweepTimer);
+  log.info('zombie guard started (grace %ss, sweep every %ss)', ZOMBIE_GRACE_SECONDS, ZOMBIE_SWEEP_SECONDS);
 }
 
 /**
- * Stop the guard: pending checks are dropped and no event is acted on any more. A check that
- * is already reading Asterisk finishes on its own. Calling it twice is harmless.
+ * Stop the guard: pending checks and the sweep interval are dropped, and no event is acted on
+ * any more. A check that is already reading Asterisk finishes on its own. Twice is harmless.
  */
 export function stopZombieGuard(): void {
   for (const timer of grace.values()) clearTimeout(timer);
   grace.clear();
+  if (sweepTimer !== null) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
   running = false;
   sipPush.setContactStatusListener(null);
 }
 
-/** The tests' reset: stopped, and no check remembered as running. */
+/** The tests' reset: stopped, and no check and no sweep remembered as running. */
 export function resetZombieGuardForTests(): void {
   stopZombieGuard();
   checking.clear();
+  sweeping = false;
 }

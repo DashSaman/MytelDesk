@@ -73,10 +73,21 @@ const HANGUP_OK = 'Response: Success\r\nActionID: x\r\nMessage: Channel Hungup\r
 /** What the gateway's AMI client delivers when the browser's contact is removed. */
 const REMOVED = { Event: 'ContactStatus', ContactStatus: 'Removed', AOR: '2', URI: WS_CONTACT.uri, EndpointName: '2' };
 
-/** The grace period in milliseconds, read from the module (never a second number to keep in step). */
+/** The grace period and the sweep interval in milliseconds, read from the module (never a second number to keep in step). */
 const GRACE = guard.ZOMBIE_GRACE_SECONDS * 1000;
+const SWEEP = guard.ZOMBIE_SWEEP_SECONDS * 1000;
 /** One CoreShowChannel row. */
 const row = (Channel: string, state: Partial<guard.ChannelRow> = {}): guard.ChannelRow => ({ Channel, ...state });
+/** The Desk users as getAllUsers answers them: two on extension 2 (one padded), an inactive one, one without an extension. */
+const USERS = [
+  { id: 1, username: 'admin', extension: '2', is_active: 1 },
+  { id: 2, username: 'agent2', extension: ' 2 ', is_active: 1 },
+  { id: 3, username: 'gone', extension: '3', is_active: 0 },
+  { id: 4, username: 'noext', extension: null, is_active: 1 },
+  { id: 5, username: 'agent6002', extension: 6002, is_active: 1 },
+];
+/** One active Desk user, on extension 2. */
+const ONE_USER = [{ id: 1, username: 'admin', extension: '2', is_active: 1 }];
 
 type Listener = (ev: Record<string, unknown>) => void;
 
@@ -116,9 +127,10 @@ beforeEach(() => {
   jest.clearAllMocks();
   delete process.env.OPDESK_SHADOW;
   runtimeMock.monitor = monitorFake;
-  // The starting point of the wired paths: a WebRTC endpoint without a contact, nothing on the line.
+  // The starting point of the wired paths: a WebRTC endpoint without a contact, nothing on the line, no Desk user.
   mocked(liveEndpointDetail).mockResolvedValue({ ...DTLS_DETAIL });
   mocked(endpointContacts).mockResolvedValue([]);
+  mocked(dbm.getAllUsers).mockResolvedValue([]);
   mocked(dbm.insertAuditLog).mockResolvedValue(true);
   monitorFake.sendActionWithEvents.mockResolvedValue([]);
   monitorFake.sendAsync.mockResolvedValue(HANGUP_OK);
@@ -203,6 +215,16 @@ describe('zombieChannels', () => {
     expect(guard.zombieChannels('2w', DTLS_DETAIL, [], [row('PJSIP/2w-0000001e', { ChannelState: '6' })])).toEqual(['PJSIP/2w-0000001e']);
     expect(guard.zombieChannels('2w', DTLS_DETAIL, [], [row('PJSIP/2-00000000', { State: 'Up' })])).toEqual([]);
     expect(guard.zombieChannels('2', DTLS_DETAIL, [], [row('PJSIP/2w-0000001e', { State: 'Up' })])).toEqual([]);
+  });
+});
+
+describe('activeDeskExtensions', () => {
+  test("the active Desk users' extensions: distinct, trimmed, first seen first", () => {
+    expect(guard.activeDeskExtensions(USERS)).toEqual(['2', '6002']);
+    expect(guard.activeDeskExtensions([])).toEqual([]);
+    expect(guard.activeDeskExtensions(null)).toEqual([]);
+    // is_active is read with Python truthiness: a NULL column is an inactive account, as authenticateUser reads it
+    expect(guard.activeDeskExtensions([{ extension: '7' }, { extension: '8', is_active: null }, { extension: '9', is_active: '1' }])).toEqual(['9']);
   });
 });
 
@@ -378,5 +400,204 @@ describe('zombie guard', () => {
     await jest.advanceTimersByTimeAsync(GRACE);
     expect(liveEndpointDetail).not.toHaveBeenCalled();
     expectNothingTouched();
+  });
+
+  test('start leaves one interval behind and stop clears it', () => {
+    guard.startZombieGuard();
+    guard.startZombieGuard(); // already running: neither a second listener nor a second interval
+    expect(setContactStatusListener).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(1);
+    guard.stopZombieGuard();
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  // -------------------------------------------------------------------------
+  // The remaining safety cases of one check
+  // -------------------------------------------------------------------------
+
+  test('two zombies are hung up and audited one by one', async () => {
+    guard.startZombieGuard();
+    monitorFake.sendActionWithEvents.mockResolvedValue([
+      { ...ZOMBIE_ROW },
+      { ...ZOMBIE_ROW, Channel: 'PJSIP/2-00000001', Uniqueid: '1770000000.2' },
+    ]);
+    const info = spyLog('info');
+    expect(await guard.checkExtensionZombies('2')).toEqual(['PJSIP/2-00000000', 'PJSIP/2-00000001']);
+    expect(monitorFake.sendAsync.mock.calls.map((call) => call[1])).toEqual([
+      { Channel: 'PJSIP/2-00000000' },
+      { Channel: 'PJSIP/2-00000001' },
+    ]);
+    // one row per channel, each naming its own channel
+    expect(mocked(dbm.insertAuditLog).mock.calls.map((call) => [call[2].entityId, call[2].summary])).toEqual([
+      ['2', 'zombie guard: hung up PJSIP/2-00000000'],
+      ['2', 'zombie guard: hung up PJSIP/2-00000001'],
+    ]);
+    expect(mocked(dbm.insertAuditLog).mock.calls.map((call) => JSON.parse(call[2].detail).uniqueid)).toEqual(['1770000000.1', '1770000000.2']);
+    expect(info).toHaveBeenCalledTimes(2);
+  });
+
+  test('a refused hang-up is logged and not audited', async () => {
+    guard.startZombieGuard();
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...ZOMBIE_ROW }]);
+    const error = spyLog('error');
+    const info = spyLog('info');
+
+    monitorFake.sendAsync.mockResolvedValue('Response: Error\r\nActionID: x\r\nMessage: No such channel\r\n\r\n');
+    expect(await guard.checkExtensionZombies('2')).toEqual([]);
+
+    monitorFake.sendAsync.mockResolvedValue(null); // no response at all
+    expect(await guard.checkExtensionZombies('2')).toEqual([]);
+
+    expect(monitorFake.sendAsync).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(error.mock.calls[0][0]).toBe('zombie guard: hangup of %s on extension %s failed: %s');
+    expect(String(error.mock.calls[0][3])).toContain('No such channel');
+    expect(error.mock.calls[1][3]).toBe('no response');
+    expect(info).not.toHaveBeenCalled();
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled();
+  });
+
+  test('a failing audit write does not undo the hang-up, nor stop the next one', async () => {
+    guard.startZombieGuard();
+    monitorFake.sendActionWithEvents.mockResolvedValue([
+      { ...ZOMBIE_ROW },
+      { ...ZOMBIE_ROW, Channel: 'PJSIP/2-00000001' },
+    ]);
+    mocked(dbm.insertAuditLog).mockRejectedValue(new Error('audit_log is read-only'));
+    const error = spyLog('error');
+    expect(await guard.checkExtensionZombies('2')).toEqual(['PJSIP/2-00000000', 'PJSIP/2-00000001']);
+    expect(monitorFake.sendAsync).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(2);
+  });
+
+  test('when the channel list cannot be read nothing is hung up', async () => {
+    guard.startZombieGuard();
+    monitorFake.sendActionWithEvents.mockResolvedValue(null);
+    expect(await guard.checkExtensionZombies('2')).toEqual([]);
+    expect(monitorFake.sendAsync).not.toHaveBeenCalled();
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled();
+  });
+
+  test('unknown contacts are never taken for none', async () => {
+    guard.startZombieGuard();
+    mocked(endpointContacts).mockResolvedValue(null);
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...ZOMBIE_ROW }]);
+    expect(await guard.checkExtensionZombies('2')).toEqual([]);
+    expectNothingTouched();
+  });
+
+  test('a check that is already running is not started twice', async () => {
+    guard.startZombieGuard();
+    let release: (rows: unknown[]) => void = () => undefined;
+    monitorFake.sendActionWithEvents.mockImplementationOnce(() => new Promise((resolve) => {
+      release = resolve;
+    }));
+    const first = guard.checkExtensionZombies('2');
+    const second = guard.checkExtensionZombies('2');
+    expect(await second).toEqual([]); // at once: the first is still reading Asterisk
+    await settle();
+    expect(liveEndpointDetail).toHaveBeenCalledTimes(1);
+    expect(monitorFake.sendActionWithEvents).toHaveBeenCalledTimes(1);
+
+    release([{ ...ZOMBIE_ROW }]);
+    expect(await first).toEqual(['PJSIP/2-00000000']);
+    expect(monitorFake.sendAsync).toHaveBeenCalledTimes(1);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+
+    // the first is over: the extension is not left as "being checked"
+    monitorFake.sendActionWithEvents.mockResolvedValue([]);
+    expect(await guard.checkExtensionZombies('2')).toEqual([]);
+    expect(liveEndpointDetail).toHaveBeenCalledTimes(2);
+  });
+
+  test('a thrown error is contained', async () => {
+    guard.startZombieGuard();
+    monitorFake.sendActionWithEvents.mockRejectedValue(new Error('AMI gone'));
+    const error = spyLog('error');
+    expect(await guard.checkExtensionZombies('2')).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe('zombie guard: check of extension %s failed: %s');
+    expect(monitorFake.sendAsync).not.toHaveBeenCalled();
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled();
+
+    // contained: the next check runs again
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...ZOMBIE_ROW }]);
+    expect(await guard.checkExtensionZombies('2')).toEqual(['PJSIP/2-00000000']);
+  });
+});
+
+describe('zombie guard sweep', () => {
+  test("the sweep checks every active user's extension once", async () => {
+    mocked(dbm.getAllUsers).mockResolvedValue(USERS);
+    mocked(liveEndpointDetail).mockImplementation(async (extension: string) => (extension === '2' ? { ...DTLS_DETAIL } : { ...PLAIN_DETAIL }));
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...ZOMBIE_ROW, Channel: 'PJSIP/2-00000003' }]);
+    guard.startZombieGuard();
+
+    await jest.advanceTimersByTimeAsync(SWEEP - 1);
+    expect(dbm.getAllUsers).not.toHaveBeenCalled();
+
+    await jest.advanceTimersByTimeAsync(1);
+    expect(dbm.getAllUsers).toHaveBeenCalledTimes(1);
+    expect(mocked(liveEndpointDetail).mock.calls.map((call) => call[0])).toEqual(['2', '6002']);
+    // only extension 2 is a WebRTC endpoint, so only its channel list was read
+    expect(monitorFake.sendActionWithEvents).toHaveBeenCalledTimes(1);
+    expect(monitorFake.sendAsync).toHaveBeenCalledTimes(1);
+    expect(monitorFake.sendAsync).toHaveBeenCalledWith('Hangup', { Channel: 'PJSIP/2-00000003' });
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  test('sweepZombies answers how many channels it hung up', async () => {
+    guard.startZombieGuard();
+    mocked(dbm.getAllUsers).mockResolvedValue(USERS);
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...ZOMBIE_ROW }, { ...ZOMBIE_ROW, Channel: 'PJSIP/2-00000001' }]);
+    expect(await guard.sweepZombies()).toBe(2);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(2);
+  });
+
+  test('a stopped guard hangs up nothing from a sweep either', async () => {
+    mocked(dbm.getAllUsers).mockResolvedValue(USERS);
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...ZOMBIE_ROW }]);
+    expect(await guard.sweepZombies()).toBe(0);
+    expectNothingTouched();
+  });
+
+  test('the sweep does not overlap', async () => {
+    mocked(dbm.getAllUsers).mockResolvedValue(ONE_USER);
+    let release: (rows: unknown[]) => void = () => undefined;
+    monitorFake.sendActionWithEvents.mockImplementation(() => new Promise((resolve) => {
+      release = resolve;
+    }));
+    guard.startZombieGuard();
+
+    await jest.advanceTimersByTimeAsync(SWEEP); // the first sweep starts and waits for the channel list
+    expect(dbm.getAllUsers).toHaveBeenCalledTimes(1);
+    expect(monitorFake.sendActionWithEvents).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(SWEEP); // the next interval: the first sweep still runs
+    expect(dbm.getAllUsers).toHaveBeenCalledTimes(1);
+
+    release([{ ...ZOMBIE_ROW }]);
+    await settle();
+    expect(monitorFake.sendAsync).toHaveBeenCalledTimes(1);
+
+    await jest.advanceTimersByTimeAsync(SWEEP); // the first sweep is over: the next one runs
+    expect(dbm.getAllUsers).toHaveBeenCalledTimes(2);
+    expect(monitorFake.sendActionWithEvents).toHaveBeenCalledTimes(2);
+  });
+
+  test('a failing user read changes nothing', async () => {
+    mocked(dbm.getAllUsers).mockRejectedValue(new Error('database gone'));
+    const error = spyLog('error');
+    guard.startZombieGuard();
+    await jest.advanceTimersByTimeAsync(SWEEP);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe('zombie guard: sweep failed: %s');
+    expect(liveEndpointDetail).not.toHaveBeenCalled();
+    expectNothingTouched();
+
+    // the failed sweep is not left as running
+    mocked(dbm.getAllUsers).mockResolvedValue([]);
+    expect(await guard.sweepZombies()).toBe(0);
+    expect(dbm.getAllUsers).toHaveBeenCalledTimes(2);
   });
 });
