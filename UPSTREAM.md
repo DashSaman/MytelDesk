@@ -27,11 +27,14 @@ Individual modifications and subsequent dates are recorded in Git history.
 
 **2026-12-01:** the backend gained a WebRTC readiness gate with automatic provisioning in
 `GET /api/webrtc/config` (new module `backend/src/services/webrtc-readiness.ts`): the
-answer says whether Asterisk's loaded endpoint can carry the browser's media, and a
-browser-only extension is provisioned through a strict verified PBX write (every
-`asterisk.sip` row written in one transaction and read back before the commit). The manual
-WebRTC toggle uses the same strict write and reports a refused or unapplied PBX change as
-a failure instead of success.
+answer says whether Asterisk's loaded endpoint (read over the Manager interface) can carry
+the browser's media, and a browser-only extension is provisioned through a strict verified
+PBX write (every `asterisk.sip` row written in one transaction and read back before the
+commit) plus one apply of the PBX configuration. The manual WebRTC toggle uses the same
+strict write and reports a refused or unapplied PBX change as a failure instead of success.
+Automatic provisioning can be switched off with `WEBRTC_AUTO_PROVISION`. Covered by the new
+tests `backend/test/webrtc-readiness.spec.ts` and the extended route, database-layer and
+gateway tests.
 
 ## Third-party materials
 

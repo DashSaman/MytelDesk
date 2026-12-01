@@ -21,6 +21,7 @@ variables it does not manage itself. The previous version is saved as `backend/.
 | `PORT`, `OPDESK_BIND_HOST` | Where the backend (Node.js) listens (default `127.0.0.1:8765`). |
 | `OPDESK_LISTEN_PORT` | Optional. Overrides the listen port, for example to run a second instance next to the live one. |
 | `OPDESK_SHADOW` | Optional, for that second instance. `1` makes it watch-only towards the PBX: read-only AMI actions, no Asterisk config writes or reloads, no recording deletes. It still writes its own database, so point `DB_OpDesk` at a copy. |
+| `WEBRTC_AUTO_PROVISION` | Optional, as this variable or as the setting of the same name (the setting wins). `false`, `0` or `no` switches automatic WebRTC provisioning off: `GET /api/webrtc/config` then still answers `webrtc_ready` but never changes the PBX. Default: on. |
 | `NGINX_HTTPS_PORT` | The public HTTPS port. Put into the URLs OpDesk hands out (softphone `wss://`) when it is not 443. |
 | `OPDESK_DOMAIN`, `CORS_ALLOWED_ORIGINS` | The public hostname and the browser origins allowed to call the API. |
 | `JWT_SECRET` | Signs sign-in tokens. Use a long random string; changing it signs everyone out. |

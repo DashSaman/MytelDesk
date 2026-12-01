@@ -49,6 +49,7 @@ jest.mock('../src/services/sip-push', () => ({
 jest.mock('../src/api/respond', () => ({ respond: (data: unknown) => ({ data }) }));
 
 import * as dbm from '../src/db/db-manager';
+import { getLogger } from '../src/core/logger';
 import { endpointContacts, liveEndpointDetail, publicHost } from '../src/services/sip-push';
 import { reloadAsteriskSip, reloadAsteriskSipDetail } from '../src/services/dialplan';
 import { resetProvisioningState } from '../src/services/webrtc-readiness';
@@ -89,6 +90,7 @@ const WS_CONTACT = {
   user_agent: 'SIP.js/0.21.1',
   expires: 600,
 };
+const DESK_PHONE = { id: 'p1', uri: 'sip:100@10.0.0.9:5060;transport=udp', user_agent: 'Yealink T42S 66.84.0.25', expires: 3600 };
 
 function req(over: Record<string, unknown> = {}, headers: Record<string, string> = { host: '10.0.0.5' }) {
   const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
@@ -114,6 +116,7 @@ beforeEach(() => {
   mocked(dbm.deskHasExtension).mockResolvedValue(true);
   mocked(dbm.setUsersWebrtcFlag).mockResolvedValue(true);
 });
+afterEach(() => jest.restoreAllMocks());
 
 describe('/api/webrtc/config', () => {
   test('an empty server setting keeps the standalone SIP websocket prefix', async () => {
@@ -201,6 +204,154 @@ describe('/api/webrtc/config', () => {
     settings.WEBRTC_PBX_SERVER = 'wss://sip.example.com/custom';
     mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: null });
     expect((await ctl.webrtcConfig(req())).server).toBe('wss://sip.example.com/custom');
+  });
+
+  // ---- every other outcome: asserted on notice.code, never on message prose ----
+  const plain = () => {
+    mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: '100' });
+    mocked(liveEndpointDetail).mockResolvedValue({ ...PLAIN_DETAIL });
+  };
+
+  test('a desk phone registered on the extension: pending_sidecar, nothing written', async () => {
+    plain();
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE]);
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'pending_sidecar', notice: { code: 'webrtc.sidecarPending' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+
+  test('the registered devices are unknown: unknown, nothing written', async () => {
+    plain();
+    mocked(endpointContacts).mockResolvedValue(null);
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'unknown', notice: { code: 'webrtc.unknown' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('nothing known at all: unknown, nothing written', async () => {
+    plain();
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue(null);
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'unknown', notice: { code: 'webrtc.unknown' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('no SIP account in the PBX: blocked, nothing written', async () => {
+    plain();
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({});
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'blocked', notice: { code: 'webrtc.unknown' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('AMI unavailable: the database profile decides, and unknown devices are not written for', async () => {
+    plain();
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(endpointContacts).mockResolvedValue(null);
+    const unknown = await ctl.webrtcConfig(req());
+    expect(unknown).toMatchObject({ webrtc_ready: false, provisioning: 'unknown', notice: { code: 'webrtc.unknown' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE, dtls_auto_generate_cert: 'yes' });
+    const ready = await ctl.webrtcConfig(req());
+    expect(ready).toMatchObject({ webrtc_ready: true, provisioning: 'ready', notice: null });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('automatic provisioning off by the setting: disabled, nothing written', async () => {
+    plain();
+    settings.WEBRTC_AUTO_PROVISION = 'false';
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'disabled', notice: { code: 'webrtc.autoDisabled' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('the switch does not change the readiness answer: a ready endpoint still answers ready', async () => {
+    mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: '100' });
+    settings.WEBRTC_AUTO_PROVISION = 'false';
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: true, provisioning: 'ready', notice: null });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('automatic provisioning off by the environment variable: disabled, nothing written', async () => {
+    plain();
+    process.env.WEBRTC_AUTO_PROVISION = 'no';
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'disabled', notice: { code: 'webrtc.autoDisabled' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('shadow mode: blocked, nothing written', async () => {
+    plain();
+    process.env.OPDESK_SHADOW = '1';
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'blocked', notice: { code: 'webrtc.shadow' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('a denied write: failed with the sanitized reason, no reload, the flag untouched, one error line', async () => {
+    plain();
+    const errors = jest.spyOn(getLogger('services.webrtc_readiness'), 'error');
+    const denied = "UPDATE command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'";
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: denied });
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'failed', notice: { code: 'webrtc.provisionFailed', detail: denied } });
+    expect(out.notice?.detail).toContain('command denied');
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failed apply: failed with the apply error in the notice; the flag follows the successful write', async () => {
+    plain();
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'Reloading failed' });
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'failed', notice: { code: 'webrtc.provisionFailed' } });
+    expect(out.notice?.detail).toContain('Reloading failed');
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
+  });
+
+  test('applied but not live yet: pending_apply', async () => {
+    plain();
+    mocked(liveEndpointDetail).mockResolvedValueOnce({ ...PLAIN_DETAIL }).mockResolvedValueOnce({ ...PLAIN_DETAIL });
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'pending_apply', notice: { code: 'webrtc.pendingApply' } });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+  });
+
+  test('the retry memory at the route: a failed attempt is not repeated until the memory is reset', async () => {
+    plain();
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({
+      ok: false,
+      error: "UPDATE command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'",
+    });
+    const first = await ctl.webrtcConfig(req());
+    expect(first).toMatchObject({ provisioning: 'failed', notice: { code: 'webrtc.provisionFailed' } });
+    const second = await ctl.webrtcConfig(req());
+    expect(second).toMatchObject({ provisioning: 'failed', notice: { code: 'webrtc.provisionFailed' } });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    resetProvisioningState();
+    await ctl.webrtcConfig(req());
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(2);
+  });
+
+  test('a readiness check that throws answers unknown instead of failing the request', async () => {
+    plain();
+    mocked(endpointContacts).mockRejectedValue(new Error('AMI socket hung up'));
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({
+      server: 'wss://10.0.0.5/sip-ws',
+      extension: '100',
+      extension_secret: 's3cret',
+      webrtc_ready: false,
+      provisioning: 'unknown',
+      notice: { code: 'webrtc.unknown' },
+    });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
   });
 });
 

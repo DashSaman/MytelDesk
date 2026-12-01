@@ -254,8 +254,13 @@ export function notice(code: string, message: string, detail?: string | null): W
   return out;
 }
 
-// password=..., passwd: ... any secret-named assignment, quoted or bare, up to the next separator
-const SECRET_ASSIGNMENT = /\b(password|passwd|secret|token)(\s*=\s*)("[^"]*"|'[^']*'|[^\s,;)&]*)/gi;
+// A password/passwd/secret/token assignment in any of the forms logs and error bodies use --
+// password=..., DB_PASSWORD=..., password: ..., "password": "..." -- with the whole value: a
+// quoted one up to its closing quote (or the end of the text when it is never closed), else
+// the whole rest of the token (a secret may itself contain & ; :, so it is never cut short).
+// The separator may close a quoted key, but never opens the value: its quote belongs to the
+// value. The trailing \b keeps `secretary: John` and `tokens=5`, which are not secrets.
+const SECRET_ASSIGNMENT = /(password|passwd|secret|token)\b(["']?\s*[:=]\s*)("[^"]*"?|'[^']*'?|[^\s]*)/gi;
 
 /**
  * Database and command error text made safe to show a signed-in agent: whitespace collapsed,
@@ -265,7 +270,7 @@ const SECRET_ASSIGNMENT = /\b(password|passwd|secret|token)(\s*=\s*)("[^"]*"|'[^
  */
 export function sanitizeError(text: unknown): string {
   const collapsed = String(text ?? '').replace(/\s+/g, ' ').trim();
-  const redacted = collapsed.replace(SECRET_ASSIGNMENT, '$1$2<redacted>');
+  const redacted = collapsed.replace(SECRET_ASSIGNMENT, '$1=<redacted>');
   return Array.from(redacted).slice(0, 300).join('') || 'no details';
 }
 

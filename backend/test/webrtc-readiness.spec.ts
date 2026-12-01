@@ -1,0 +1,672 @@
+/**
+ * services/webrtc-readiness: the readiness helpers (pure), the provisioning (strict write, the
+ * Desk flag, one apply) and the ensureExtensionWebrtc orchestration, over mocked db-manager,
+ * dialplan and sip-push modules. No AMI, no database, no host command.
+ *
+ * The certificate the tests need is a file in a fresh temp directory: nothing here relies on
+ * a path of the machine the suite runs on.
+ */
+
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+
+const settings: Record<string, string> = {};
+/** The service's monotonic clock, under the tests' control (the retry window). */
+let now = 1000;
+
+jest.mock('../src/db/db-manager', () => ({
+  getSetting: jest.fn(async (key: string, fallback: string | null = null) => (key in settings ? settings[key] : fallback)),
+  getExtensionSipProfile: jest.fn(),
+  getPbxDefaultCodecs: jest.fn(),
+  writeExtensionWebrtc: jest.fn(),
+  setUsersWebrtcFlag: jest.fn(),
+  insertAuditLog: jest.fn(),
+}));
+jest.mock('../src/services/dialplan', () => ({ reloadAsteriskSipDetail: jest.fn() }));
+jest.mock('../src/services/sip-push', () => ({ liveEndpointDetail: jest.fn(), endpointContacts: jest.fn() }));
+// core/audit, which the service loads for its audit row, imports principalOf.
+jest.mock('../src/core/security', () => ({ principalOf: () => null }));
+jest.mock('../src/core/py', () => ({ ...jest.requireActual('../src/core/py'), monotonic: () => now }));
+
+import { getLogger, setLogLevel } from '../src/core/logger';
+import * as dbm from '../src/db/db-manager';
+import { reloadAsteriskSipDetail } from '../src/services/dialplan';
+import { endpointContacts, liveEndpointDetail } from '../src/services/sip-push';
+import * as readiness from '../src/services/webrtc-readiness';
+
+const mocked = (fn: unknown) => fn as jest.Mock;
+const EXT = '100';
+const PEM = '/etc/asterisk/keys/asterisk.pem';
+/** The verified WebSocket contact of a SIP.js browser. */
+const WS_URI = 'sip:jesd58h7@127.0.0.1:39480;transport=ws;x-ast-orig-host=6as8g8oscmdr.invalid:0';
+const PN_URI = 'sip:100@10.0.0.9:5060;transport=tcp;pn-provider=fcm;pn-prid=tok%3A1;pn-param=proj';
+const DENIED = "UPDATE command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'";
+
+// The EndpointDetail of AMI PJSIPShowEndpoint, as Asterisk 20 on Issabel answers it.
+const LIVE_READY: Record<string, string> = {
+  ObjectName: EXT,
+  MediaEncryption: 'dtls',
+  IceSupport: 'true',
+  UseAvpf: 'true',
+  RtcpMux: 'true',
+  DtlsCertFile: PEM,
+  DtlsAutoGenerateCert: 'No',
+  Transport: '',
+  Allow: '(ulaw|alaw|gsm|opus|g729)',
+};
+const LIVE_PLAIN: Record<string, string> = {
+  ObjectName: EXT,
+  MediaEncryption: 'no',
+  IceSupport: 'false',
+  UseAvpf: 'false',
+  RtcpMux: 'false',
+  DtlsCertFile: '',
+  DtlsAutoGenerateCert: 'No',
+  Transport: 'transport-udp',
+  Allow: '(ulaw|alaw|gsm)',
+};
+const PROFILE_READY: Record<string, string> = {
+  secret: 's3cret',
+  media_encryption: 'dtls',
+  ice_support: 'yes',
+  use_avpf: 'yes',
+  rtcp_mux: 'yes',
+  dtls_auto_generate_cert: 'yes',
+  allow: 'opus,ulaw',
+};
+const PROFILE_PLAIN: Record<string, string> = {
+  secret: 's3cret',
+  media_encryption: 'no',
+  ice_support: 'no',
+  use_avpf: 'no',
+  rtcp_mux: 'no',
+  allow: 'ulaw,alaw',
+  transport: 'transport-udp',
+};
+const contact = (uri: string, user_agent = '') => ({ id: uri, uri, user_agent, expires: 600 });
+
+const ENV_KEYS = ['OPDESK_SHADOW', 'WEBRTC_AUTO_PROVISION'];
+const savedEnv: Record<string, string | undefined> = {};
+let tmpDir = '';
+let certFile = '';
+
+beforeAll(() => {
+  setLogLevel('CRITICAL');
+  for (const k of ENV_KEYS) savedEnv[k] = process.env[k];
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opdesk-webrtc-readiness-'));
+  certFile = path.join(tmpDir, 'asterisk.pem');
+  fs.writeFileSync(certFile, 'not a real certificate: only that it is readable matters here\n');
+});
+
+afterAll(() => {
+  for (const k of ENV_KEYS) {
+    if (savedEnv[k] === undefined) delete process.env[k];
+    else process.env[k] = savedEnv[k] as string;
+  }
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  readiness.resetProvisioningState();
+  jest.clearAllMocks();
+  now = 1000;
+  for (const k of ENV_KEYS) delete process.env[k];
+  for (const k of Object.keys(settings)) delete settings[k];
+  // A plain live endpoint with no contacts: the starting point of every provisioning path.
+  mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN });
+  mocked(endpointContacts).mockResolvedValue([]);
+  mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: true, error: null });
+  mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: true });
+  mocked(dbm.setUsersWebrtcFlag).mockResolvedValue(true);
+  mocked(dbm.insertAuditLog).mockResolvedValue(true);
+  mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_PLAIN });
+  mocked(dbm.getPbxDefaultCodecs).mockResolvedValue(['ulaw', 'alaw']);
+});
+
+afterEach(() => jest.restoreAllMocks());
+
+/** The service's error logger, spied on: one error line per failure, none otherwise. */
+function errorLines(): jest.SpyInstance {
+  return jest.spyOn(getLogger('services.webrtc_readiness'), 'error');
+}
+
+// ---------------------------------------------------------------------------
+
+describe('readiness helpers', () => {
+  test('readinessFromLiveDetail reads the values verified live on Asterisk 20, and they are ready', () => {
+    const facts = readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: certFile });
+    expect(facts).toEqual({
+      media_encryption: 'dtls',
+      ice: true,
+      avpf: true,
+      rtcp_mux: true,
+      certificate: true,
+      codecs: ['ulaw', 'alaw', 'gsm', 'opus', 'g729'],
+    });
+    expect(readiness.isWebRTCReady(facts)).toBe(true);
+  });
+
+  test('the certificate: a generated one needs no file, a configured one has to be readable', () => {
+    expect(readiness.certificateUsable('', 'Yes')).toBe(true);
+    expect(readiness.certificateUsable(certFile, 'No')).toBe(true);
+    expect(readiness.certificateUsable(certFile, undefined)).toBe(true);
+    expect(readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' }).certificate).toBe(true);
+    expect(readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: path.join(tmpDir, 'missing.pem') })).toMatchObject({
+      certificate: false,
+    });
+    expect(readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'No' })).toMatchObject({
+      certificate: false,
+    });
+  });
+
+  test('spellings are case-insensitive: DTLS, True and Yes are ready', () => {
+    const odd = readiness.readinessFromLiveDetail({
+      MediaEncryption: 'DTLS',
+      IceSupport: 'True',
+      UseAvpf: 'Yes',
+      RtcpMux: 'TRUE',
+      DtlsCertFile: '',
+      DtlsAutoGenerateCert: 'yes',
+    });
+    expect(readiness.isWebRTCReady(odd)).toBe(true);
+    expect(readiness.isWebRTCReady(readiness.readinessFromLiveDetail(LIVE_PLAIN))).toBe(false);
+    expect(readiness.isWebRTCReady(readiness.readinessFromLiveDetail(null))).toBe(false);
+  });
+
+  test.each([
+    ['without DTLS media encryption', { media_encryption: 'no' }],
+    ['without ICE', { ice: false }],
+    ['without AVPF', { avpf: false }],
+    ['without rtcp-mux', { rtcp_mux: false }],
+    ['without a usable certificate', { certificate: false }],
+  ])('an endpoint is not ready %s', (_why, over) => {
+    const facts = { media_encryption: 'dtls', ice: true, avpf: true, rtcp_mux: true, certificate: true, codecs: ['opus'], ...over };
+    expect(readiness.isWebRTCReady(facts)).toBe(false);
+  });
+
+  test('readinessFromProfile reads the Issabel and the FreePBX spelling of the keywords', () => {
+    const issabel = readiness.readinessFromProfile({ ...PROFILE_READY, dtls_auto_generate_cert: 'yes' });
+    expect(issabel).toEqual({
+      media_encryption: 'dtls',
+      ice: true,
+      avpf: true,
+      rtcp_mux: true,
+      certificate: true,
+      codecs: ['opus', 'ulaw'],
+    });
+    const freepbx = readiness.readinessFromProfile({
+      secret: 's3cret',
+      media_encryption: 'dtls',
+      icesupport: 'yes',
+      avpf: 'yes',
+      rtcp_mux: 'yes',
+      dtls_auto_generate_cert: 'yes',
+    });
+    expect(readiness.isWebRTCReady(freepbx)).toBe(true);
+    // The certificate file of the profile is judged by the same rule.
+    expect(readiness.isWebRTCReady(readiness.readinessFromProfile({ ...PROFILE_READY, dtls_auto_generate_cert: 'no' }))).toBe(false);
+    expect(
+      readiness.isWebRTCReady(readiness.readinessFromProfile({ ...PROFILE_READY, dtls_auto_generate_cert: 'no', dtls_cert_file: certFile })),
+    ).toBe(true);
+    expect(readiness.isWebRTCReady(readiness.readinessFromProfile(PROFILE_PLAIN))).toBe(false);
+    expect(readiness.readinessFromProfile(null)).toEqual({
+      media_encryption: '',
+      ice: false,
+      avpf: false,
+      rtcp_mux: false,
+      certificate: false,
+      codecs: [],
+    });
+  });
+
+  test('parseCodecList: every list form Asterisk and the PBX GUIs write', () => {
+    expect(readiness.parseCodecList('(ulaw|alaw|gsm)')).toEqual(['ulaw', 'alaw', 'gsm']);
+    expect(readiness.parseCodecList('ulaw,alaw')).toEqual(['ulaw', 'alaw']);
+    expect(readiness.parseCodecList('ULAW&alaw')).toEqual(['ulaw', 'alaw']);
+    expect(readiness.parseCodecList('opus,ULAW&alaw,opus')).toEqual(['opus', 'ulaw', 'alaw']);
+    expect(readiness.parseCodecList('')).toEqual([]);
+    expect(readiness.parseCodecList(null)).toEqual([]);
+  });
+
+  test('hasBrowserCodec: one codec a browser can offer is enough', () => {
+    expect(readiness.hasBrowserCodec(['gsm', 'g729'])).toBe(false);
+    expect(readiness.hasBrowserCodec(['opus'])).toBe(true);
+    expect(readiness.hasBrowserCodec([])).toBe(false);
+    expect(readiness.hasBrowserCodec(null)).toBe(false);
+  });
+
+  test('contactTransport: the transport parameter of a Contact URI', () => {
+    expect(readiness.contactTransport(WS_URI)).toBe('ws');
+    expect(readiness.contactTransport('<sip:100@pbx.example.com;transport=wss>;expires=600')).toBe('wss');
+    expect(readiness.contactTransport('sip:100@10.0.0.9:5060;Transport=UDP')).toBe('udp');
+    expect(readiness.contactTransport('sip:100@pbx.example.com:5061;transport=tls')).toBe('tls');
+    expect(readiness.contactTransport('sip:100@10.0.0.9:5060')).toBeNull();
+    expect(readiness.contactTransport(PN_URI)).toBe('tcp');
+    expect(readiness.contactTransport(null)).toBeNull();
+  });
+
+  test('classifyContacts: browsers only, mixed with other devices, or unknown', () => {
+    expect(readiness.classifyContacts([])).toBe('browser-only');
+    expect(readiness.classifyContacts([contact(WS_URI, 'SIP.js/0.21.1'), contact('<sip:100@pbx.example.com;transport=wss>;expires=600')])).toBe(
+      'browser-only',
+    );
+    expect(readiness.classifyContacts([contact(WS_URI), contact('sip:100@10.0.0.9:5060;transport=udp', 'Yealink T42S 66.84.0.25')])).toBe('mixed');
+    // Registered by IP: no transport parameter at all.
+    expect(readiness.classifyContacts([contact('sip:100@10.0.0.9', 'Yealink T42S 66.84.0.25')])).toBe('mixed');
+    expect(readiness.classifyContacts([contact(PN_URI, 'Medut/1.0 (android)')])).toBe('mixed');
+    expect(readiness.classifyContacts(null)).toBe('unknown');
+  });
+
+  test('sanitizeError: collapsed, redacted, cut at 300 characters, never empty', () => {
+    expect(readiness.sanitizeError("UPDATE command denied to user 'opdesk'@'localhost'\n   for table 'asterisk'.'sip'")).toBe(DENIED);
+    expect(readiness.sanitizeError('login failed for user root password=Tr0ub4dor&3 host=10.0.0.5')).toBe(
+      'login failed for user root password=<redacted> host=10.0.0.5',
+    );
+    expect(readiness.sanitizeError("connect failed: Secret='hunter two' retry")).toBe('connect failed: Secret=<redacted> retry');
+    expect(readiness.sanitizeError('token:abc123 next')).toBe('token=<redacted> next');
+    expect(readiness.sanitizeError('{"password": "hunter2", "host": "pbx"}')).toBe('{"password=<redacted>, "host": "pbx"}');
+    // Underscore-joined names, a quoted value never closed, and a quoted key with spaces.
+    expect(readiness.sanitizeError('connect failed for DB_PASSWORD=p%40ssw0rd (errno 1045)')).toBe(
+      'connect failed for DB_PASSWORD=<redacted> (errno 1045)',
+    );
+    expect(readiness.sanitizeError("user_token = 'abc' next")).toBe('user_token=<redacted> next');
+    expect(readiness.sanitizeError(`password="hunter two`)).toBe('password=<redacted>');
+    expect(readiness.sanitizeError(`password='a; b' and more`)).toBe(`password=<redacted> and more`);
+    // The word alone is not a secret and stays; nothing of the value survives the cut.
+    expect(readiness.sanitizeError('the SIP secret is reused by too many devices')).toBe('the SIP secret is reused by too many devices');
+    expect(readiness.sanitizeError('secretary: John; tokens=5; password_hash: abc')).toBe('secretary: John; tokens=5; password_hash: abc');
+    expect(readiness.sanitizeError('PASSWORD = "a b" ok')).toBe('PASSWORD=<redacted> ok');
+    // The cut is for long error text; the redaction runs first, so a cut can never open a secret.
+    expect(readiness.sanitizeError('x'.repeat(1000))).toHaveLength(300);
+    expect(readiness.sanitizeError(`password=${'x'.repeat(400)}`)).toBe('password=<redacted>');
+    const cut = readiness.sanitizeError(`${'y'.repeat(290)} password=${'z'.repeat(50)}`);
+    expect(cut).toHaveLength(300);
+    expect(cut).not.toContain('z');
+    expect(readiness.sanitizeError(null)).toBe('no details');
+    expect(readiness.sanitizeError('')).toBe('no details');
+    expect(readiness.sanitizeError('  \n ')).toBe('no details');
+  });
+
+  test.each(['false', '0', 'no', ' FALSE '])('autoProvisionDisabled: the setting %j switches automatic provisioning off', async (value) => {
+    settings.WEBRTC_AUTO_PROVISION = value;
+    expect(await readiness.autoProvisionDisabled()).toBe(true);
+  });
+
+  test.each(['true', 'yes', '1', ''])('autoProvisionDisabled: the setting %j keeps it on', async (value) => {
+    settings.WEBRTC_AUTO_PROVISION = value;
+    expect(await readiness.autoProvisionDisabled()).toBe(false);
+  });
+
+  test('autoProvisionDisabled: an unset setting falls back to the environment variable', async () => {
+    expect(await readiness.autoProvisionDisabled()).toBe(false);
+    process.env.WEBRTC_AUTO_PROVISION = 'no';
+    expect(await readiness.autoProvisionDisabled()).toBe(true);
+    settings.WEBRTC_AUTO_PROVISION = 'true'; // the setting wins over the environment
+    expect(await readiness.autoProvisionDisabled()).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('provisionExtensionWebrtc', () => {
+  test('a failed write answers the write stage: no flag, no reload, one error line', async () => {
+    const errors = errorLines();
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: DENIED });
+    expect(await readiness.provisionExtensionWebrtc(EXT, true, 'Issabel', { fixCodecs: false })).toEqual({ ok: false, stage: 'write', error: DENIED });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failed apply answers the apply stage: the flag was set first, one error line', async () => {
+    const errors = errorLines();
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'Error: reload failed' });
+    expect(await readiness.provisionExtensionWebrtc(EXT, true, 'Issabel', { fixCodecs: true })).toEqual({
+      ok: false,
+      stage: 'apply',
+      error: 'Error: reload failed',
+    });
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  test('success: the flag follows the write, the apply runs once, no error line', async () => {
+    const errors = errorLines();
+    expect(await readiness.provisionExtensionWebrtc(EXT, false, null, { fixCodecs: false })).toEqual({ ok: true });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, null, { fixCodecs: false });
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'no');
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith(null);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  test('a shadow instance never writes, whatever the caller asked', async () => {
+    process.env.OPDESK_SHADOW = '1';
+    expect(await readiness.provisionExtensionWebrtc(EXT, true, 'Issabel', { fixCodecs: false })).toMatchObject({ ok: false, stage: 'write' });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe('ensureExtensionWebrtc', () => {
+  const ensure = (over: Partial<readiness.EnsureInput> = {}) => readiness.ensureExtensionWebrtc({ extension: EXT, pbx: 'Issabel', ...over });
+  const noWrites = () => {
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  };
+  /** Not ready now, capable (generated certificate) once the provisioning is applied. */
+  const appliedLive = () =>
+    mocked(liveEndpointDetail).mockResolvedValueOnce({ ...LIVE_PLAIN }).mockResolvedValue({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' });
+
+  test('ready from live state answers source live and touches nothing', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_READY, DtlsCertFile: certFile });
+    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'ready', notice: null, source: 'live' });
+    expect(endpointContacts).not.toHaveBeenCalled();
+    expect(dbm.getExtensionSipProfile).not.toHaveBeenCalled();
+    noWrites();
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled(); // no attempt, so no audit row
+  });
+
+  test('AMI unavailable: a ready database profile answers ready with source database', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_READY });
+    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'ready', notice: null, source: 'database' });
+    noWrites();
+  });
+
+  test('AMI unavailable and the profile unreadable: unknown, source none', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue(null);
+    expect(await ensure()).toEqual({
+      webrtc_ready: false,
+      provisioning: 'unknown',
+      notice: expect.objectContaining({ code: 'webrtc.unknown' }),
+      source: 'none',
+    });
+    noWrites();
+  });
+
+  test('AMI unavailable with a plain profile: the registered devices are unknown, so nothing is written', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(endpointContacts).mockResolvedValue(null);
+    expect(await ensure()).toMatchObject({
+      webrtc_ready: false,
+      provisioning: 'unknown',
+      notice: { code: 'webrtc.unknown' },
+      source: 'database',
+    });
+    noWrites();
+  });
+
+  test('no SIP account in the PBX: blocked before the devices are even read, nothing is written', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ media_encryption: 'no', transport: 'transport-udp' });
+    expect(await ensure()).toMatchObject({
+      webrtc_ready: false,
+      provisioning: 'blocked',
+      notice: { code: 'webrtc.unknown' },
+      source: 'database',
+    });
+    expect(endpointContacts).not.toHaveBeenCalled();
+    noWrites();
+  });
+
+  test('a desk phone or mobile app on the extension: pending_sidecar, nothing written', async () => {
+    mocked(endpointContacts).mockResolvedValue([contact('sip:100@10.0.0.9:5060;transport=udp', 'Yealink T42S 66.84.0.25')]);
+    expect(await ensure()).toEqual({
+      webrtc_ready: false,
+      provisioning: 'pending_sidecar',
+      notice: expect.objectContaining({ code: 'webrtc.sidecarPending' }),
+      source: 'live',
+    });
+    noWrites();
+  });
+
+  test('shadow mode: blocked, nothing written', async () => {
+    process.env.OPDESK_SHADOW = '1';
+    expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'blocked', notice: { code: 'webrtc.shadow' } });
+    expect(endpointContacts).not.toHaveBeenCalled();
+    noWrites();
+  });
+
+  test('WEBRTC_AUTO_PROVISION=false: disabled, nothing written', async () => {
+    settings.WEBRTC_AUTO_PROVISION = 'false';
+    expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'disabled', notice: { code: 'webrtc.autoDisabled' } });
+    expect(endpointContacts).not.toHaveBeenCalled();
+    noWrites();
+  });
+
+  test('a browser-only extension is provisioned: one write, the flag, one apply, and the live re-check says provisioned', async () => {
+    appliedLive();
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI, 'SIP.js/0.21.1')]);
+    expect(await ensure({ pbx: 'FreePBX' })).toEqual({ webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'FreePBX', { fixCodecs: false });
+    // The flag follows the successful write, before the apply is judged.
+    const order = (m: jest.Mock) => m.mock.invocationCallOrder[0];
+    expect(order(mocked(dbm.writeExtensionWebrtc))).toBeLessThan(order(mocked(dbm.setUsersWebrtcFlag)));
+    expect(order(mocked(dbm.setUsersWebrtcFlag))).toBeLessThan(order(mocked(reloadAsteriskSipDetail)));
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'yes');
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+  });
+
+  test('no contact at all is browser-only too', async () => {
+    appliedLive();
+    expect(await ensure()).toMatchObject({ provisioning: 'provisioned' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ['(ulaw|alaw|gsm|opus|g729)', false],
+    ['(gsm|g729)', true],
+  ] as const)('the live Allow list %s decides the codec fix (%s)', async (allow, fixCodecs) => {
+    mocked(liveEndpointDetail)
+      .mockResolvedValueOnce({ ...LIVE_PLAIN, Allow: allow })
+      .mockResolvedValue({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' });
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    await ensure();
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs });
+  });
+
+  test('an empty live Allow list: the profile decides, and only an empty profile asks the PBX-wide list', async () => {
+    const emptyLiveAllow = () =>
+      mocked(liveEndpointDetail)
+        .mockResolvedValueOnce({ ...LIVE_PLAIN, Allow: '' })
+        .mockResolvedValue({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' });
+    emptyLiveAllow();
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_PLAIN, allow: 'ulaw' });
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    await ensure();
+    expect(dbm.getExtensionSipProfile).toHaveBeenCalledWith(EXT);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
+    expect(dbm.getPbxDefaultCodecs).not.toHaveBeenCalled();
+
+    readiness.resetProvisioningState();
+    emptyLiveAllow();
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_PLAIN, allow: 'gsm' });
+    await ensure();
+    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith(EXT, true, 'Issabel', { fixCodecs: true });
+    expect(dbm.getPbxDefaultCodecs).not.toHaveBeenCalled();
+
+    readiness.resetProvisioningState();
+    emptyLiveAllow();
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_PLAIN, allow: '' });
+    mocked(dbm.getPbxDefaultCodecs).mockResolvedValue(['gsm', 'g729']);
+    await ensure();
+    expect(dbm.getPbxDefaultCodecs).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith(EXT, true, 'Issabel', { fixCodecs: true });
+  });
+
+  test('applied but not live yet: pending_apply, and the settings stay written', async () => {
+    mocked(liveEndpointDetail).mockResolvedValueOnce({ ...LIVE_PLAIN }).mockResolvedValueOnce({ ...LIVE_PLAIN });
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    expect(await ensure()).toEqual({
+      webrtc_ready: false,
+      provisioning: 'pending_apply',
+      notice: expect.objectContaining({ code: 'webrtc.pendingApply' }),
+      source: 'live',
+    });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'yes');
+  });
+
+  test('a denied write: failed with the sanitized driver message, no reload, the flag untouched, one error line', async () => {
+    const errors = errorLines();
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: "UPDATE   command denied to user 'opdesk'@'localhost'\nfor table 'asterisk'.'sip'" });
+    const out = await ensure();
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'failed', notice: { code: 'webrtc.provisionFailed', detail: DENIED } });
+    expect(out.notice?.message).toContain('could not be written');
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  test('a failed apply: failed with the apply message and the error in the notice; the flag follows the successful write', async () => {
+    const errors = errorLines();
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'Error: reload   failed' });
+    const out = await ensure();
+    expect(out).toMatchObject({
+      webrtc_ready: false,
+      provisioning: 'failed',
+      notice: { code: 'webrtc.provisionFailed', detail: 'Error: reload failed' },
+    });
+    expect(out.notice?.message).toContain('did not apply');
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'yes');
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  test('one audit row per attempt, carrying the actor, the outcome and the notice code', async () => {
+    appliedLive();
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    await readiness.ensureExtensionWebrtc({ extension: EXT, pbx: 'Issabel', actor: { actorExt: EXT, actorUserId: 7 } });
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    const [action, entityType, opts] = mocked(dbm.insertAuditLog).mock.calls[0] as [string, string, Record<string, unknown>];
+    expect([action, entityType]).toEqual(['update', 'extension']);
+    expect(opts).toMatchObject({ actorExt: EXT, actorUserId: 7, entityId: EXT, summary: 'auto-provision WebRTC: provisioned' });
+    expect(JSON.parse(opts.detail as string)).toEqual({
+      trigger: 'webrtc-config',
+      extension: EXT,
+      provisioning: 'provisioned',
+      source: 'live',
+      notice: null,
+      error: null,
+    });
+  });
+
+  test.each([
+    [
+      'pending_apply',
+      'pending_apply',
+      { ok: true, error: null },
+      'not-live',
+      { provisioning: 'pending_apply', notice: 'webrtc.pendingApply', error: null },
+    ],
+    [
+      'failed (write)',
+      'failed',
+      { ok: true, error: null },
+      'write',
+      { provisioning: 'failed', notice: 'webrtc.provisionFailed', error: DENIED },
+    ],
+    [
+      'failed (apply)',
+      'failed',
+      { ok: false, error: 'reload failed' },
+      'apply',
+      { provisioning: 'failed', notice: 'webrtc.provisionFailed', error: 'reload failed' },
+    ],
+  ] as const)('the audit row of a %s attempt names the outcome', async (_label, provisioning, reload, arm, expected) => {
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    mocked(reloadAsteriskSipDetail).mockResolvedValue(reload);
+    if (arm === 'not-live') mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN });
+    if (arm === 'write') mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: DENIED });
+    const out = await ensure();
+    expect(out.provisioning).toBe(provisioning);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    const [, , opts] = mocked(dbm.insertAuditLog).mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(opts.summary).toBe(`auto-provision WebRTC: ${provisioning}`);
+    expect(JSON.parse(opts.detail as string)).toMatchObject(expected);
+    // An actor that was not given is stored as null, never as undefined.
+    expect(opts).toMatchObject({ actorExt: null, actorUserId: null });
+  });
+
+  test('one in-flight run per extension: concurrent requests share the single write and apply', async () => {
+    // Asterisk keeps showing the plain endpoint until the apply has landed.
+    let live: Record<string, string> = { ...LIVE_PLAIN };
+    mocked(liveEndpointDetail).mockImplementation(async () => ({ ...live }));
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    let release!: (value: { ok: true }) => void;
+    mocked(dbm.writeExtensionWebrtc).mockImplementation(
+      () =>
+        new Promise<{ ok: true }>((resolve) => {
+          release = resolve;
+        }),
+    );
+    const first = ensure();
+    const second = ensure();
+    await new Promise((r) => setImmediate(r)); // both requests have reached the write
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    live = { ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' };
+    release({ ok: true });
+    expect(await first).toMatchObject({ webrtc_ready: true, provisioning: 'provisioned' });
+    expect(await second).toMatchObject({ webrtc_ready: true, provisioning: 'provisioned' });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    // The finished run leaves the in-flight map: a later request that is not ready starts a
+    // run of its own instead of getting the old answer.
+    live = { ...LIVE_PLAIN };
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: true });
+    expect(await ensure()).toMatchObject({ provisioning: 'pending_apply' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(2);
+  });
+
+  test('the retry memory: a failed attempt is answered again inside the window, without a new write', async () => {
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: DENIED });
+    const first = await ensure();
+    expect(first).toMatchObject({ provisioning: 'failed', notice: { code: 'webrtc.provisionFailed' } });
+    expect(await ensure()).toEqual(first);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1); // a remembered answer is not a new attempt
+  });
+
+  test('the retry memory: a ready live detail still answers ready during the window', async () => {
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: DENIED });
+    await ensure();
+    mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' });
+    expect(await ensure()).toMatchObject({ webrtc_ready: true, provisioning: 'ready' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+  });
+
+  test('the retry memory: once the window has passed the next request tries again', async () => {
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: DENIED });
+    await ensure();
+    now += readiness.PROVISION_RETRY_SECONDS - 1;
+    await ensure();
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1); // still inside
+    now += 2;
+    await ensure();
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(2); // the window has passed
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(2);
+  });
+
+  test('the retry memory: resetProvisioningState lets the next request write again', async () => {
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: DENIED });
+    await ensure();
+    readiness.resetProvisioningState();
+    await ensure();
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(2);
+  });
+});
