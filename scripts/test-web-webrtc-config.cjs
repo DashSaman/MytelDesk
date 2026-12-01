@@ -132,3 +132,13 @@ test('display_extension is carried through and falls back to the SIP identity',(
  assert.equal(norm({extension:null,display_extension:'2'}).displayExtension,'2');
  assert.equal(norm({}).displayExtension,null);
 });
+
+// ── Source guard: WebPhone builds its peer connection configuration per instance ──
+test('webPhone has no module-level ICE list or peer connection constant and binds the per-instance one at every sip.js option site',()=>{
+ const text=source('src/lib/webPhone.ts');
+ assert.equal(occurrences(text,'PEER_CONNECTION_CONFIG'),0,'module-level PEER_CONNECTION_CONFIG must be gone');
+ assert.equal(occurrences(text,'const ICE_SERVERS'),0,'module-level ICE_SERVERS must be gone');
+ assert.equal(occurrences(text,'peerConnectionConfiguration: this.peerConnectionConfig'),3);
+ assert.ok(text.includes('opts: { iceServers?: RTCIceServer[] } = {}'),'connect accepts the ICE servers');
+ assert.ok(text.includes("from './webrtcConfig'"),'the configuration comes from webrtcConfig');
+});

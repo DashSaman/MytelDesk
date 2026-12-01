@@ -18,6 +18,7 @@ import type { InviterOptions } from 'sip.js';
 import type { InvitationAcceptOptions } from 'sip.js';
 import { rlog, remoteLogEnabled } from './remoteLog';
 import { computeCallStats, type CallStats } from './callStats';
+import { peerConnectionConfig as createPeerConnectionConfig } from './webrtcConfig';
 
 
 export type WebPhoneStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
@@ -46,19 +47,8 @@ export interface WebPhoneCallbacks {
   onMutedChange?: (muted: boolean) => void;
 }
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-];
-
 /** Max ms to wait for ICE gathering before sending INVITE (reduces call setup delay). */
 const ICE_GATHERING_TIMEOUT_MS = 800;
-
-const PEER_CONNECTION_CONFIG: RTCConfiguration = {
-  iceServers: ICE_SERVERS,
-  iceCandidatePoolSize: 1, // Pre-gather candidates for faster setup
-};
 
 function parseDomain(server: string): string {
   let domain = server.replace('wss://', '').replace('ws://', '');
@@ -81,6 +71,12 @@ export class WebPhone {
   private holdState: boolean = false;
   private stopping: boolean = false;
   private onVisibilityChange: (() => void) | null = null;
+  /**
+   * Peer-connection configuration used for this phone's sessions. Rebuilt on every
+   * connect() with the ICE servers the server sent (WEBRTC-06); public STUN only
+   * when the server sent none.
+   */
+  private peerConnectionConfig: RTCConfiguration = createPeerConnectionConfig();
 
   constructor(callbacks: WebPhoneCallbacks = {}) {
     this.callbacks = callbacks;
@@ -332,7 +328,12 @@ export class WebPhone {
     }
   }
 
-  async connect(server: string, username: string, password: string): Promise<void> {
+  /**
+   * Register this extension over the WebSocket transport. `opts.iceServers` are the
+   * STUN/TURN servers from `GET /api/webrtc/config`; they become the configuration of
+   * every peer connection this phone creates.
+   */
+  async connect(server: string, username: string, password: string, opts: { iceServers?: RTCIceServer[] } = {}): Promise<void> {
     if (!server?.trim() || !username?.trim() || !password?.trim()) {
       this.log('Server, extension and secret are required', 'error');
       this.updateStatus('error');
@@ -345,6 +346,7 @@ export class WebPhone {
     this.log(`Connecting to ${this.serverUrl}...`, 'info');
 
     try {
+      this.peerConnectionConfig = createPeerConnectionConfig(opts.iceServers);
       const uri = UserAgent.makeURI(`sip:${username}@${this.domain}`);
       if (!uri) throw new Error('Failed to create URI');
 
@@ -381,7 +383,7 @@ export class WebPhone {
             }
           : undefined,
         sessionDescriptionHandlerFactoryOptions: {
-          peerConnectionConfiguration: PEER_CONNECTION_CONFIG,
+          peerConnectionConfiguration: this.peerConnectionConfig,
         },
       };
 
@@ -581,7 +583,7 @@ export class WebPhone {
         sessionDescriptionHandlerOptions: {
           constraints: { audio: true, video: false },
           mediaStream: this.localStream,
-          peerConnectionConfiguration: PEER_CONNECTION_CONFIG,
+          peerConnectionConfiguration: this.peerConnectionConfig,
           iceGatheringTimeout: ICE_GATHERING_TIMEOUT_MS,
         } as InviterOptions['sessionDescriptionHandlerOptions'],
       };
@@ -652,7 +654,7 @@ export class WebPhone {
       sessionDescriptionHandlerOptions: {
         constraints: { audio: true, video: false },
         mediaStream: this.localStream,
-        peerConnectionConfiguration: PEER_CONNECTION_CONFIG,
+        peerConnectionConfiguration: this.peerConnectionConfig,
         iceGatheringTimeout: ICE_GATHERING_TIMEOUT_MS,
       } as InvitationAcceptOptions['sessionDescriptionHandlerOptions'],
     };
