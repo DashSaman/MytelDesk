@@ -3,6 +3,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import re
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -23,6 +24,8 @@ WEBSOCKET_TRANSPORT = TRANSPORT_HEADER + ' Transport:  transport-ws             
 HANDSHAKE = (b'GET /MytellDesk/sip-ws HTTP/1.1\r\nHost: pbx.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
              b'Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: sip\r\n\r\n')
 PUBLIC_URL = 'https://pbx.example/MytellDesk/'
+CERTIFICATE = '/etc/asterisk/keys/asterisk.pem'
+USERS_SQL = "SELECT extension FROM users WHERE is_active=1 AND extension IS NOT NULL AND extension<>'';"
 
 
 class FakeSocket:
@@ -70,6 +73,23 @@ class FakeHost(unittest.TestCase):
         self.addCleanup(patcher.stop)
         return result
 
+    def translate(self):
+        """Map /etc/asterisk/... into the temporary tree, like the lifecycle fixture does."""
+        real_path, base = Path, self.host
+        def translated(value):
+            if isinstance(value, real_path): return value
+            text = os.fspath(value)
+            if text.startswith('/etc/asterisk/'): return base / text.lstrip('/')
+            return real_path(value)
+        self.start_patch(mod, 'Path', new=translated)
+
+    def write_host(self, name, text):
+        """Create /etc/asterisk/<name> in the temporary tree and return its path."""
+        path = self.host / 'etc/asterisk' / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding='utf-8')
+        return path
+
 
 class GrantCheckTests(FakeHost):
     values = {'DB_USER': 'myteldesk', 'DB_PASSWORD': 'd' * 48}
@@ -107,16 +127,6 @@ class GrantCheckTests(FakeHost):
 
 
 class WebRTCCheckTests(FakeHost):
-    def translate(self):
-        """Map /etc/asterisk/... into the temporary tree, like the lifecycle fixture does."""
-        real_path, base = Path, self.host
-        def translated(value):
-            if isinstance(value, real_path): return value
-            text = os.fspath(value)
-            if text.startswith('/etc/asterisk/'): return base / text.lstrip('/')
-            return real_path(value)
-        self.start_patch(mod, 'Path', new=translated)
-
     def write_transports(self, text):
         path = self.host / 'etc/asterisk/pjsip_transport_additional.conf'
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,6 +242,105 @@ class WebRTCCheckTests(FakeHost):
         # Always the loopback listener; the public authority travels in the Host header only.
         mod.socket.create_connection.assert_called_once_with(('127.0.0.1', 443), timeout=10)
         self.assertEqual(secure.sent, [HANDSHAKE.replace(b'Host: pbx.example\r\n', b'Host: pbx.example:8443\r\n')])
+
+
+CERTIFICATES_SQL = "SELECT data FROM asterisk.sip WHERE keyword='dtls_cert_file' AND id IN ({});"
+
+
+class DtlsCheckTests(FakeHost):
+    """The DTLS certificates the active Desk extensions rely on, probed as the asterisk user."""
+
+    def setUp(self):
+        FakeHost.setUp(self)
+        self.translate()
+        self.mysql = self.start_patch(mod, 'mysql', side_effect=['1\n6002\n', CERTIFICATE + '\n'])
+
+    def write_certificate(self, name='keys/asterisk.pem'):
+        return self.write_host(name, 'fixture certificate\n')
+
+    def test_certificate_check_passes_when_every_certificate_is_readable_by_asterisk(self):
+        self.write_certificate()
+        self.assertIsNone(mod.check_dtls_certificate('root-secret'))
+        self.assertEqual([call[0] for call in mod.mysql.call_args_list], [
+            # The users table is the Desk's own database; the certificate rows live in asterisk.sip,
+            # so that query names no database.
+            (USERS_SQL, 'root-secret', 'myteldesk'),
+            ("SELECT data FROM asterisk.sip WHERE keyword='dtls_cert_file' AND id IN ('1','6002');", 'root-secret')])
+        # Both extensions name one certificate: one probe, as the asterisk user, never as root.
+        self.run.assert_called_once_with(['runuser', '-u', 'asterisk', '--', 'test', '-r', CERTIFICATE], check=False)
+
+    def test_certificate_check_fails_when_asterisk_cannot_read(self):
+        self.write_certificate()
+        self.run.return_value = SimpleNamespace(returncode=1, stdout='', stderr='Permission denied')
+        with self.assertRaisesRegex(RuntimeError, re.escape(CERTIFICATE) + ' is not readable by the asterisk user'):
+            mod.check_dtls_certificate('root-secret')
+        self.run.assert_called_once_with(['runuser', '-u', 'asterisk', '--', 'test', '-r', CERTIFICATE], check=False)
+
+    def test_certificate_check_fails_when_the_file_is_missing(self):
+        # Nothing in the tree: the existence test answers before any command runs.
+        with self.assertRaisesRegex(RuntimeError, 'DTLS certificate ' + re.escape(CERTIFICATE) + ' does not exist'):
+            mod.check_dtls_certificate('root-secret')
+        mod.run.assert_not_called()
+
+    def test_certificate_check_fails_on_a_relative_path(self):
+        # A value from the PBX database that is not absolute never reaches the command line.
+        self.write_certificate()
+        self.mysql.side_effect = ['1\n', 'asterisk.pem\n']
+        with self.assertRaisesRegex(RuntimeError, r'DTLS certificate path asterisk\.pem of a Desk extension is not absolute'):
+            mod.check_dtls_certificate('root-secret')
+        mod.run.assert_not_called()
+
+    def test_certificate_check_checks_the_default_and_warns_when_no_extension_sets_one(self):
+        self.write_certificate()
+        self.mysql.side_effect = ['1\n', '']
+        warning = mod.check_dtls_certificate('root-secret')
+        self.assertIn('no active Desk extension sets dtls_cert_file', warning)
+        self.run.assert_called_once_with(['runuser', '-u', 'asterisk', '--', 'test', '-r', CERTIFICATE], check=False)
+
+    def test_certificate_check_without_an_active_extension_checks_the_default_only(self):
+        self.write_certificate()
+        self.mysql.side_effect = ['']
+        warning = mod.check_dtls_certificate('root-secret')
+        self.assertIn('no active Desk extension sets dtls_cert_file', warning)
+        # No active extension: the PBX table is not even asked.
+        self.assertEqual(mod.mysql.call_count, 1)
+        self.run.assert_called_once_with(['runuser', '-u', 'asterisk', '--', 'test', '-r', CERTIFICATE], check=False)
+
+    def test_certificate_check_uses_the_desk_database_name(self):
+        self.write_certificate()
+        self.mysql.side_effect = ['6002\n', CERTIFICATE + '\n']
+        self.assertIsNone(mod.check_dtls_certificate('root-secret', database='OpDesk'))
+        self.assertEqual([call[0] for call in mod.mysql.call_args_list], [
+            (USERS_SQL, 'root-secret', 'OpDesk'),
+            (CERTIFICATES_SQL.format("'6002'"), 'root-secret')])
+
+    def test_certificate_check_ignores_non_numeric_extensions(self):
+        # "admin" is a Desk sign-in name without a number; it never enters the SQL statement.
+        self.write_certificate()
+        self.mysql.side_effect = ['1\nadmin\n', CERTIFICATE + '\n']
+        self.assertIsNone(mod.check_dtls_certificate('root-secret'))
+        self.assertEqual(mod.mysql.call_args_list[1][0], (CERTIFICATES_SQL.format("'1'"), 'root-secret'))
+
+    def test_certificate_check_probes_each_distinct_certificate_once_in_a_fixed_order(self):
+        other = '/etc/asterisk/keys/desk-6002.pem'
+        self.write_certificate(); self.write_certificate('keys/desk-6002.pem')
+        self.mysql.side_effect = ['1\n6002\n', '\n'.join([other, CERTIFICATE, other]) + '\n']
+        self.assertIsNone(mod.check_dtls_certificate('root-secret'))
+        self.assertEqual([call[0][0] for call in self.run.call_args_list], [
+            ['runuser', '-u', 'asterisk', '--', 'test', '-r', CERTIFICATE],
+            ['runuser', '-u', 'asterisk', '--', 'test', '-r', other]])
+        self.assertEqual([call[1] for call in self.run.call_args_list], [{'check': False}] * 2)
+
+    def test_certificate_check_names_the_certificate_that_asterisk_cannot_read(self):
+        other = '/etc/asterisk/keys/desk-6002.pem'
+        self.write_certificate(); self.write_certificate('keys/desk-6002.pem')
+        self.mysql.side_effect = ['1\n6002\n', '\n'.join([other, CERTIFICATE]) + '\n']
+        self.run.side_effect = lambda argv, **_kwargs: SimpleNamespace(returncode=int(argv[-1] == other), stdout='', stderr='')
+        with self.assertRaisesRegex(RuntimeError, re.escape(other) + ' is not readable by the asterisk user') as raised:
+            mod.check_dtls_certificate('root-secret')
+        # The reason names the file, never the database password.
+        self.assertNotIn('root-secret', str(raised.exception))
+        self.assertEqual(self.run.call_count, 2)
 
 
 class EmitTests(unittest.TestCase):

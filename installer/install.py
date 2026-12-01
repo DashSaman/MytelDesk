@@ -391,6 +391,34 @@ def check_sip_ws_upgrade(public_url):
         raise RuntimeError('SIP WebSocket upgrade through the HTTPS proxy answered {} instead of HTTP/1.1 101'.format(line or 'nothing'))
 
 
+def check_dtls_certificate(password, database='myteldesk'):
+    # Read-only: the DTLS certificates of the active Desk extensions must exist and be
+    # readable by the asterisk user, the identity the backend runs under. The paths come
+    # from the PBX database, so only absolute paths are ever probed.
+    extensions = [row.strip() for row in mysql("SELECT extension FROM users WHERE is_active=1 AND extension IS NOT NULL AND extension<>'';", password, database).splitlines()
+                  if re.fullmatch(r'[0-9]+', row.strip())]
+    certificates = set()
+    if extensions:
+        # One keyword per row; only extension numbers reach the statement, already digits.
+        ids = ','.join("'" + extension + "'" for extension in extensions)
+        certificates = {row.strip() for row in mysql("SELECT data FROM asterisk.sip WHERE keyword='dtls_cert_file' AND id IN (" + ids + ");", password).splitlines()
+                        if row.strip()}
+    warning = None
+    if not certificates:
+        # No Desk extension names a certificate: the calls use Asterisk's own default.
+        certificates = {'/etc/asterisk/keys/asterisk.pem'}
+        warning = 'no active Desk extension sets dtls_cert_file; the Asterisk default certificate was checked'
+    for path in sorted(certificates):
+        if not path.startswith('/'):
+            raise RuntimeError('DTLS certificate path {} of a Desk extension is not absolute'.format(path))
+        if not Path(path).is_file():
+            raise RuntimeError('DTLS certificate {} does not exist'.format(path))
+        # test -r answers for the real asterisk identity; run as root it would always pass.
+        if run(['runuser', '-u', 'asterisk', '--', 'test', '-r', path], check=False).returncode:
+            raise RuntimeError('DTLS certificate {} is not readable by the asterisk user'.format(path))
+    return warning
+
+
 def fetch_verified(url, path, expected):
     if not url.startswith('https://') or not re.fullmatch('[0-9a-f]{64}', expected):
         raise ValueError('Invalid runtime download')
@@ -854,6 +882,10 @@ def doctor():
         root_password()
         verify_app(cache['password'], Path(state['release']), database)
 
+    def certificates():
+        root_password()
+        check_dtls_certificate(cache['password'], database)
+
     def recording_doctor():
         if not state.get('recording_module'): raise RuntimeError('Native recording generation module ownership is missing; run the reviewed installer upgrade')
         prepare_recording_module(Path(state['release']),run,state['recording_module']).doctor()
@@ -869,10 +901,11 @@ def doctor():
     report('webrtc_http', check_webrtc_http)
     report('webrtc_transport', check_webrtc_transport)
     report('sip_ws_upgrade', check_sip_ws_upgrade, state['public_url'])
+    report('dtls_certificate', certificates)
     report('db_grants', check_db_grants, values)
     if failures:
         raise RuntimeError('{} doctor check(s) failed: '.format(len(failures)) + '; '.join(failures))
-    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path and database grants. ' + state['public_url'])
+    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate and database grants. ' + state['public_url'])
 
 
 def uninstall():
