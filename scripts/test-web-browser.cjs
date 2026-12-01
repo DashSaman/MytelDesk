@@ -12,12 +12,26 @@ const out=process.env.MT_WEB_OUTPUT?path.resolve(process.env.MT_WEB_OUTPUT):fs.m
 fs.mkdirSync(out,{recursive:true});
 const result={scope:'local actual React components with synthetic API/WS state',build:process.env.MT_WEB_PRODUCTION==='1'?'production':'development',cases:[],errors:[],blockedExternal:[]};
 const user={id:1,username:'fixture-admin',name:'Fixture Admin',role:'admin',extension:null,monitor_modes:['listen']};
+/** A signed-in agent: the readiness notice is decided for a user who has an extension. */
+const agentUser={...user,extension:'201'};
+/** The SIP WebSocket path the Desk proxies to Asterisk: a socket on it is a registration attempt. */
+const sipPath='/MytellDesk/sip-ws';
+/** `GET /api/webrtc/config` as the readiness backend answers it: ready, or blocked with a notice. */
+function webrtcConfig(ready){return {server:origin.replace(/^http/,'ws')+sipPath,extension:'201',extension_secret:'fixture-secret',webrtc_ready:ready,provisioning:ready?'provisioned':'blocked',
+ notice:ready?null:{code:'webrtc.sharedExtension',message:'Extension 201 is also registered from a desk phone.',detail:null},ice_servers:[{urls:'stun:stun.example:3478',username:null,credential:null}]};}
+/** The same for an extension that also serves a desk phone: the browser registers under a sidecar
+    id and is shown the real number (never the id) in `display_extension`. */
+function sidecarConfig(){return {...webrtcConfig(true),extension:'2w',extension_secret:'sidecar-secret',provisioning:'sidecar',display_extension:'2'};}
+const sipSockets=sockets=>sockets.filter(href=>new URL(href).pathname===sipPath);
+const notReadyApi={'/api/auth/me':agentUser,'/api/webrtc/config':()=>webrtcConfig(false)};
 const state={extensions:{},active_calls:{},queues:{},queue_members:{},queue_entries:{},agent_states:{},stats:{total_extensions:0,online_extensions:0,total_queues:0,total_waiting:0,active_calls_count:0}};
 let server,previewServer,browser,origin;
 function persist(){fs.writeFileSync(path.join(out,'results.json'),JSON.stringify(result,null,2)+'\n');}
 async function check(name,body){try{await body();result.cases.push({name,pass:true});console.log('PASS '+name);}catch(e){result.cases.push({name,pass:false,error:e.message});console.log('FAIL '+name+': '+e.message);}persist();}
-function responseFor(pathname){
+function responseFor(pathname,api){
  const apiPath=pathname.replace(/^\/MytellDesk/,'');
+ // A per-page override: the value itself, or the result of calling it when it is a function.
+ if(api&&Object.prototype.hasOwnProperty.call(api,apiPath)){const value=api[apiPath];return typeof value==='function'?value():value;}
  if(apiPath==='/api/auth/me')return user;
  if(apiPath==='/api/webrtc/config')return{server:'',extension:null,extension_secret:null};
  if(apiPath==='/api/settings/extensions/webrtc')return{extensions:[]};
@@ -26,19 +40,23 @@ function responseFor(pathname){
  if(apiPath==='/api/analytics/overview')return{};
  return{};
 }
-async function withPage(run,{width=390,theme='light'}={}){
+async function withPage(run,{width=390,theme='light',api,lang='en'}={}){
  const context=await browser.newContext({viewport:{width,height:900},serviceWorkers:'block'});
- const requests=[],errors=[];
- await context.addInitScript(({user,theme})=>{
+ const requests=[],errors=[],sockets=[];
+ await context.addInitScript(({user,theme,lang})=>{
   localStorage.setItem('opdesk_token','fixture-token');localStorage.setItem('opdesk_user',JSON.stringify(user));
-  localStorage.setItem('opdesk:theme',theme);localStorage.setItem('opdesk-lang','en');
+  localStorage.setItem('opdesk:theme',theme);localStorage.setItem('opdesk-lang',lang);
   window.__workerRegistrations=[];
   if('serviceWorker' in navigator)Object.defineProperty(navigator.serviceWorker,'register',{value:async(url,options)=>{
    window.__workerRegistrations.push({url:String(url),scope:options?.scope||null});return{scope:new URL('./',new URL(url,location.href)).href};
   }});
- },{user,theme});
+ },{user,theme,lang});
  await context.routeWebSocket('**/*',socket=>{
-  const u=new URL(socket.url());if(u.origin.replace(/^ws/,'http')!==origin||u.pathname!=='/MytellDesk/ws'){return socket.close();}
+  const u=new URL(socket.url());sockets.push(u.href);
+  // The SIP socket is held open and never answered: sip.js opens it and its REGISTER simply
+  // stays pending (no error, no reconnect), which is all these cases need to observe.
+  if(u.pathname===sipPath&&u.origin.replace(/^ws/,'http')===origin)return;
+  if(u.origin.replace(/^ws/,'http')!==origin||u.pathname!=='/MytellDesk/ws'){return socket.close();}
   socket.onMessage(message=>{let data;try{data=JSON.parse(String(message));}catch{}
    if(data&&Object.keys(data).length===1&&data.token==='fixture-token')socket.send(JSON.stringify({type:'initial_state',data:state}));
    else throw new Error('Unexpected call/control action in fixture');
@@ -47,7 +65,7 @@ async function withPage(run,{width=390,theme='light'}={}){
  await context.route('**/*',route=>{
   const request=route.request(),u=new URL(request.url());requests.push({path:u.pathname,type:request.resourceType(),method:request.method()});
   if(u.origin!==origin){result.blockedExternal.push(u.origin);return route.abort('blockedbyclient');}
-  if(/^\/(?:MytellDesk\/)?api\//.test(u.pathname))return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(responseFor(u.pathname))});
+  if(/^\/(?:MytellDesk\/)?api\//.test(u.pathname))return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(responseFor(u.pathname,api))});
   if(!['GET','HEAD','OPTIONS'].includes(request.method()))throw new Error('Unexpected non-API fixture mutation');
   return route.continue();
  });
@@ -55,7 +73,7 @@ async function withPage(run,{width=390,theme='light'}={}){
  try{
   await page.goto(origin+'/MytellDesk/extensions',{waitUntil:'networkidle',timeout:45000});
   await page.locator('.sidebar-nav').waitFor();await page.waitForTimeout(200);
-  await run(page,requests);assert.deepEqual(errors,[],'React runtime errors');
+  await run(page,requests,sockets);assert.deepEqual(errors,[],'React runtime errors');
  }finally{result.errors.push(...errors);await context.close();}
 }
 async function hiddenTabStops(page,kind){
@@ -129,6 +147,71 @@ async function hiddenTabStops(page,kind){
    await page.locator('.sidebar').screenshot({path:path.join(out,'drawer-'+theme+'.png')});
   },{theme});
  });
+ // ── WebRTC readiness (WEBRTC-07): the dialer never looks usable while not ready ──────
+ await check('not-ready extension shows the notice chip with retry and never registers',async()=>{
+  for(const lang of ['en','fa'])await withPage(async(page,requests,sockets)=>{
+   const chip=page.locator('.softphone-webrtc-chip');await chip.waitFor();
+   assert.equal(await chip.getAttribute('role'),'status');assert.equal(await chip.getAttribute('aria-live'),'polite');
+   const text=await chip.innerText();
+   if(lang==='en'){assert.match(text,/Browser calls unavailable/);assert.match(text,/also used by a desk phone or an app/);}
+   else{assert.equal(await page.evaluate(()=>document.documentElement.dir),'rtl');assert.match(text,/تماس از مرورگر ممکن نیست/);}
+   const retry=chip.locator('button');assert.equal(await retry.count(),1);assert.equal(await retry.isEnabled(),true);
+   if(lang==='en')assert.equal((await retry.innerText()).trim(),'Retry');
+   assert.deepEqual(sipSockets(sockets),[],'no registration is attempted while not ready');
+   await page.screenshot({path:path.join(out,'webrtc-chip-'+lang+'.png')});
+   await page.locator('.softphone-fab').click();await page.waitForTimeout(200);
+   assert.equal(await chip.count(),0,'the chip yields to the open popover');
+   const alert=page.locator('.softphone-popover .ui-alert--warning');
+   assert.equal(await alert.isVisible(),true);assert.match(await alert.innerText(),/Extension 201 is also registered from a desk phone\./);
+   assert.equal(await page.locator('.softphone-popover button[title="Reconnect"]').count(),0);
+   // Language-neutral and for both header variants: no reconnect (rotate) control while not ready.
+   assert.equal(await page.locator('.softphone-popover .agent-header-refresh .lucide-rotate-cw, .softphone-popover .softphone-header-btn .lucide-rotate-cw').count(),0);
+   assert.equal(await page.locator('.softphone-dialpad-key:not(:disabled)').count(),0);
+   await page.locator('.softphone-search-input').fill('201');
+   assert.equal(await page.locator('.softphone-call-btn').isDisabled(),true,'an entered number does not enable the call button');
+   await page.locator('.softphone-search-input').press('Enter');await page.waitForTimeout(200);
+   assert.equal(await page.locator('.softphone-incall').count(),0);assert.equal(await page.locator('.softphone-call-status').count(),0);
+   await page.screenshot({path:path.join(out,'webrtc-alert-'+lang+'.png')});
+   assert.deepEqual(sipSockets(sockets),[]);
+  },{api:notReadyApi,lang});
+ });
+ await check('notice chip sits beside the floating button towards the screen centre at desktop width',async()=>{
+  for(const lang of ['en','fa'])await withPage(async(page,requests,sockets)=>{
+   const chip=page.locator('.softphone-webrtc-chip');await chip.waitFor();
+   const [c,f]=await Promise.all([chip.boundingBox(),page.locator('.softphone-fab').boundingBox()]);
+   const rtl=await page.evaluate(()=>document.documentElement.dir==='rtl');
+   assert.equal(rtl,lang==='fa','the page direction follows the language');
+   assert.ok(Math.abs((c.y+c.height)-(f.y+f.height))<=1,'the chip and the button share their bottom edge');
+   // The chip lies on the button's inline-start side (left of it in LTR, right of it in RTL).
+   const gap=rtl?c.x-(f.x+f.width):f.x-(c.x+c.width);
+   assert.ok(gap>=10&&gap<=14,`a 12px gap between chip and button, got ${gap}`);
+   assert.ok(c.x>=0&&c.x+c.width<=1280,'the chip stays inside the viewport');
+   await page.screenshot({path:path.join(out,'webrtc-chip-'+lang+'-desktop.png')});
+   assert.deepEqual(sipSockets(sockets),[]);
+  },{width:1280,api:notReadyApi,lang});
+ });
+ await check('retry that returns a ready config removes the notice and registers once',async()=>{
+  // The override answers not ready on its first call and ready afterwards.
+  let ready=false;
+  await withPage(async(page,requests,sockets)=>{
+   const chip=page.locator('.softphone-webrtc-chip');await chip.waitFor();
+   await chip.locator('button').click();await chip.waitFor({state:'detached'});await page.waitForTimeout(300);
+   assert.equal(await page.locator('.softphone-popover .ui-alert--warning').count(),0);
+   assert.equal(sipSockets(sockets).length,1,'exactly one registration after the retry');
+   assert.equal(requests.filter(r=>r.path==='/MytellDesk/api/webrtc/config').length,2);
+  },{api:{...notReadyApi,'/api/webrtc/config':()=>{const config=webrtcConfig(ready);ready=true;return config;}}});
+ });
+ await check('a ready extension opens exactly one SIP WebSocket at start-up',()=>withPage(async(page,requests,sockets)=>{
+  await page.waitForTimeout(400);
+  assert.equal(sipSockets(sockets).length,1,'the start-up double connect is gone');
+  assert.equal(await page.locator('.softphone-webrtc-chip').count(),0);
+ },{api:{...notReadyApi,'/api/webrtc/config':()=>webrtcConfig(true)}}));
+ await check('a sidecar identity registers once and its companion id is never shown',()=>withPage(async(page,requests,sockets)=>{
+  await page.waitForTimeout(400);
+  assert.equal(sipSockets(sockets).length,1);
+  assert.equal(await page.locator('.softphone-webrtc-chip').count(),0);
+  assert.equal(/(^|[^A-Za-z0-9])2w([^A-Za-z0-9]|$)/.test(await page.locator('body').innerText()),false,'the SIP identity 2w must not reach the screen');
+ },{api:{...notReadyApi,'/api/auth/me':{...agentUser,extension:'2'},'/api/webrtc/config':()=>sidecarConfig()}}));
  if(result.blockedExternal.length)throw new Error('Fixture attempted an external request');
  console.log(JSON.stringify({pass:result.cases.filter(x=>x.pass).length,total:result.cases.length,output:out}));
  process.exitCode=result.cases.some(x=>!x.pass)?1:0;

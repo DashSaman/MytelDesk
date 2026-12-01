@@ -96,7 +96,7 @@ npm ci --prefix frontend
 npm run build --prefix backend
 npm run build --prefix frontend
 npm test --prefix backend -- --runInBand
-node --test scripts/test-web-transport.cjs scripts/test-web-worker.cjs
+node --test scripts/test-web-transport.cjs scripts/test-web-worker.cjs scripts/test-web-webrtc-config.cjs
 ```
 
 تست‌های مرورگر در `scripts/test-web-browser.cjs` از برنامهٔ واقعی با API و WebSocket مصنوعی استفاده می‌کنند و به Playwright و Chrome نیاز دارند. `MT_WEB_PRODUCTION=1` آن‌ها را روی خروجی ساخته‌شدهٔ frontend اجرا می‌کند. ساخت انتشار با `scripts/build-release.py` از درخت Git تمیز انجام می‌شود و خروجی باید بیرون از مخزن باشد.
