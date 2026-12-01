@@ -37,7 +37,7 @@ LEGACY_MANAGER_TEXT = (
     'permit=127.0.0.1/255.255.255.255\nread=system,call,agent,reporting,cdr,dialplan\n'
     'write=system,call,agent,originate,command\n')
 LEGACY_REDIRECT = 'RedirectMatch 301 "^/opdesk(/.*)?$" "/MytellDesk$1"'
-MUTATIONS = (['systemctl', 'disable'], ['systemctl', 'enable'], ['systemctl', 'restart'], ['systemctl', 'start'], ['systemctl', 'stop'])
+SERVICE_CHANGES = (['systemctl', 'disable'], ['systemctl', 'enable'], ['systemctl', 'restart'], ['systemctl', 'start'], ['systemctl', 'stop'])
 
 
 class AdoptLegacyTests(unittest.TestCase):
@@ -221,7 +221,7 @@ class AdoptLegacyTests(unittest.TestCase):
 
     def assert_no_service_change(self):
         # The read-only is-active/is-enabled probes of the preflight and the evidence are allowed.
-        self.assertFalse([argv for argv in self.calls if argv[:2] in MUTATIONS], self.calls)
+        self.assertFalse([argv for argv in self.calls if argv[:2] in SERVICE_CHANGES], self.calls)
 
     def test_adopt_legacy_upgrades_in_place_in_order_and_keeps_the_legacy_data(self):
         mod.render_apache.side_effect = self.real_render_apache
