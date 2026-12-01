@@ -142,3 +142,23 @@ test('webPhone has no module-level ICE list or peer connection constant and bind
  assert.ok(text.includes('opts: { iceServers?: RTCIceServer[] } = {}'),'connect accepts the ICE servers');
  assert.ok(text.includes("from './webrtcConfig'"),'the configuration comes from webrtcConfig');
 });
+
+// ── Source guard: the hook gates on readiness and exposes the notice ───────
+test('useWebPhone normalizes the response, refuses to connect while not ready, passes the ICE servers and exposes the notice',()=>{
+ const hook=source('src/hooks/useWebPhone.ts'),context=source('src/contexts/WebPhoneContext.tsx');
+ assert.ok(hook.includes('normalizeWebRtcConfig('),'the response goes through normalizeWebRtcConfig');
+ assert.equal(occurrences(hook,'iceServers: config.iceServers'),1,'connect passes the server ICE servers');
+ assert.ok(hook.includes('config?.webrtcReady'),'canConnect requires readiness');
+ assert.ok(hook.includes('!config.webrtcReady'),'connect() refuses while not ready');
+ assert.ok(hook.includes("'webrtc-not-ready'"),'a refresh that answers not ready drops an idle phone');
+ assert.equal(occurrences(hook,'canConnectRef'),0,'the hook no longer auto-connects on its own; App.tsx is the single owner');
+ assert.ok(hook.slice(hook.indexOf('const connect = useCallback')).includes('}, [config, addLog]);'),'connect keeps its dependency list');
+ for(const member of ['notice: WebRtcNotice | null','webrtcReady: boolean','provisioning: WebRtcProvisioning'])
+  assert.ok(context.includes(member),`the context carries "${member}"`);
+});
+test('the softphone views never render the SIP identity (a sidecar id like 2w is never shown)',()=>{
+ for(const entry of ['src/components/Softphone.tsx','src/components/FloatingSoftphone.tsx']){
+  const text=source(entry);
+  assert.equal(occurrences(text,'{config?.extension')+occurrences(text,'{config.extension'),0,`${entry} shows display_extension, never the SIP identity`);
+ }
+});

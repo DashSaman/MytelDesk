@@ -1,5 +1,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
 import { WebPhone, type WebPhoneStatus, type WebPhoneCallbacks, type IncomingCallInfo } from '../lib/webPhone';
+import { normalizeWebRtcConfig, type WebRtcConfig } from '../lib/webrtcConfig';
 import type { CallStats } from '../lib/callStats';
 import { fetchWithAuth } from '../auth';
 
@@ -10,13 +12,10 @@ import { fetchWithAuth } from '../auth';
 // which left the audio element un-primed and the dialing/ringback tone silent.
 const SILENT_WAV = 'data:audio/wav;base64,UklGRogAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YWQAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
 
-export interface WebRtcConfig {
-  server: string;
-  extension: string | null;
-  extension_secret: string | null;
-}
+export type { WebRtcConfig };
 
 export function useWebPhone() {
+  const { i18n } = useTranslation();
   const [config, setConfig] = useState<WebRtcConfig | null>(null);
   const [configLoading, setConfigLoading] = useState(true);
   const [configError, setConfigError] = useState<string | null>(null);
@@ -45,25 +44,35 @@ export function useWebPhone() {
   // interrupting a SIP.js transport reconnect that's already in progress.
   const statusRef = useRef<WebPhoneStatus>('disconnected');
 
+  const addLog = useCallback((message: string, type: 'info' | 'success' | 'warn' | 'error') => {
+    setLogs((prev) => [...prev.slice(-99), { message, type, time: new Date().toLocaleTimeString() }]);
+  }, []);
+
   const fetchConfig = useCallback(async () => {
     setConfigLoading(true);
     setConfigError(null);
     try {
       const res = await fetchWithAuth('/api/webrtc/config');
       if (!res.ok) throw new Error('Failed to load WebRTC config');
-      const data = await res.json();
-      setConfig({
-        server: data.server || '',
-        extension: data.extension ?? null,
-        extension_secret: data.extension_secret ?? null,
-      });
+      const next = normalizeWebRtcConfig(await res.json());
+      setConfig(next);
+      // One info line per fetch that reports a provisioning. The log is otherwise English;
+      // this line is what the agent reads, so it carries the localized text.
+      if (next.provisioning === 'provisioned') addLog(i18n.t('softphone.webrtc.readyNow'), 'info');
+      // A refresh that answers "not ready" never leaves a registered phone behind. A phone
+      // with a live call is never touched.
+      const phone = phoneRef.current;
+      if (!next.webrtcReady && phone && !phone.hasActiveCall) {
+        phone.disconnect('webrtc-not-ready');
+        phoneRef.current = null;
+      }
     } catch (e) {
       setConfigError(e instanceof Error ? e.message : 'Failed to load config');
       setConfig(null);
     } finally {
       setConfigLoading(false);
     }
-  }, []);
+  }, [addLog, i18n]);
 
   useEffect(() => {
     fetchConfig();
@@ -95,10 +104,6 @@ export function useWebPhone() {
   // Keep statusRef in sync so connect() can read the current status synchronously
   // without stale-closure issues (statusRef is updated before App.tsx effects run).
   useEffect(() => { statusRef.current = status; }, [status]);
-
-  const addLog = useCallback((message: string, type: 'info' | 'success' | 'warn' | 'error') => {
-    setLogs((prev) => [...prev.slice(-99), { message, type, time: new Date().toLocaleTimeString() }]);
-  }, []);
 
   // CRM contact lookup: generation counter guards async name updates against
   // landing on a later call; resolvedNameRef carries the name across accept()
@@ -172,6 +177,13 @@ export function useWebPhone() {
       addLog('Set PBX server (admin), extension and extension secret first', 'error');
       return;
     }
+    // Readiness gate: every caller (App.tsx's auto-connect effect, the header's reconnect,
+    // the service-worker handlers with `force`) comes through here, so no registration can
+    // start while the server says this extension cannot carry WebRTC media.
+    if (!config.webrtcReady) {
+      addLog('Browser calls are unavailable for this extension yet', 'warn');
+      return;
+    }
     // Guard: if the existing WebPhone is already mid-reconnect (status = 'connecting'),
     // don't interrupt it. onDisconnect sets 'connecting' so this hook's callers
     // (App.tsx's auto-reconnect effect) don't race with SIP.js's transport reconnect.
@@ -188,27 +200,16 @@ export function useWebPhone() {
     }
     const phone = new WebPhone(callbacks);
     phoneRef.current = phone;
+    // The new phone sets 'connecting' synchronously inside connect(); recording it at once
+    // lets the guard above absorb a second connect() that arrives in the same commit.
+    statusRef.current = 'connecting';
     setRemoteStream(null);
     setLogs((prev) => [...prev, { message: 'Connecting...', type: 'info', time: new Date().toLocaleTimeString() }]);
-    await phone.connect(config.server, config.extension, config.extension_secret);
+    await phone.connect(config.server, config.extension, config.extension_secret, { iceServers: config.iceServers });
   }, [config, addLog]);
 
-  // Auto-connect once config is available and we are not already connected/connecting
-  const canConnectRef = useRef(false);
-  useEffect(() => {
-    if (
-      !configLoading &&
-      !configError &&
-      config?.server?.trim() &&
-      config?.extension?.trim() &&
-      config?.extension_secret?.trim() &&
-      status === 'disconnected' &&
-      !canConnectRef.current
-    ) {
-      canConnectRef.current = true;
-      connect();
-    }
-  }, [configLoading, configError, config, status, connect]);
+  // Auto-connect lives in App.tsx only ("Auto-connect softphone when logged in and config is
+  // ready"): a second, once-only connect here raced it and replaced the first WebSocket mid-handshake.
 
   const disconnect = useCallback((reason: string = 'manual') => {
     if (phoneRef.current) {
@@ -367,6 +368,7 @@ export function useWebPhone() {
 
   const canConnect =
     !configLoading &&
+    !!config?.webrtcReady &&
     !!config?.server?.trim() &&
     !!config?.extension?.trim() &&
     !!config?.extension_secret?.trim();
@@ -440,6 +442,9 @@ export function useWebPhone() {
     hasActiveCall,
     isCallAnswered,
     isOutgoingRinging,
+    notice: config?.notice ?? null,
+    webrtcReady: config?.webrtcReady ?? false,
+    provisioning: config?.provisioning ?? 'unknown',
     connect,
     disconnect,
     makeCall,

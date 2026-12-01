@@ -1,5 +1,6 @@
 import React, { createContext, useContext, type ReactNode } from 'react';
 import type { WebRtcConfig } from '../hooks/useWebPhone';
+import type { WebRtcNotice, WebRtcProvisioning } from '../lib/webrtcConfig';
 import type { WebPhoneStatus, IncomingCallInfo } from '../lib/webPhone';
 import type { CallStats } from '../lib/callStats';
 
@@ -22,6 +23,12 @@ export interface WebPhoneContextValue {
   hasActiveCall: boolean;
   isCallAnswered: boolean;
   isOutgoingRinging: boolean;
+  /** Why the browser phone cannot be used right now; null when it can. */
+  notice: WebRtcNotice | null;
+  /** False while the server says this extension cannot carry WebRTC media. */
+  webrtcReady: boolean;
+  /** The server's provisioning outcome for this extension. */
+  provisioning: WebRtcProvisioning;
   connect: () => Promise<void>;
   disconnect: (reason?: string) => void;
   makeCall: () => void;
