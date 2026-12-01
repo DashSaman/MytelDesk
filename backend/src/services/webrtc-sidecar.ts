@@ -624,6 +624,25 @@ export async function releaseSidecarAstdb(ext: string): Promise<boolean> {
 // Provision and remove
 // ---------------------------------------------------------------------------
 
+/** The tail of the queue of this process's sidecar operations; the next one waits for it. */
+let queue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Run `task` alone among the sidecar operations of this process. Each of them reads the block,
+ * changes its own group and writes the block back: run at the same time, two would each start
+ * from the file as it was, and the later write would silently drop the other's group. The
+ * atomic rename protects Asterisk from a half-written file; this protects the groups from each
+ * other. A task that fails never blocks the ones behind it.
+ */
+function oneAtATime<T>(task: () => Promise<T>): Promise<T> {
+  const run = queue.then(task, task);
+  queue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
 /**
  * The text of the file, or a refused write: a file that exists but cannot be read is never
  * replaced, because its foreign content could not be preserved.
@@ -647,6 +666,7 @@ async function loadConf(): Promise<{ text: string; refused: SidecarOutcome | nul
  * `context` and `mailboxes` are copied from the main endpoint's rows where present; the defaults
  * are `from-internal` and `{ext}@device`. A failed write is the FreePBX case of a file the Desk
  * may not change, and is reported as such, never as success. Nothing here logs the secret.
+ * An extension that is not purely numeric is refused before any read.
  */
 export async function provisionSidecar(
   extension: string,
@@ -654,6 +674,11 @@ export async function provisionSidecar(
 ): Promise<SidecarOutcome> {
   const ext = numeric(extension);
   if (ext === null) return { ok: false, stage: 'write', error: 'extension must be numeric' };
+  return oneAtATime(() => provisionSidecarAlone(ext, opts));
+}
+
+/** provisionSidecar's steps, run alone (oneAtATime) with an extension that is known to be numeric. */
+async function provisionSidecarAlone(ext: string, opts: { displayName: string; context: string | null; mailboxes: string | null }): Promise<SidecarOutcome> {
   const target = sidecarConfPath();
 
   const { text, refused } = await loadConf();
@@ -698,10 +723,16 @@ export async function provisionSidecar(
  * the file is written (a failure is stage `write`), PJSIP is reloaded only when something was
  * written (a failure is stage `reload`), then the astdb keys are released (a failure is stage
  * `astdb`). A sidecar that is already gone from the file still has its astdb keys released.
+ * An extension that is not purely numeric is refused before any read.
  */
 export async function removeSidecar(extension: string): Promise<SidecarOutcome> {
   const ext = numeric(extension);
   if (ext === null) return { ok: false, stage: 'write', error: 'extension must be numeric' };
+  return oneAtATime(() => removeSidecarAlone(ext));
+}
+
+/** removeSidecar's steps, run alone (oneAtATime) with an extension that is known to be numeric. */
+async function removeSidecarAlone(ext: string): Promise<SidecarOutcome> {
   const target = sidecarConfPath();
 
   const { text, refused } = await loadConf();

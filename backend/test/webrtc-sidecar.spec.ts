@@ -495,6 +495,37 @@ describe('provisionSidecar', () => {
     expect(astdb.has('AMPUSER/2/device')).toBe(true);
   });
 
+  test('two sidecars provisioned at once both land in the block: the Desk writes its block one operation at a time', async () => {
+    fs.writeFileSync(confPath, FOREIGN_BEFORE);
+    const [first, second] = await Promise.all([
+      sidecar.provisionSidecar('2', OPTS),
+      sidecar.provisionSidecar('6002', { displayName: 'Bob', context: 'from-internal', mailboxes: '6002@device' }),
+    ]);
+    expect(first).toMatchObject({ ok: true, written: true });
+    expect(second).toMatchObject({ ok: true, written: true });
+    const parsed = await sidecar.readSidecarConf();
+    expect(parsed.groups.map((g) => g.extension).sort()).toEqual(['2', '6002']);
+    expect(parsed.before.startsWith(FOREIGN_BEFORE)).toBe(true);
+    // Both are loaded, and each kept the secret it answered with.
+    expect(passwordLine(fileText())).not.toBeNull();
+    const text = fileText();
+    expect(text).toContain(`password=${(first as { secret: string }).secret}\n`);
+    expect(text).toContain(`password=${(second as { secret: string }).secret}\n`);
+  });
+
+  test('a removal racing a provisioning: the removed sidecar is gone and the other is there', async () => {
+    await sidecar.provisionSidecar('2', OPTS);
+    await sidecar.provisionSidecar('6002', { displayName: 'Bob', context: 'from-internal', mailboxes: '6002@device' });
+    const [removed, kept] = await Promise.all([
+      sidecar.removeSidecar('2'),
+      sidecar.provisionSidecar('6002', { displayName: 'Bob', context: 'from-internal', mailboxes: '6002@device' }),
+    ]);
+    expect(removed).toEqual({ ok: true, written: true, secret: '' });
+    expect(kept).toMatchObject({ ok: true });
+    expect((await sidecar.listSidecars()).map((g) => g.extension)).toEqual(['6002']);
+    expect(fileText()).toContain(BEGIN);
+  });
+
   test('a failed write answers the write stage, leaves the previous content and no temporary file', async () => {
     await sidecar.provisionSidecar('2', OPTS);
     const before = fileText();
