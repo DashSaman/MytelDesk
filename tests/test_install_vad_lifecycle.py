@@ -345,6 +345,22 @@ class VadInstallLifecycle(unittest.TestCase):
         self.assertNotIn('Already installed',output.getvalue())
         mod.wait_health.assert_not_called()
 
+    def test_upgrade_stops_before_any_service_change_when_grants_do_not_hold(self):
+        # An installed, running release: the gate must leave it and its files untouched.
+        state=self.existing();before={p:p.read_bytes() for p in (self.unit,self.proxy,self.ami)}
+        self.checks['check_db_grants'].side_effect=RuntimeError(self.GRANT_FAILURE)
+        with mock.patch('sys.stdout', io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError,self.GRANT_FAILURE):mod.install(self.bundle,'https://pbx.example')
+        self.assertNotIn('Installation verified:',output.getvalue())
+        self.assertFalse(any(argv[:2] in (['systemctl','enable'],['systemctl','restart'],['systemctl','stop']) for argv in self.calls))
+        # No transaction was opened: no journal directory, no database backup, nothing replaced.
+        self.assertFalse((self.config/'backups').exists())
+        mod.backup_database.assert_not_called()
+        self.assertEqual({p:p.read_bytes() for p in before},before)
+        after=json.loads(self.state_file.read_text())
+        self.assertEqual((after['status'],after['version']),(state['status'],state['version']))
+        self.assertNotIn('pending_journal',after)
+
     def test_doctor_prints_one_ok_line_per_check_when_all_pass(self):
         self.ready_for_doctor()
         with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
