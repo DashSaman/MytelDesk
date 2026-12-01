@@ -1,0 +1,375 @@
+"""Legacy (1.1.0-era) adoption against an isolated filesystem and fake commands."""
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location('install_adopt_legacy', Path(__file__).resolve().parents[1] / 'installer/install.py')
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+REAL_RENDER_APACHE = mod.render_apache
+REAL_RENDER_ENV = mod.render_env
+
+LEGACY_RELEASE = '1.1.0-59c96ab9ad25'
+LEGACY_RUNTIME = '/opt/myteldesk/runtime/node-v24.22.3-linux-x64'
+LEGACY_UNIT_TEXT = (
+    '[Unit]\nDescription=OpDesk\n[Service]\nUser=asterisk\nEnvironmentFile=/etc/mytellpbx/opdesk.env\n'
+    'NoNewPrivileges=yes\nExecStart=' + LEGACY_RUNTIME + '/bin/node /opt/myteldesk/releases/' + LEGACY_RELEASE + '/backend/dist/main.js\n'
+    '[Install]\nWantedBy=multi-user.target\n')
+LEGACY_PROXY_TEXT = 'ProxyPass "/MytellDesk/" "http://127.0.0.1:8765/"\nProxyPassReverse "/MytellDesk/" "http://127.0.0.1:8765/"\n'
+OTHER_PROXY_TEXT = b'ProxyPass "/other/" "http://127.0.0.1:9/"\n'
+MANAGER_TEXT = '[general]\nenabled=yes\n#include manager_custom.conf\n'
+# The 1.1.0-era AMI account of the owner's server: `command`, but neither `config` nor `user`.
+LEGACY_MANAGER_TEXT = (
+    '; keep native manager accounts\n[mytellpbx_opdesk]\nsecret=legacy-ami-secret\ndeny=0.0.0.0/0.0.0.0\n'
+    'permit=127.0.0.1/255.255.255.255\nread=system,call,agent,reporting,cdr,dialplan\n'
+    'write=system,call,agent,originate,command\n')
+LEGACY_REDIRECT = 'RedirectMatch 301 "^/opdesk(/.*)?$" "/MytellDesk$1"'
+MUTATIONS = (['systemctl', 'disable'], ['systemctl', 'enable'], ['systemctl', 'restart'], ['systemctl', 'start'], ['systemctl', 'stop'])
+
+
+class AdoptLegacyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='myteldesk-adopt-')
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.host, self.root, self.config, self.data = self.home / 'host', self.home / 'app', self.home / 'config', self.home / 'data'
+        self.bundle = self.home / 'bundle'
+        (self.bundle / 'backend').mkdir(parents=True)
+        (self.bundle / 'backend/schema.sql').write_text('CREATE TABLE IF NOT EXISTS users (id INT);')
+        self.manifest = {'schema': 1, 'version': '1.2.0', 'source_tree': 'b' * 40}
+        self.vad = {'VAD_PYTHON': '/opt/myteldesk/runtime/vad/ready/bin/python', 'VAD_MODEL_PATH': '/opt/myteldesk/runtime/vad/model.onnx', 'VAD_MODEL_SHA256': 'b' * 64}
+        self.legacy_values = {'MYTELDESK_DIRECT_PBX': '1', 'PBX': 'Issabel', 'OS': 'rocky', 'DB_OpDesk': 'OpDesk', 'DB_USER': 'opdesk',
+                              'DB_PASSWORD': 'legacy-database-secret', 'DB_HOST': '127.0.0.1', 'AMI_USERNAME': 'mytellpbx_opdesk',
+                              'AMI_SECRET': 'legacy-ami-secret', 'PORT': '8765', 'OPDESK_BIND_HOST': '127.0.0.1',
+                              'CORS_ALLOWED_ORIGINS': 'https://pbx.example'}
+        self.real_render_apache = mod.render_apache
+        real_path = Path
+
+        def translated(value):
+            if isinstance(value, real_path): return value
+            text = os.fspath(value)
+            if text.startswith(('/etc/', '/opt/opdesk', '/opt/OpDesk', '/usr/local/sbin/', '/run/')):
+                return self.host / text.lstrip('/')
+            return real_path(value)
+        self.path = translated
+        self.unit = self.path('/etc/systemd/system/myteldesk.service')
+        self.proxy = self.path('/etc/httpd/conf.d/myteldesk.conf')
+        self.ami = self.path('/etc/asterisk/manager_myteldesk.conf')
+        self.wrapper = self.path('/usr/local/sbin/myteldesk')
+        self.manager, self.custom = self.path('/etc/asterisk/manager.conf'), self.path('/etc/asterisk/manager_custom.conf')
+        self.legacy_unit = self.path('/etc/systemd/system/mytellpbx-opdesk.service')
+        self.legacy_env = self.path('/etc/mytellpbx/opdesk.env')
+        self.legacy_proxy = self.path('/etc/httpd/conf.d/mytellpbx-opdesk.conf')
+        self.other_proxy = self.path('/etc/httpd/conf.d/other-product.conf')
+        self.env, self.state_file = self.config / 'myteldesk.env', self.config / 'installation.json'
+        self.legacy_main = self.root / 'releases' / LEGACY_RELEASE / 'backend/dist/main.js'
+        self.legacy_node = self.root / 'runtime' / 'node-v24.22.3-linux-x64/bin/node'
+        for name, text in [('/etc/os-release', 'ID=rocky\nVERSION_ID=8.10\n'), ('/etc/issabel.conf', 'mysqlrootpwd=fake\n'),
+                           ('/etc/asterisk/manager.conf', MANAGER_TEXT), ('/etc/asterisk/manager_custom.conf', LEGACY_MANAGER_TEXT)]:
+            p = translated(name); p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(text.encode('utf-8'))
+        translated('/etc/httpd/conf.d').mkdir(parents=True)
+        self.write_legacy_tree()
+        # Service state the fake systemctl keeps, so is-active answers like the real one.
+        self.calls = []; self.active = {'httpd', 'mariadb', 'asterisk', 'mytellpbx-opdesk'}; self.enabled = {'httpd', 'mariadb', 'asterisk', 'mytellpbx-opdesk'}
+        self.httpd_tests = []; self.fail_httpd_test_at = None
+
+        def command(argv, *args, **kwargs):
+            self.calls.append(argv)
+            text, code = '', 0
+            if argv[:2] == ['asterisk', '-V']: text = 'Asterisk 20.12.0'
+            elif argv[:2] == ['httpd', '-M']: text = 'proxy_module\nproxy_http_module\nproxy_wstunnel_module'
+            elif argv[:2] == ['asterisk', '-rx']: text = 'Manager (AMI): Yes'
+            elif '-e' in argv: text = '$2b$12$' + 'x' * 53
+            elif argv[:2] == ['httpd', '-t']:
+                self.httpd_tests.append(argv)
+                if self.fail_httpd_test_at == len(self.httpd_tests): code = 1
+            elif argv[0] == 'systemctl':
+                names = [word for word in argv[2:] if not word.startswith('--')]
+                if argv[1] == 'disable': self.enabled.difference_update(names)
+                if argv[1] == 'stop' or '--now' in argv: self.active.difference_update(names)
+                if argv[1] == 'enable': self.enabled.update(names)
+                if argv[1] in ('start', 'restart'): self.active.update(names)
+                if argv[1] == 'is-active': code = 0 if names[0] in self.active else 3
+                if argv[1] == 'is-enabled': code = 0 if names[0] in self.enabled else 1
+            return SimpleNamespace(stdout=text, returncode=code, stderr='')
+
+        self.sql = []; self.grant_sql = []; self.hosts = 'localhost\n'
+
+        def database(sql, password, name=None):
+            self.sql.append(sql)
+            if 'FROM mysql.user' in sql: return self.hosts
+            self.grant_sql.append(sql); return ''
+
+        def node(_bundle):
+            p = self.root / 'runtime/node/bin/node'; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('fake-node'); return p
+        patches = [mock.patch.object(mod, 'Path', side_effect=translated), mock.patch.object(mod, 'ROOT', self.root),
+                   mock.patch.object(mod, 'CONFIG', self.config), mock.patch.object(mod, 'DATA', self.data),
+                   mock.patch.object(mod, 'UNIT', self.unit), mock.patch.object(mod, 'PROXY', self.proxy), mock.patch.object(mod, 'AMI', self.ami),
+                   mock.patch.object(mod, 'ENV', self.env), mock.patch.object(mod, 'STATE', self.state_file),
+                   mock.patch.object(mod, 'LEGACY_UNIT', self.legacy_unit), mock.patch.object(mod, 'LEGACY_ENV', self.legacy_env),
+                   mock.patch.object(mod, 'HTTPD_CONF', self.path('/etc/httpd/conf.d')),
+                   mock.patch.object(mod, 'verify_bundle', return_value=self.manifest), mock.patch.object(mod, 'root_owned'),
+                   mock.patch.object(mod, 'ensure_runtime', side_effect=node), mock.patch.object(mod, 'run', side_effect=command),
+                   mock.patch.object(mod, 'mysql', side_effect=database), mock.patch.object(mod, 'root_database_password', return_value='fake'),
+                   mock.patch.object(mod, 'wait_health', return_value={'status': 'ok', 'ami_connected': True}),
+                   mock.patch.object(mod, 'verify_app'), mock.patch.object(mod, 'verify_proxy'), mock.patch.object(mod, 'backup_database'),
+                   mock.patch.object(mod, 'render_systemd', return_value='[Service]\nUser=asterisk\n'),
+                   mock.patch.object(mod, 'render_apache', return_value='# own prefix only\n'),
+                   # A Windows data path cannot pass the real render_env(); the adoption test replaces it when needed.
+                   mock.patch.object(mod, 'render_env', side_effect=lambda d: ''.join(k + '=' + str(v) + '\n' for k, v in sorted(d.items()))),
+                   mock.patch.object(mod, 'read_state', side_effect=lambda: json.loads(self.state_file.read_text()) if self.state_file.exists() else None),
+                   mock.patch.object(mod.os, 'chown', create=True),
+                   mock.patch.object(mod.os, 'uname', return_value=SimpleNamespace(machine='x86_64'), create=True),
+                   mock.patch.dict(sys.modules, {'pwd': SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1000)),
+                                                 'grp': SimpleNamespace(getgrnam=lambda _: SimpleNamespace(gr_gid=1000))})]
+        if os.name == 'nt': patches.append(mock.patch.object(Path, 'symlink_to', lambda p, target, *a, **k: p.write_text(str(target))))
+        for patch in patches: patch.start(); self.addCleanup(patch.stop)
+        # Every doctor check is its own function; none of them reaches the host here.
+        self.checks = {}
+        for name in ('check_webrtc_http', 'check_webrtc_transport', 'check_sip_ws_upgrade', 'check_dtls_certificate',
+                     'check_pjsip_custom_writable', 'check_ami_pjsip_reload', 'check_db_grants'):
+            patch = mock.patch.object(mod, name, return_value=None, create=True)
+            self.checks[name] = patch.start(); self.addCleanup(patch.stop)
+        provision_patch = mock.patch.object(mod, 'ensure_vad', return_value=self.vad, create=True)
+        self.provision = provision_patch.start(); self.addCleanup(provision_patch.stop)
+        doctor_patch = mock.patch.object(mod, 'doctor_vad', return_value={'status': 'ok', 'engine': 'silero'}, create=True)
+        self.doctor = doctor_patch.start(); self.addCleanup(doctor_patch.stop)
+        self.recording = SimpleNamespace(record={'schema': 1, 'fixture': 'owned-module'}, intent={'fixture': 'module-intent'}, release='<fixture-release>',
+                                         started=False, activate=mock.Mock(), doctor=mock.Mock(), before_restore=mock.Mock(),
+                                         after_restore=mock.Mock(), remove=mock.Mock(), untouched=mock.Mock())
+
+        def activate(_transaction, on_begin=None):
+            self.recording.started = True
+            self.recording.intent['started'] = True
+            if on_begin: on_begin()
+        self.recording.activate.side_effect = activate
+        for name, value in [('prepare_recording_module', mock.Mock(return_value=self.recording)),
+                            ('recording_from_intent', mock.Mock(return_value=self.recording)),
+                            ('recording_for_restore', mock.Mock(return_value=self.recording)),
+                            ('apply_native_recording', mock.Mock())]:
+            patch = mock.patch.object(mod, name, value, create=True); patch.start(); self.addCleanup(patch.stop)
+
+    def write_legacy_tree(self):
+        # The 1.1.0-era layout: release and runtime under /opt/myteldesk, unit, environment and Apache file.
+        self.root.mkdir(exist_ok=True)
+        self.legacy_main.parent.mkdir(parents=True, exist_ok=True); self.legacy_main.write_bytes(b'legacy backend entry\n')
+        self.legacy_node.parent.mkdir(parents=True, exist_ok=True); self.legacy_node.write_bytes(b'legacy-node')
+        for path in (self.legacy_unit, self.legacy_env, self.legacy_proxy, self.other_proxy): path.parent.mkdir(parents=True, exist_ok=True)
+        self.legacy_unit.write_bytes(LEGACY_UNIT_TEXT.encode('utf-8'))
+        self.legacy_env.write_bytes(''.join(key + '=' + value + '\n' for key, value in self.legacy_values.items()).encode('utf-8'))
+        self.legacy_proxy.write_bytes(LEGACY_PROXY_TEXT.encode('utf-8'))
+        self.other_proxy.write_bytes(OTHER_PROXY_TEXT)
+        self.legacy_bytes = {path: path.read_bytes() for path in (self.legacy_unit, self.legacy_env, self.legacy_proxy, self.other_proxy)}
+
+    def write_legacy_env(self, **changes):
+        values = dict(self.legacy_values); values.update(changes)
+        for key, value in list(changes.items()):
+            if value is None: values.pop(key, None)
+        self.legacy_env.write_bytes(''.join(key + '=' + value + '\n' for key, value in values.items()).encode('utf-8'))
+
+    def adopt(self, public_url='https://pbx.example'):
+        output = io.StringIO()
+        try:
+            with mock.patch('sys.stdout', output):
+                mod.install(self.bundle, public_url, adopt=True)
+        finally:
+            self.output = output.getvalue()
+        return self.output
+
+    def install(self, public_url='https://pbx.example'):
+        # A run without the flag, exactly as the operator types it on an adopted host.
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output):
+            mod.install(self.bundle, public_url)
+        return output.getvalue()
+
+    def position(self, prefix):
+        return next(index for index, argv in enumerate(self.calls) if argv[:len(prefix)] == prefix)
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def assert_legacy_untouched(self):
+        for path, content in self.legacy_bytes.items(): self.assertEqual(path.read_bytes(), content, str(path))
+        self.assertEqual(self.legacy_main.read_bytes(), b'legacy backend entry\n')
+        self.assertFalse(self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted').exists())
+
+    def assert_no_service_change(self):
+        # The read-only is-active/is-enabled probes of the preflight and the evidence are allowed.
+        self.assertFalse([argv for argv in self.calls if argv[:2] in MUTATIONS], self.calls)
+
+    def test_adopt_legacy_upgrades_in_place_in_order_and_keeps_the_legacy_data(self):
+        mod.render_apache.side_effect = self.real_render_apache
+        checked_at = []
+
+        def grants_hold(values):
+            # Applied as root first, then proven with the account's own login.
+            self.assertEqual((values['DB_USER'], values['DB_PASSWORD']), ('opdesk', 'legacy-database-secret'))
+            self.assertTrue(self.grant_sql)
+            checked_at.append(len(self.calls))
+        self.checks['check_db_grants'].side_effect = grants_hold
+        self.adopt()
+        # Order: grants proven, old unit stopped, manager reloaded, new unit enabled and started, Apache activated.
+        enable_new = self.position(['systemctl', 'enable', 'myteldesk'])
+        stop_old = self.position(['systemctl', 'disable', '--now', 'mytellpbx-opdesk'])
+        # The call count at check time is the index of the next recorded call: the stop of
+        # the old unit is the first command after the gate.
+        self.assertLessEqual(checked_at[0], stop_old)
+        self.assertLess(stop_old, self.position(['asterisk', '-rx', 'manager reload']))
+        self.assertLess(self.position(['asterisk', '-rx', 'manager reload']), enable_new)
+        self.assertLess(enable_new, self.position(['systemctl', 'restart', 'myteldesk']))
+        self.assertLess(self.position(['systemctl', 'restart', 'myteldesk']), self.position(['systemctl', 'reload', 'httpd']))
+        self.assertFalse(self.legacy_unit.exists())
+        # Apache: the old file renamed, an unrelated file untouched, the new file with both blocks.
+        adopted = self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted')
+        self.assertEqual(adopted.read_bytes(), LEGACY_PROXY_TEXT.encode('utf-8')); self.assertFalse(self.legacy_proxy.exists())
+        self.assertEqual(self.other_proxy.read_bytes(), OTHER_PROXY_TEXT)
+        proxy = self.proxy.read_text()
+        self.assertTrue(proxy.startswith(self.real_render_apache()), proxy)
+        self.assertIn(LEGACY_REDIRECT, proxy)
+        self.assertIn('ProxyPass "/sip-ws" "ws://127.0.0.1:8088/ws"', proxy)
+        # Environment: the legacy database credentials, endpoint and origin; the keys of a current install.
+        values = mod.read_key_values(self.env)
+        for key in ('DB_USER', 'DB_PASSWORD', 'DB_HOST', 'DB_OpDesk', 'PORT', 'OPDESK_BIND_HOST', 'CORS_ALLOWED_ORIGINS'):
+            self.assertEqual(values[key], self.legacy_values[key], key)
+        self.assertEqual((values['OS'], values['PBX'], values['MYTELDESK_DIRECT_PBX'], values['OPDESK_BASE_PATH'], values['OPDESK_DOMAIN']),
+                         ('Linux', 'Issabel', '1', '/MytellDesk/', 'pbx.example'))
+        self.assertTrue(values['OPDESK_ADMIN_INIT_HASH_FILE'].endswith('bootstrap-admin.hash'))
+        for key, value in self.vad.items(): self.assertEqual(values[key], value)
+        for key in ('JWT_SECRET', 'OPDESK_BRIDGE_PW'):
+            self.assertEqual(len(values[key]), 48, key)
+        # The installer's standard AMI account, with a new secret; the legacy pair stays in the legacy file.
+        self.assertEqual(values['AMI_USERNAME'], 'myteldesk')
+        self.assertEqual(len(values['AMI_SECRET']), 48); self.assertNotEqual(values['AMI_SECRET'], 'legacy-ami-secret')
+        self.assertEqual(self.ami.read_text().splitlines()[:2], ['[myteldesk]', 'secret=' + values['AMI_SECRET']])
+        self.assertEqual(self.ami.read_text(),
+                         '[myteldesk]\nsecret=' + values['AMI_SECRET'] + '\ndeny=0.0.0.0/0.0.0.0\npermit=127.0.0.1/255.255.255.255\n'
+                         'read=system,call,log,verbose,command,agent,user,config,dtmf,reporting,cdr,dialplan\n'
+                         'write=system,call,agent,user,config,command,originate\nwritetimeout=5000\n')
+        # The include comes from manager.conf itself; the file of the legacy account is byte-identical.
+        self.assertEqual(self.manager.read_bytes(), (MANAGER_TEXT + '#include manager_myteldesk.conf\n').encode('utf-8'))
+        self.assertEqual(self.custom.read_bytes(), LEGACY_MANAGER_TEXT.encode('utf-8'))
+        self.assertIn(['asterisk', '-rx', 'manager reload'], self.calls)
+        self.assertEqual(self.unit.read_bytes(), b'[Service]\nUser=asterisk\n')
+        self.assertEqual(self.wrapper.read_bytes(), ('#!/bin/sh\nexec ' + sys.executable + ' -B /opt/myteldesk/current/installer/install.py "$@"\n').encode('utf-8'))
+        # The previous installation is kept: environment file, release, runtime.
+        self.assertEqual(self.legacy_env.read_bytes(), self.legacy_bytes[self.legacy_env])
+        self.assertEqual(self.legacy_main.read_bytes(), b'legacy backend entry\n')
+        self.assertEqual(self.legacy_node.read_bytes(), b'legacy-node')
+        release = self.root / 'releases' / ('1.2.0-' + 'b' * 12)
+        current = self.root / 'current'
+        self.assertEqual(os.readlink(str(current)) if current.is_symlink() else current.read_text(), str(release))
+        # State: an installer-owned installation that remembers where it came from.
+        state = self.state()
+        self.assertEqual(state['status'], 'ready'); self.assertEqual(state['version'], '1.2.0'); self.assertEqual(state['tree'], 'b' * 40)
+        self.assertEqual(state['adopted_from'], {'unit': str(self.legacy_unit), 'env': str(self.legacy_env),
+                                                 'release': str(self.root / 'releases' / LEGACY_RELEASE)})
+        self.assertEqual(state['previous']['version'], '1.1.0'); self.assertTrue(state['previous']['legacy']['enabled'])
+        self.assertEqual(state['public_url'], 'https://pbx.example/MytellDesk/')
+        # Backups of everything the adoption replaces or renames, private, inside the transaction directory.
+        journal = Path(state['last_journal']).parent
+        self.assertEqual((journal / 'legacy-mytellpbx-opdesk.service').read_bytes(), LEGACY_UNIT_TEXT.encode('utf-8'))
+        self.assertEqual((journal / 'legacy-opdesk.env').read_bytes(), self.legacy_bytes[self.legacy_env])
+        self.assertEqual((journal / 'legacy-httpd-mytellpbx-opdesk.conf').read_bytes(), LEGACY_PROXY_TEXT.encode('utf-8'))
+        self.assertTrue((journal / 'legacy.json').is_file())
+        entries = json.loads(Path(state['last_journal']).read_text())
+        self.assertEqual({entry['path'] for entry in entries},
+                         {str(path) for path in (self.env, self.wrapper, self.ami, self.manager, self.unit, self.proxy)})
+        parent = next(entry for entry in entries if entry['path'] == str(self.manager))
+        self.assertEqual(Path(parent['before']).read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        # Grants: only the asterisk write grant, for the host row that exists.
+        self.assertEqual(self.grant_sql, ["GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'localhost';\n"])
+        self.assertEqual(self.sql[0], "SELECT Host FROM mysql.user WHERE User='opdesk';")
+        mod.backup_database.assert_called_once_with('fake', mock.ANY, 'OpDesk')
+        mod.verify_app.assert_called_once_with('fake', mock.ANY, 'OpDesk')
+        mod.wait_health.assert_called_once_with()
+        self.assertIn('Legacy Desk adopted. URL: https://pbx.example/MytellDesk/', self.output)
+        self.assertIn('[7/7]', self.output)
+        self.assertNotIn('legacy-database-secret', self.output); self.assertNotIn('legacy-ami-secret', self.output)
+        self.assertNotIn(values['AMI_SECRET'], self.output); self.assertNotIn(values['DB_PASSWORD'], self.output)
+
+    def test_adoption_grants_the_asterisk_write_on_every_existing_host_of_the_account(self):
+        # The owner's account is opdesk@127.0.0.1; a second host row gets the same single grant.
+        self.hosts = 'localhost\n127.0.0.1\n'
+        self.adopt()
+        grant = 'GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO '
+        self.assertEqual(self.grant_sql, [grant + "'opdesk'@'localhost';\n" + grant + "'opdesk'@'127.0.0.1';\n"])
+        self.assertEqual(self.sql[0], "SELECT Host FROM mysql.user WHERE User='opdesk';")
+
+    def test_adoption_stops_before_any_change_when_the_account_does_not_exist(self):
+        self.hosts = ''
+        with self.assertRaisesRegex(RuntimeError, 'account opdesk named by the legacy environment does not exist'):
+            self.adopt()
+        self.assertEqual(self.grant_sql, []); self.assertEqual(len(self.sql), 1)
+        self.assertFalse(self.config.exists()); self.assertFalse(self.data.exists()); self.assertFalse(self.state_file.exists())
+        self.assert_legacy_untouched(); self.assert_no_service_change()
+        self.assertFalse(self.recording.started); mod.backup_database.assert_not_called()
+        self.assertNotIn('Legacy Desk adopted.', self.output)
+
+    def test_legacy_layout_without_the_flag_is_still_refused_and_names_the_flag(self):
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.install()
+        mod.mysql.assert_not_called()
+        self.assertFalse(self.state_file.exists()); self.assertFalse(self.env.exists())
+        self.assert_legacy_untouched(); self.assertFalse(self.config.exists())
+        self.assert_no_service_change()
+
+    def test_adopt_legacy_returns_to_the_previous_unit_when_the_new_one_is_unhealthy(self):
+        mod.wait_health.side_effect = [RuntimeError('Backend/AMI did not become ready'), {'status': 'ok', 'ami_connected': True}]
+        with self.assertRaisesRegex(RuntimeError, 'Backend/AMI did not become ready'):
+            self.adopt()
+        self.assert_legacy_untouched()
+        for path in (self.env, self.unit, self.proxy, self.wrapper, self.ami, self.state_file, self.root / 'current'):
+            self.assertFalse(path.exists(), str(path))
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        self.assertEqual(self.custom.read_bytes(), LEGACY_MANAGER_TEXT.encode('utf-8'))
+        self.assertEqual(self.legacy_node.read_bytes(), b'legacy-node')
+        for argv in (['systemctl', 'disable', 'myteldesk'], ['systemctl', 'enable', 'mytellpbx-opdesk'],
+                     ['systemctl', 'start', 'mytellpbx-opdesk'], ['asterisk', '-rx', 'manager reload'], ['httpd', '-t'],
+                     ['systemctl', 'reload', 'httpd']):
+            self.assertIn(argv, self.calls)
+        self.assertNotIn(['systemctl', 'restart', 'mytellpbx-opdesk'], self.calls)
+        # The manager was reloaded once for the new account and once to drop it again.
+        self.assertEqual(self.calls.count(['asterisk', '-rx', 'manager reload']), 2)
+        self.recording.before_restore.assert_called_once_with(); self.recording.after_restore.assert_called_once_with()
+        mod.apply_native_recording.assert_called_once()
+        self.assertNotIn('Legacy Desk adopted.', self.output)
+
+    def test_return_leaves_a_previous_unit_that_was_never_stopped_running(self):
+        # The failure comes before the old unit was stopped and before the manager was
+        # reloaded: the previous unit keeps running, and nothing of it changes.
+        with mock.patch.object(mod, 'service_unit', side_effect=RuntimeError('unit render failed')):
+            with self.assertRaisesRegex(RuntimeError, 'unit render failed'):
+                self.adopt()
+        self.assert_legacy_untouched()
+        for path in (self.env, self.wrapper, self.ami, self.unit, self.proxy, self.state_file):
+            self.assertFalse(path.exists(), str(path))
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        self.assertNotIn(['asterisk', '-rx', 'manager reload'], self.calls)
+        self.assertNotIn(['systemctl', 'disable', '--now', 'mytellpbx-opdesk'], self.calls)
+        self.assertNotIn(['systemctl', 'start', 'mytellpbx-opdesk'], self.calls)
+        self.assertNotIn(['systemctl', 'restart', 'mytellpbx-opdesk'], self.calls)
+        self.recording.before_restore.assert_called_once_with(); self.recording.after_restore.assert_called_once_with()
+
+    def test_adoption_failure_before_the_first_change_touches_nothing(self):
+        self.provision.side_effect = RuntimeError('VAD probe failed')
+        with self.assertRaisesRegex(RuntimeError, 'VAD probe failed'):
+            self.adopt()
+        self.assert_no_service_change()
+        self.assert_legacy_untouched()
+        for path in (self.env, self.unit, self.proxy, self.ami, self.state_file):
+            self.assertFalse(path.exists(), str(path))
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        self.assertEqual(self.grant_sql, [])
+        self.assertFalse(self.recording.started)
+
+
+if __name__ == '__main__':
+    unittest.main()

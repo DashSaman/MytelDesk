@@ -252,6 +252,31 @@ def render_apache(base="/MytellDesk/", backend_port=8765, asterisk_http_port=808
     return "\n".join(lines) + "\n"
 
 
+def render_legacy_apache(base="/MytellDesk/", backend_port=8765, asterisk_http_port=8088):
+    """Render the root-level routes a 1.1.0-era Desk served beyond the product prefix.
+
+    Written only for an adopted installation, below the block of ``render_apache``: the
+    ``/opdesk`` redirect and the root fallbacks of the old Apache file. The
+    ``/MytellDesk/`` routes come from ``render_apache`` and are never emitted here.
+    Compatible with httpd 2.4.37.
+    """
+    normalize_base_path(base)
+    backend = "127.0.0.1:{}".format(_port(backend_port))
+    asterisk = "127.0.0.1:{}".format(_port(asterisk_http_port))
+    routes = (("/api/", "http://" + backend + "/api/"),
+              ("/ws", "ws://" + backend + "/ws"),
+              ("/sip-ws", "ws://" + asterisk + "/ws"))
+    # The capture group keeps the leading slash: /opdesk goes to /MytellDesk and
+    # /opdesk/x to /MytellDesk/x; the "^/MytellDesk$" rule of render_apache adds the
+    # trailing slash.
+    lines = ["# MytelDesk legacy routes: kept only for an adopted 1.1.0-era installation.",
+             'RedirectMatch 301 "^/opdesk(/.*)?$" "/MytellDesk$1"']
+    for source, destination in routes:
+        lines.append('ProxyPass "{}" "{}"'.format(source, destination))
+        lines.append('ProxyPassReverse "{}" "{}"'.format(source, destination))
+    return "\n".join(lines) + "\n"
+
+
 def _absolute_path(value):
     value = os.fspath(value)
     if not isinstance(value, str) or not re.match(r"\A/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\Z", value) or any(part in (".", "..") for part in value.split("/")):

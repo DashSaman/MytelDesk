@@ -163,6 +163,31 @@ class ApacheTests(unittest.TestCase):
             self.assertNotIn(forbidden, config)
 
 
+class LegacyApacheTests(unittest.TestCase):
+    def test_legacy_render_keeps_redirect_and_root_fallbacks_only(self):
+        # The routes a 1.1.0-era Desk served beyond the product prefix, for an adopted host.
+        config = host.render_legacy_apache()
+        routes = re.findall(r'^(?:ProxyPass|ProxyPassReverse)\s+"([^"]+)"\s+"([^"]+)"', config, re.M)
+        forwards = [("/api/", "http://127.0.0.1:8765/api/"),
+                    ("/ws", "ws://127.0.0.1:8765/ws"),
+                    ("/sip-ws", "ws://127.0.0.1:8088/ws")]
+        self.assertEqual(routes[0::2], forwards)
+        self.assertEqual(routes[1::2], forwards)
+        lines = config.splitlines()
+        self.assertEqual(lines[0], "# MytelDesk legacy routes: kept only for an adopted 1.1.0-era installation.")
+        # The capture group keeps the leading slash: /opdesk -> /MytellDesk, /opdesk/x -> /MytellDesk/x.
+        self.assertEqual(lines[1], 'RedirectMatch 301 "^/opdesk(/.*)?$" "/MytellDesk$1"')
+        self.assertTrue(config.endswith("\n"))
+        self.assertFalse([line for line in lines if line.startswith("ProxyPass") and "/MytellDesk/" in line])
+        # The owned prefix still comes from render_apache() alone, and only from there.
+        self.assertNotRegex(host.render_apache(), r'(?m)^ProxyPass\s+"?/(api|ws|sip-ws)(/|\s|\")')
+        for port in (0, 70000):
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                host.render_legacy_apache(backend_port=port)
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                host.render_legacy_apache(asterisk_http_port=port)
+
+
 class SystemdTests(unittest.TestCase):
     def test_pinned_runtime_backend_cwd_and_external_secrets(self):
         unit = host.render_systemd(**SYSTEMD_ARGS)

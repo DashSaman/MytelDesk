@@ -27,7 +27,7 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from host import detect_platform, read_key_values, render_apache, render_systemd, validate_public_url, missing_grants
+from host import detect_platform, read_key_values, render_apache, render_legacy_apache, render_systemd, validate_public_url, missing_grants
 from host import http_server_bound, transport_protocols, ami_write_classes
 from vad import ensure_vad, doctor_vad
 from recording import prepare as prepare_recording_module, from_intent as recording_from_intent, apply_native as apply_native_recording, for_restore as recording_for_restore
@@ -42,6 +42,12 @@ ENV = CONFIG / 'myteldesk.env'
 STATE = CONFIG / 'installation.json'
 # The port render_apache() proxies /MytellDesk/sip-ws to.
 ASTERISK_HTTP_PORT = 8088
+# The 1.1.0-era layout that `install --adopt-legacy` upgrades in place.
+LEGACY_SERVICE = 'mytellpbx-opdesk'
+LEGACY_UNIT = Path('/etc/systemd/system/mytellpbx-opdesk.service')
+LEGACY_ENV = Path('/etc/mytellpbx/opdesk.env')
+HTTPD_CONF = Path('/etc/httpd/conf.d')
+LEGACY_KEEP = ('JWT_SECRET', 'OPDESK_BRIDGE_PW', 'PORT', 'OPDESK_BIND_HOST', 'ASTERISK_RECORDING_ROOT_DIR', 'CORS_ALLOWED_ORIGINS', 'SETTINGS_ENCRYPTION_KEY_FILE')
 
 
 def digest(path):
@@ -566,8 +572,8 @@ def ensure_runtime(bundle, fetch=None):
     return runtime / 'bin/node'
 
 
-def progress(number, message):
-    print('[{}/9] {}'.format(number, message), flush=True)
+def progress(number, message, total=9):
+    print('[{}/{}] {}'.format(number, total, message), flush=True)
 
 
 def emit(text, stream=None):
@@ -679,7 +685,337 @@ def wait_proxy_after_reload(public_url, timeout=60):
     raise RuntimeError('Apache product proxy did not become ready; inspect Apache configuration')
 
 
-def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256=None):
+# The installer's fixed AMI account name, and the ExecStart line of a 1.1.0-era unit.
+AMI_ACCOUNT = 'myteldesk'
+LEGACY_EXEC_START = re.compile(r'^ExecStart=[@\-+:!]*(\S+)\s+/opt/myteldesk/releases/([A-Za-z0-9._-]+)/backend/dist/main\.js\s*$', re.M)
+LEGACY_RELEASE_NAME = re.compile(r'([0-9]+\.[0-9]+\.[0-9]+)(?:-([0-9a-f]{12}))?')
+
+
+def install_release(bundle, manifest):
+    release = ROOT / 'releases' / (manifest['version'] + '-' + manifest['source_tree'][:12])
+    release.parent.mkdir(exist_ok=True)
+    release.parent.chmod(0o755)
+    root_owned(release.parent); root_owned(release)
+    if release.exists(): verify_bundle(release)
+    else:
+        shutil.copytree(str(bundle), str(release))
+        for item in release.rglob('*'):
+            if item.is_file(): item.chmod(0o755 if item.stat().st_mode & 0o111 else 0o644)
+            elif item.is_dir(): item.chmod(0o755)
+        release.chmod(0o755)
+    return release
+
+
+def ensure_settings_key(account, group):
+    secret_dir = DATA / 'secrets'; secret_dir.mkdir(mode=0o750, exist_ok=True)
+    os.chown(str(secret_dir), account.pw_uid, group.gr_gid)
+    if not (secret_dir / 'settings.key').exists():
+        atomic(secret_dir / 'settings.key', base64.urlsafe_b64encode(os.urandom(32)) + b'\n', 0o600, account.pw_uid, group.gr_gid)
+    return secret_dir / 'settings.key'
+
+
+def activate_current(release):
+    link = ROOT / '.current-next'
+    if link.is_symlink(): link.unlink()
+    link.symlink_to(release); os.replace(str(link), str(ROOT / 'current'))
+
+
+def command_wrapper():
+    return '#!/bin/sh\nexec ' + sys.executable + ' -B /opt/myteldesk/current/installer/install.py "$@"\n'
+
+
+def service_unit(node, release):
+    # Keep system tools available without changing system-wide Node or shell profiles.
+    unit = render_systemd(str(node), str(release), str(ENV))
+    return unit.replace('Environment=NODE_ENV=production\n', 'Environment=NODE_ENV=production\nEnvironment=PATH=' + str(node.parent) + ':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n')
+
+
+def configure_ami(transaction, values, account, group, parent=None):
+    # The installer's one AMI account, in its own include file, loopback only. The include
+    # line goes into `parent`: by default the custom manager file when the main file
+    # includes it, else the main file. An adopted 1.1.0-era installation names manager.conf
+    # itself, so the file that holds the legacy account is never written.
+    manager = Path('/etc/asterisk/manager.conf')
+    custom = Path('/etc/asterisk/manager_custom.conf')
+    include_parent = parent or (custom if has_include(manager.read_text(), 'manager_custom.conf') else manager)
+    parent_text = include_parent.read_text() if include_parent.exists() else ''
+    # An unrelated account with our name is never overwritten.
+    for conf in Path('/etc/asterisk').glob('manager*.conf'):
+        if conf != AMI and re.search(r'^\s*\[' + AMI_ACCOUNT + r'\]\s*$', conf.read_text(errors='replace'), re.M | re.I):
+            raise RuntimeError('AMI account name collides with existing PBX configuration')
+    ami = '[' + AMI_ACCOUNT + ']\nsecret=' + values['AMI_SECRET'] + '\ndeny=0.0.0.0/0.0.0.0\npermit=127.0.0.1/255.255.255.255\n'
+    ami += 'read=system,call,log,verbose,command,agent,user,config,dtmf,reporting,cdr,dialplan\nwrite=system,call,agent,user,config,command,originate\nwritetimeout=5000\n'
+    transaction.write(AMI, ami, 0o640, account.pw_uid, group.gr_gid)
+    oldinfo = include_parent.stat() if include_parent.exists() else None
+    transaction.write(include_parent, include_config(parent_text, AMI.name), stat.S_IMODE(oldinfo.st_mode) if oldinfo else 0o644,
+                      oldinfo.st_uid if oldinfo else account.pw_uid, oldinfo.st_gid if oldinfo else group.gr_gid)
+    run(['asterisk', '-rx', 'manager reload'])
+
+
+def random_secret():
+    return base64.urlsafe_b64encode(os.urandom(36)).decode('ascii').rstrip('=')
+
+
+def sql_literal(value):
+    """A single-quoted SQL string literal; backslashes and single quotes doubled."""
+    return "'" + str(value).replace('\\', '\\\\').replace("'", "''") + "'"
+
+
+def desk_account_hosts(user, password):
+    """The host rows of an existing Desk database account, exactly as MariaDB lists them."""
+    return [line for line in mysql('SELECT Host FROM mysql.user WHERE User=' + sql_literal(user) + ';', password).splitlines() if line]
+
+
+def legacy_release(unit_text):
+    """Release directory, version and Node binary named by the ExecStart of the 1.1.0-era unit."""
+    match = LEGACY_EXEC_START.search(unit_text)
+    if not match:
+        raise RuntimeError('The legacy unit does not start a release from /opt/myteldesk/releases/<version-tree>/backend/dist/main.js')
+    release = ROOT / 'releases' / match.group(2)
+    found = LEGACY_RELEASE_NAME.fullmatch(match.group(2))
+    if not found or not (release / 'backend/dist/main.js').is_file():
+        raise RuntimeError('Legacy release directory {} is not a complete release'.format(release))
+    return {'release': str(release), 'version': found.group(1), 'node': match.group(1)}
+
+
+def legacy_evidence(public_url):
+    """Read-only proof that this host runs a complete 1.1.0-era Desk that can be adopted.
+
+    Raises before anything changes. Returns (legacy, old, public_url): `legacy` is the
+    JSON-serializable record of the old installation, `old` its environment values.
+    """
+    if STATE.exists():
+        raise RuntimeError('This host is already owned by the installer ({}); it upgrades the normal way and --adopt-legacy does not apply'.format(STATE))
+    # Files of this installer without its state file: a previous attempt stopped halfway.
+    for path in (UNIT, PROXY, AMI, ENV, Path('/usr/local/sbin/myteldesk')):
+        if path.exists() or path.is_symlink():
+            raise RuntimeError('A previous installation attempt left {} behind; inspect it and the backups under /etc/myteldesk/backups before adopting again'.format(path))
+    for path in (LEGACY_UNIT, LEGACY_ENV):
+        if not path.is_file():
+            raise RuntimeError('Legacy adoption needs the 1.1.0-era file ' + str(path))
+        root_owned(path)
+    unit_text = LEGACY_UNIT.read_text()
+    if '/opt/myteldesk/releases/' not in unit_text:
+        raise RuntimeError('Legacy adoption needs a unit that runs a release under /opt/myteldesk/releases/')
+    legacy = legacy_release(unit_text)
+    old = read_key_values(LEGACY_ENV)
+    for key in ('DB_USER', 'DB_PASSWORD', 'DB_OpDesk'):
+        if not old.get(key):
+            raise RuntimeError('Legacy environment /etc/mytellpbx/opdesk.env does not define ' + key)
+    # The account name reaches SQL; the schema name reaches mysqldump/mysql argv and a
+    # backup file name. Plain identifiers only.
+    for key, pattern in (('DB_USER', r'[A-Za-z0-9_]{1,32}'), ('DB_OpDesk', r'[A-Za-z0-9_]{1,64}')):
+        if not re.fullmatch(pattern, old[key]):
+            raise RuntimeError('Legacy database account or schema name in /etc/mytellpbx/opdesk.env needs unsupported SQL quoting')
+    origin = old.get('CORS_ALLOWED_ORIGINS', '')
+    if not public_url and (not origin or ',' in origin):
+        raise RuntimeError('Pass --public-url: the legacy environment does not name a single CORS origin')
+    public_url = validate_public_url(public_url or origin)
+    if origin and public_url != validate_public_url(origin):
+        raise RuntimeError('The public URL of a legacy installation is fixed by its CORS origin; change CORS_ALLOWED_ORIGINS in the legacy environment first')
+    for path in (Path('/opt/opdesk'), Path('/opt/OpDesk')):
+        if path.exists():
+            emit('WARN: legacy pre-release ' + str(path) + ' is present and was left untouched')
+    proxies = sorted(conf for conf in HTTPD_CONF.glob('*.conf') if '/MytellDesk' in conf.read_text(errors='replace'))
+    if not proxies:
+        raise RuntimeError('Legacy adoption needs the 1.1.0-era Apache configuration that serves /MytellDesk under /etc/httpd/conf.d')
+    renamed = {}
+    for conf in proxies:
+        root_owned(conf)
+        target = conf.with_name(conf.name + '.adopted')
+        if target.exists() or target.is_symlink():
+            raise RuntimeError('A previous adoption left {} behind; inspect /etc/httpd/conf.d and the backups under /etc/myteldesk/backups before adopting again'.format(target))
+        renamed[str(conf)] = str(target)
+    info, env_info = LEGACY_UNIT.stat(), LEGACY_ENV.stat()
+    enabled = run(['systemctl', 'is-enabled', '--quiet', LEGACY_SERVICE], check=False).returncode == 0
+    legacy.update(unit=str(LEGACY_UNIT), env=str(LEGACY_ENV), proxies=[str(conf) for conf in proxies], renamed=renamed, enabled=enabled,
+                  unit_mode=stat.S_IMODE(info.st_mode), unit_uid=info.st_uid, unit_gid=info.st_gid,
+                  env_mode=stat.S_IMODE(env_info.st_mode), env_uid=env_info.st_uid, env_gid=env_info.st_gid)
+    return legacy, old, public_url
+
+
+def legacy_backups(transaction, legacy):
+    # Copies of the unit, the environment and every Apache file, mode 0600 inside the
+    # private transaction directory. The originals stay in place until the transaction
+    # replaces or renames them, and legacy.json holds all a later return needs.
+    legacy = dict(legacy)
+    unit_backup = transaction.directory / ('legacy-' + Path(legacy['unit']).name)
+    env_backup = transaction.directory / ('legacy-' + Path(legacy['env']).name)
+    conf_backups = [transaction.directory / ('legacy-httpd-' + Path(source).name) for source in legacy['proxies']]
+    for source, target in [(legacy['unit'], unit_backup), (legacy['env'], env_backup)] + list(zip(legacy['proxies'], conf_backups)):
+        atomic(target, Path(source).read_bytes())
+    legacy.update(unit_backup=str(unit_backup), env_backup=str(env_backup), conf_backups=[str(target) for target in conf_backups])
+    atomic(transaction.directory / 'legacy.json', json.dumps(legacy, indent=2) + '\n')
+    return legacy
+
+
+def legacy_database_sql(values, hosts):
+    """The asterisk write grant for an existing Desk database account, one per host row.
+
+    Only the grant of a current install the account may lack: never CREATE USER, never a
+    password, never a statement that names the Desk schema or creates a database. A plain
+    GRANT cannot create the account either.
+    """
+    user = values['DB_USER']
+    if not isinstance(user, str) or not re.fullmatch(r'[A-Za-z0-9_]{1,32}', user):
+        raise ValueError('Legacy database account name needs unsupported SQL quoting')
+    lines = ['GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO \'{}\'@{};'.format(user, sql_literal(host)) for host in hosts if host]
+    if not lines:
+        raise ValueError('Legacy adoption needs an existing host of the Desk database account')
+    return '\n'.join(lines) + '\n'
+
+
+def legacy_env_values(old, public_url, vad_environment):
+    """The environment of the adopted Desk, built from the 1.1.0-era environment file.
+
+    Keeps the legacy database credentials and AMI endpoint, the secrets and the encryption
+    key decision, and sets the keys of a current install. The AMI account is the installer's
+    standard one, which the adoption creates with a new secret: the legacy account lacks the
+    classes the browser sidecar needs. render_env validates every value before anything is written.
+    """
+    values = {key: value for key, value in old.items()
+              if (key.startswith(('DB_', 'AMI_', 'SETTINGS_ENCRYPTION_KEY')) and key not in ('AMI_USERNAME', 'AMI_SECRET')) or key in LEGACY_KEEP}
+    values['CORS_ALLOWED_ORIGINS'] = public_url.split('/MytellDesk/')[0]
+    defaults = dict(DB_HOST='127.0.0.1', DB_PORT='3306', DB_NAME='asterisk', DB_CDR='asteriskcdrdb', AMI_HOST='127.0.0.1', AMI_PORT='5038',
+                    AMI_CONTEXT='ext-local', PORT='8765', OPDESK_BIND_HOST='127.0.0.1', ASTERISK_RECORDING_ROOT_DIR='/var/spool/asterisk/monitor')
+    for key, value in defaults.items():
+        if not values.get(key): values[key] = value
+    for key in ('JWT_SECRET', 'OPDESK_BRIDGE_PW'):
+        if not values.get(key): values[key] = random_secret()
+    values.update(AMI_USERNAME=AMI_ACCOUNT, AMI_SECRET=random_secret())
+    if not values.get('SETTINGS_ENCRYPTION_KEY') and not values.get('SETTINGS_ENCRYPTION_KEY_FILE'):
+        # The default key file of the 1.1.0-era backend keeps the stored secrets readable.
+        legacy_key = '/opt/OpDesk/secrets/settings_encryption.key'
+        values['SETTINGS_ENCRYPTION_KEY_FILE'] = legacy_key if Path(legacy_key).is_file() else str(DATA / 'secrets/settings.key')
+    values.update(OPDESK_BASE_PATH='/MytellDesk/', OPDESK_DOMAIN=public_url.split('/')[2], MYTELDESK_DIRECT_PBX='1', OS='Linux', PBX='Issabel',
+                  OPDESK_ADMIN_INIT_HASH_FILE=str(DATA / 'bootstrap-admin.hash'))
+    values.update(vad_environment)
+    render_env(values)
+    return values
+
+
+def restore_legacy(legacy):
+    """Put the 1.1.0-era files back and start the previous unit again."""
+    for source, target in legacy['renamed'].items():
+        if os.path.isfile(target): os.replace(target, source)
+        if not os.path.exists(source):
+            raise RuntimeError('The 1.1.0-era Apache configuration ' + source + ' could not be restored; copy it from ' + str(Path(legacy['unit_backup']).parent))
+    if not LEGACY_ENV.is_file() or LEGACY_ENV.read_bytes() != Path(legacy['env_backup']).read_bytes():
+        atomic(LEGACY_ENV, Path(legacy['env_backup']).read_bytes(), legacy['env_mode'], legacy['env_uid'], legacy['env_gid'])
+    atomic(LEGACY_UNIT, Path(legacy['unit_backup']).read_bytes(), legacy['unit_mode'], legacy['unit_uid'], legacy['unit_gid'])
+    run(['systemctl', 'daemon-reload'], check=False)
+    run(['httpd', '-t'])
+    run(['systemctl', 'reload', 'httpd'])
+    if legacy['enabled']:
+        run(['systemctl', 'enable', LEGACY_SERVICE], check=False)
+    # A unit that was never stopped keeps running untouched; a stopped one is started.
+    if run(['systemctl', 'is-active', '--quiet', LEGACY_SERVICE], check=False).returncode != 0:
+        run(['systemctl', 'start', LEGACY_SERVICE])
+    wait_health()
+
+
+def return_to_legacy(legacy, entries, recording, previous_current):
+    # The automatic return of a failed adoption: the installer's own files go, the
+    # 1.1.0-era unit, environment and Apache configuration come back and the previous unit
+    # serves again. Mirrors the rollback of a failed install.
+    run(['systemctl', 'stop', 'myteldesk'], check=False)
+    run(['systemctl', 'disable', 'myteldesk'], check=False)
+    recording.before_restore()
+    restore_entries(entries)
+    # The manager is reloaded only when the adoption wrote its AMI account: the account
+    # then disappears from Asterisk together with its file.
+    if any(entry['path'] == str(AMI) for entry in entries):
+        run(['asterisk', '-rx', 'manager reload'], check=False)
+    recording.after_restore()
+    apply_native_recording(recording.release, run)
+    restore_current(previous_current)
+    restore_legacy(legacy)
+
+
+def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
+    """Upgrade a 1.1.0-era Desk in place: `install --adopt-legacy` (INST-03).
+
+    Nothing the running Desk depends on changes before the evidence is complete, the
+    backups exist, the release and its runtime are in place and the existing database
+    account has, and has proven, the write grant on `asterisk`. The account keeps its name,
+    password and schema. A failure after the first change returns to the previous unit.
+    """
+    import pwd, grp
+    account = pwd.getpwnam('asterisk'); group = grp.getgrnam('asterisk')
+    progress(1, 'Verifying the 1.1.0-era Desk and PBX prerequisites', total=7)
+    legacy, old, public_url = legacy_evidence(public_url)
+    password = root_database_password()
+    user, database = old['DB_USER'], old['DB_OpDesk']
+    hosts = desk_account_hosts(user, password)
+    if not hosts:
+        raise RuntimeError('The Desk database account {} named by the legacy environment does not exist; nothing changed'.format(user))
+    for directory, mode in ((ROOT, 0o755), (CONFIG, 0o700), (DATA, 0o750)):
+        if directory != DATA: root_owned(directory)
+        directory.mkdir(parents=True, exist_ok=True); directory.chmod(mode)
+    os.chown(str(DATA), account.pw_uid, group.gr_gid)
+    progress(2, 'Backing up the previous unit, environment, Apache configuration and Desk database', total=7)
+    transaction = Transaction()
+    legacy = legacy_backups(transaction, legacy)
+    backup_database(password, transaction.directory, database)
+    # From here to the grants only files below /opt/myteldesk, /etc/myteldesk/backups and
+    # /var/lib/myteldesk are added: nothing the running unit reads has changed.
+    progress(3, 'Installing the release, private Node runtime and CPU voice analysis', total=7)
+    node = ensure_runtime(bundle, fetch=fetch) if offline else ensure_runtime(bundle)
+    release = install_release(bundle, manifest)
+    vad_environment = ensure_vad(release, ROOT / 'runtime/vad', run, fetch, service_user='asterisk', offline=offline)
+    if set(vad_environment) != {'VAD_PYTHON', 'VAD_MODEL_PATH', 'VAD_MODEL_SHA256'}:
+        raise RuntimeError('VAD provisioner returned incomplete environment configuration')
+    recording = prepare_recording_module(release, run, None)
+    values = legacy_env_values(old, public_url, vad_environment)
+    if values['SETTINGS_ENCRYPTION_KEY_FILE'] == str(DATA / 'secrets/settings.key'): ensure_settings_key(account, group)
+    progress(4, 'Granting the existing Desk database account write access to PBX settings', total=7)
+    mysql(legacy_database_sql(values, hosts), password)
+    # INST-02 gate: proven with the account's own login before the transaction starts, so
+    # a failure here leaves only backups, the new release and the grants on the host.
+    check_db_grants(values)
+    previous_current = os.readlink(str(ROOT / 'current')) if (ROOT / 'current').is_symlink() else None
+    try:
+        recording.activate(transaction)
+        transaction.write(ENV, render_env(values), 0o640, 0, group.gr_gid)
+        progress(5, 'Writing the Desk environment, unit and Apache proxy', total=7)
+        transaction.write(Path('/usr/local/sbin/myteldesk'), command_wrapper(), 0o755)
+        transaction.write(UNIT, service_unit(node, release))
+        run(['systemctl', 'disable', '--now', LEGACY_SERVICE]); LEGACY_UNIT.unlink()
+        for source, target in legacy['renamed'].items(): os.rename(source, target)
+        transaction.write(PROXY, render_apache() + render_legacy_apache())
+        run(['httpd', '-t']); run(['systemctl', 'daemon-reload'])
+        # The installer's standard AMI account, written once the previous unit no longer
+        # runs. Its include comes from manager.conf itself, so the file of the legacy
+        # account stays as it is; the legacy account keeps serving the legacy unit.
+        configure_ami(transaction, values, account, group, parent=Path('/etc/asterisk/manager.conf'))
+        progress(6, 'Starting MytelDesk and checking database/AMI readiness', total=7)
+        run(['systemctl', 'enable', 'myteldesk']); run(['systemctl', 'restart', 'myteldesk']); wait_health()
+        verify_app(password, release, database)
+        doctor_vad(release, values, run, service_user='asterisk'); apply_native_recording(release, run); recording.doctor()
+        progress(7, 'Activating Apache configuration', total=7)
+        run(['systemctl', 'reload', 'httpd']); wait_proxy_after_reload(public_url); activate_current(release)
+        state = dict(owner='MytelDesk', schema=1, status='ready', version=manifest['version'], tree=manifest['source_tree'], release=str(release), node=str(node),
+                     public_url=public_url, platform=platform, last_journal=str(transaction.directory / 'journal.json'), recording_module=recording.record,
+                     owned_hashes={entry['path']: entry['after'] for entry in transaction.entries},
+                     adopted_from={'unit': legacy['unit'], 'env': legacy['env'], 'release': legacy['release']},
+                     previous={'legacy': legacy, 'release': legacy['release'], 'node': legacy['node'], 'version': legacy['version']})
+        state['uninstall_journal'] = state['last_journal']; save_state(state)
+    except BaseException as error:
+        if not recording.started: raise
+        try:
+            return_to_legacy(legacy, transaction.entries, recording, previous_current)
+        except Exception as restore_error:
+            raise RuntimeError('Legacy adoption failed ({}); the automatic return to the previous unit failed too ({}); restore it from {}'.format(error, restore_error, transaction.directory))
+        raise
+    emit('Legacy Desk adopted. URL: ' + public_url)
+    emit('Previous release kept: ' + legacy['release'] + '. Backups: ' + str(transaction.directory))
+    emit('Database account {} keeps its name, password and schema and may now write PBX settings; the previous AMI account is untouched.'.format(user))
+    print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
+
+
+# `adopt` selects `install --adopt-legacy`; the parameter cannot carry the flag's own
+# name, because it would shadow the adopt_legacy() function it dispatches to.
+def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256=None, adopt=False):
     if bool(offline_media) != bool(offline_manifest_sha256):
         raise ValueError('Offline media root and manifest checksum are required together')
     fetch = offline_fetcher(offline_media, offline_manifest_sha256) if offline_media else fetch_verified
@@ -704,9 +1040,12 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         state = recover_pending(state)
     if state and state.get('status') == 'ready':
         check_managed_files(state)
+    if adopt:
+        # An installation already owned by the installer is refused by legacy_evidence().
+        return adopt_legacy(bundle, manifest, platform, fetch, bool(offline_media), public_url)
     if not state:
         for path in (Path('/opt/opdesk'), Path('/opt/OpDesk'), ROOT, CONFIG, DATA, UNIT, PROXY, AMI, ENV, Path('/usr/local/sbin/myteldesk')):
-            if path.exists(): raise RuntimeError('Existing Desk installation/configuration detected; no settings changed. See migration documentation.')
+            if path.exists(): raise RuntimeError('Existing Desk installation/configuration detected; no settings changed. See migration documentation or run install --adopt-legacy for a 1.1.0-era Desk installation.')
         with socket.socket() as probe:
             if probe.connect_ex(('127.0.0.1', 8765)) == 0: raise RuntimeError('Backend port 8765 is already occupied')
         for conf in Path('/etc/httpd/conf.d').glob('*.conf'):
@@ -731,17 +1070,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         save_state(state)
     progress(2, 'Installing checksum-pinned private Node runtime')
     node = ensure_runtime(bundle, fetch=fetch) if offline_media else ensure_runtime(bundle)
-    release = ROOT / 'releases' / (manifest['version'] + '-' + manifest['source_tree'][:12])
-    release.parent.mkdir(exist_ok=True)
-    release.parent.chmod(0o755)
-    root_owned(release.parent); root_owned(release)
-    if release.exists(): verify_bundle(release)
-    else:
-        shutil.copytree(str(bundle), str(release))
-        for item in release.rglob('*'):
-            if item.is_file(): item.chmod(0o755 if item.stat().st_mode & 0o111 else 0o644)
-            elif item.is_dir(): item.chmod(0o755)
-        release.chmod(0o755)
+    release = install_release(bundle, manifest)
     progress(3, 'Provisioning and verifying automatic CPU voice analysis')
     if offline_media:
         vad_environment = ensure_vad(release, ROOT / 'runtime/vad', run, fetch, service_user='asterisk', offline=True)
@@ -764,7 +1093,6 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     if state.get('status') != 'preparing':
         values = read_key_values(ENV)
     else:
-        random_secret = lambda: base64.urlsafe_b64encode(os.urandom(36)).decode('ascii').rstrip('=')
         admin_password = random_secret()
         initial_admin = CONFIG / 'initial-admin.txt'
         if initial_admin.exists():
@@ -787,10 +1115,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         hash_script = "const fs=require('fs'),b=require('bcryptjs');process.stdout.write(b.hashSync(fs.readFileSync(0,'utf8'),12));"
         admin_hash = run([str(node), '-e', hash_script], admin_password, env=dict(os.environ, NODE_PATH=str(release / 'backend/node_modules'))).stdout
         atomic(DATA / 'bootstrap-admin.hash', admin_hash + '\n', 0o600, account.pw_uid, group.gr_gid)
-        secret_dir = DATA / 'secrets'; secret_dir.mkdir(mode=0o750, exist_ok=True)
-        os.chown(str(secret_dir), account.pw_uid, group.gr_gid)
-        if not (secret_dir / 'settings.key').exists():
-            atomic(secret_dir / 'settings.key', base64.urlsafe_b64encode(os.urandom(32)) + b'\n', 0o600, account.pw_uid, group.gr_gid)
+        ensure_settings_key(account, group)
         atomic(initial_admin, 'URL: ' + public_url + '\nUsername: admin\nPassword: ' + admin_password + '\n')
         state['status'] = 'prepared'
         save_state(state)
@@ -816,30 +1141,11 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         if read_key_values(ENV) != values:
             transaction.write(ENV, render_env(values), 0o640, 0, group.gr_gid)
         progress(5, 'Adding isolated loopback-only AMI account')
-        manager = Path('/etc/asterisk/manager.conf')
-        main = manager.read_text()
-        custom = Path('/etc/asterisk/manager_custom.conf')
-        include_parent = custom if re.search(r'^\s*#(?:try)?include\s+["\']?(?:/etc/asterisk/)?manager_custom\.conf["\']?\s*$', main, re.M) else manager
-        parent_text = include_parent.read_text() if include_parent.exists() else ''
-        # An unrelated account with our name is never overwritten.
-        for conf in Path('/etc/asterisk').glob('manager*.conf'):
-            if conf != AMI and re.search(r'^\s*\[myteldesk\]\s*$', conf.read_text(errors='replace'), re.M | re.I):
-                raise RuntimeError('AMI account name collides with existing PBX configuration')
-        ami = '[myteldesk]\nsecret=' + values['AMI_SECRET'] + '\ndeny=0.0.0.0/0.0.0.0\npermit=127.0.0.1/255.255.255.255\n'
-        ami += 'read=system,call,log,verbose,command,agent,user,config,dtmf,reporting,cdr,dialplan\nwrite=system,call,agent,user,config,command,originate\nwritetimeout=5000\n'
-        transaction.write(AMI, ami, 0o640, account.pw_uid, group.gr_gid)
-        oldinfo = include_parent.stat() if include_parent.exists() else None
-        transaction.write(include_parent, include_config(parent_text, AMI.name), stat.S_IMODE(oldinfo.st_mode) if oldinfo else 0o644,
-                          oldinfo.st_uid if oldinfo else account.pw_uid, oldinfo.st_gid if oldinfo else group.gr_gid)
-        run(['asterisk', '-rx', 'manager reload'])
+        configure_ami(transaction, values, account, group)
         progress(6, 'Configuring unprivileged service and scoped Apache proxy')
-        # Keep system tools available without changing system-wide Node or shell profiles.
-        unit = render_systemd(str(node), str(release), str(ENV))
-        unit = unit.replace('Environment=NODE_ENV=production\n', 'Environment=NODE_ENV=production\nEnvironment=PATH=' + str(node.parent) + ':/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\n')
-        transaction.write(UNIT, unit)
+        transaction.write(UNIT, service_unit(node, release))
         transaction.write(PROXY, render_apache())
-        wrapper = '#!/bin/sh\nexec ' + sys.executable + ' -B /opt/myteldesk/current/installer/install.py "$@"\n'
-        transaction.write('/usr/local/sbin/myteldesk', wrapper, 0o755)
+        transaction.write(Path('/usr/local/sbin/myteldesk'), command_wrapper(), 0o755)
         run(['httpd', '-t'])
         # SELinux state and firewall policy stay owned by the PBX administrator.
         # Default Issabel policy permits proxying; enforcing hosts must authorize it.
@@ -859,9 +1165,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         progress(8, 'Activating Apache configuration')
         run(['systemctl', 'reload', 'httpd'])
         wait_proxy_after_reload(public_url)
-        link = ROOT / '.current-next'
-        if link.is_symlink(): link.unlink()
-        link.symlink_to(release); os.replace(str(link), str(ROOT / 'current'))
+        activate_current(release)
         if previous.get('status') == 'ready':
             state['previous'] = {k: previous[k] for k in ('version', 'tree', 'release', 'node', 'recording_module') if k in previous}
         state.update(status='ready', version=manifest['version'], tree=manifest['source_tree'], release=str(release), node=str(node), public_url=public_url,
@@ -1020,6 +1324,7 @@ def main():
     parser.add_argument('--public-url', help='HTTPS address of this PBX server')
     parser.add_argument('--offline-media', type=Path)
     parser.add_argument('--offline-manifest-sha256')
+    parser.add_argument('--adopt-legacy', action='store_true', help='Upgrade a 1.1.0-era Desk installation (unit mytellpbx-opdesk) in place')
     args = parser.parse_args()
     if os.name != 'posix' or os.geteuid() != 0: raise RuntimeError('Run this installer as root on the PBX server')
     def terminated(_signum, _frame): raise KeyboardInterrupt('Installer interrupted; configuration transaction will be restored')
@@ -1031,7 +1336,7 @@ def main():
         if args.action == 'doctor': doctor()
         elif args.action == 'rollback': rollback()
         elif args.action == 'uninstall': uninstall()
-        else: install(args.bundle.resolve(), args.public_url, args.offline_media, args.offline_manifest_sha256)
+        else: install(args.bundle.resolve(), args.public_url, args.offline_media, args.offline_manifest_sha256, args.adopt_legacy)
 
 
 if __name__ == '__main__':
