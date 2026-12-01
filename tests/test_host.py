@@ -297,5 +297,36 @@ class TransportTests(unittest.TestCase):
                 self.assertEqual(host.transport_protocols(text), [])
 
 
+MANAGER_USER = (
+    "          username: mytellpbx_opdesk\n"
+    "            secret: <Set>\n"
+    "               ACL: yes\n"
+    "         read perm: system,call,log,verbose,command,agent,user,config,dtmf,reporting,cdr,dialplan\n"
+    "        write perm: system,call,agent,user,config,command,originate\n"
+    "   displayconnects: no\n"
+    "allowmultiplelogin: yes\n"
+    "         Variables:\n")
+
+
+class AmiClassesTests(unittest.TestCase):
+    def test_write_classes_of_a_real_listing(self):
+        self.assertEqual(host.ami_write_classes(MANAGER_USER),
+                         ["system", "call", "agent", "user", "config", "command", "originate"])
+
+    def test_missing_line_is_an_empty_list(self):
+        # No write perm line at all: an unknown account, a listing without one, nothing.
+        for text in ("", "There is no manager called nobody\n", MANAGER_USER.replace("write perm:", "read perm:"), None):
+            with self.subTest(text=text):
+                self.assertEqual(host.ami_write_classes(text), [])
+
+    def test_only_the_first_write_line_counts_in_lower_case(self):
+        listed = MANAGER_USER.replace("write perm: system,call,agent,user,config,command,originate",
+                                      "write perm:  System, CALL,\tagent , user")
+        # The read perm line lists command too; the classes come from the write line whatever their case.
+        self.assertEqual(host.ami_write_classes(listed), ["system", "call", "agent", "user"])
+        self.assertEqual(host.ami_write_classes("write perm: none\n"), ["none"])
+        self.assertEqual(host.ami_write_classes("write perm: all\nwrite perm: system\n"), ["all"])
+
+
 if __name__ == "__main__":
     unittest.main()

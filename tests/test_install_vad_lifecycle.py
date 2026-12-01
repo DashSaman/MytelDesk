@@ -55,7 +55,7 @@ class VadInstallLifecycle(unittest.TestCase):
         for patch in patches:patch.start();self.addCleanup(patch.stop)
         # Every doctor check is its own function; none of them reaches the host here.
         self.checks={}
-        for name in ('check_webrtc_http','check_webrtc_transport','check_sip_ws_upgrade','check_dtls_certificate','check_db_grants'):
+        for name in ('check_webrtc_http','check_webrtc_transport','check_sip_ws_upgrade','check_dtls_certificate','check_pjsip_custom_writable','check_ami_pjsip_reload','check_db_grants'):
             patch=mock.patch.object(mod,name,return_value=None,create=True)
             self.checks[name]=patch.start();self.addCleanup(patch.stop)
         provision_patch=mock.patch.object(mod,'ensure_vad',return_value=self.vad,create=True)
@@ -366,20 +366,25 @@ class VadInstallLifecycle(unittest.TestCase):
         with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
         lines=output.getvalue().splitlines()
         self.assertEqual(re.findall(r'^OK: ([a-z_]+)$',output.getvalue(),re.M),
-            ['service','health','database','schema','httpd','proxy','vad','recording','webrtc_http','webrtc_transport','sip_ws_upgrade','dtls_certificate','db_grants'])
+            ['service','health','database','schema','httpd','proxy','vad','recording','webrtc_http','webrtc_transport','sip_ws_upgrade',
+             'dtls_certificate','pjsip_custom_writable','ami_pjsip_reload','db_grants'])
         self.assertTrue(lines[-1].startswith('OK: service, local health'),lines[-1])
         self.assertTrue(lines[-1].endswith(' https://pbx.example/MytellDesk/'),lines[-1])
         mod.verify_app.assert_called_once_with('fake',mock.ANY,'myteldesk')
         # The certificate check gets the root password proven once above and the Desk database name.
         self.checks['check_dtls_certificate'].assert_called_once_with('fake','myteldesk')
+        self.checks['check_pjsip_custom_writable'].assert_called_once_with()
 
     def test_doctor_hands_the_checks_the_database_of_the_environment(self):
-        # An adopted installation keeps its own database name; nothing may assume `myteldesk`.
+        # An adopted installation keeps its own database and AMI account names; nothing may
+        # assume `myteldesk`. The AMI check receives the whole Desk environment, secret included.
         self.ready_for_doctor()
-        with self.env.open('a') as stream: stream.write('DB_OpDesk=OpDesk\n')
+        with self.env.open('a') as stream: stream.write('DB_OpDesk=OpDesk\nAMI_USERNAME=mytellpbx_opdesk\n')
         with mock.patch('sys.stdout', io.StringIO()):mod.doctor()
         mod.verify_app.assert_called_once_with('fake',mock.ANY,'OpDesk')
         self.checks['check_dtls_certificate'].assert_called_once_with('fake','OpDesk')
+        self.checks['check_ami_pjsip_reload'].assert_called_once_with(mod.read_key_values(self.env))
+        self.assertEqual(self.checks['check_ami_pjsip_reload'].call_args[0][0]['AMI_USERNAME'],'mytellpbx_opdesk')
 
     def test_doctor_never_prints_the_root_password(self):
         self.ready_for_doctor();mod.root_database_password.return_value='root-secret-fixture'

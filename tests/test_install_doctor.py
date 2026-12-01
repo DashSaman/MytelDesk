@@ -343,6 +343,129 @@ class DtlsCheckTests(FakeHost):
         self.assertEqual(self.run.call_count, 2)
 
 
+MANAGER_SETTINGS = 'Global Settings:\n----------------\n  Manager (AMI):             Yes    \n  Web Manager (AMI/HTTP):    No\n'
+MANAGER_USER = ('          username: mytellpbx_opdesk\n'
+                '            secret: <Set>\n'
+                '               ACL: yes\n'
+                '         read perm: system,call,log,verbose,command,agent,user,config,dtmf,reporting,cdr,dialplan\n'
+                '        write perm: system,call,agent,user,config,command,originate\n'
+                '   displayconnects: no\n'
+                'allowmultiplelogin: yes\n'
+                '         Variables:\n')
+WRITE_CLASSES = 'system,call,agent,user,config,command,originate'
+CUSTOM_FILE = '/etc/asterisk/pjsip_custom.conf'
+
+
+class SidecarCheckTests(FakeHost):
+    """The sidecar provisioning needs: a writable and loaded pjsip_custom.conf, and the AMI command class."""
+
+    def setUp(self):
+        FakeHost.setUp(self)
+        self.translate()
+        self.values = {'AMI_USERNAME': 'mytellpbx_opdesk', 'AMI_SECRET': 's' * 48}
+
+    def asterisk(self, settings=MANAGER_SETTINGS, user=MANAGER_USER, exit_code=0):
+        """The two read-only console answers; any other command fails the test."""
+        def command(argv, *args, **kwargs):
+            self.assertEqual(argv[:2], ['asterisk', '-rx'], argv)
+            text = {'manager show settings': settings, 'manager show user ' + self.values['AMI_USERNAME']: user}[argv[2]]
+            return SimpleNamespace(returncode=exit_code, stdout=text, stderr='')
+        self.run.side_effect = command
+
+    def test_has_include_recognises_the_issabel_forms(self):
+        self.assertTrue(mod.has_include('[general]\n#include pjsip_custom.conf\n', 'pjsip_custom.conf'))
+        self.assertTrue(mod.has_include('#try include "/etc/asterisk/pjsip_custom.conf"', 'pjsip_custom.conf'))
+        # The optional-include directive in its glued spelling, and a comment that merely looks like it.
+        self.assertTrue(mod.has_include('#tryinclude pjsip_custom.conf\n', 'pjsip_custom.conf'))
+        for text in ('#include pjsip_custom_post.conf', ';#include pjsip_custom.conf', '#try include pjsip_custom_post.conf'):
+            with self.subTest(text=text):
+                self.assertFalse(mod.has_include(text, 'pjsip_custom.conf'))
+        with self.assertRaises(ValueError):
+            mod.has_include('#include pjsip_custom.conf', '../pjsip_custom.conf')
+
+    def test_custom_file_check_passes_when_included_and_writable(self):
+        self.write_host('pjsip_custom.conf', '; custom\n')
+        self.write_host('pjsip.conf', '[general]\n#include pjsip_additional.conf\n#try include pjsip_custom.conf\n')
+        self.assertIsNone(mod.check_pjsip_custom_writable())
+        # One read-only probe as the asterisk user: the identity that owns, or belongs to the group of,
+        # an asterisk:asterisk 0640 file. Run as root, test -w would answer for the wrong user.
+        self.run.assert_called_once_with(['runuser', '-u', 'asterisk', '--', 'test', '-w', CUSTOM_FILE], check=False)
+
+    def test_custom_file_check_fails_when_missing_not_included_or_read_only(self):
+        main = self.write_host('pjsip.conf', '[general]\n#include pjsip_additional.conf\n#include pjsip_custom_post.conf\n')
+        without = '/etc/asterisk/pjsip.conf does not include pjsip_custom.conf; browser sidecar endpoints would not be loaded'
+        for case, reason in (('missing', '/etc/asterisk/pjsip_custom.conf does not exist; browser sidecar endpoints cannot be added'),
+                             ('no pjsip.conf', without),
+                             ('not included', without),
+                             ('read-only', '/etc/asterisk/pjsip_custom.conf is not writable by the asterisk user')):
+            with self.subTest(case=case):
+                # From the second case on the custom file exists; only what the case names is wrong.
+                if case == 'no pjsip.conf': main.unlink()
+                if case != 'missing': self.write_host('pjsip_custom.conf', '; custom\n')
+                if case == 'not included': main = self.write_host('pjsip.conf', '[general]\n#include pjsip_custom_post.conf\n')
+                if case == 'read-only':
+                    self.write_host('pjsip.conf', '[general]\n#include pjsip_additional.conf\n#try include pjsip_custom.conf\n')
+                    self.run.return_value = SimpleNamespace(returncode=1, stdout='', stderr='')
+                with self.assertRaisesRegex(RuntimeError, re.escape(reason)):
+                    mod.check_pjsip_custom_writable()
+                if case == 'read-only':
+                    self.run.assert_called_once_with(['runuser', '-u', 'asterisk', '--', 'test', '-w', CUSTOM_FILE], check=False)
+                else:
+                    # The files alone answer: no command runs for a file that cannot hold the sidecar endpoints.
+                    mod.run.assert_not_called()
+
+    def test_ami_check_passes_with_the_command_write_class(self):
+        self.asterisk()
+        self.assertIsNone(mod.check_ami_pjsip_reload(self.values))
+        # The account is the one named in the Desk environment; nothing is reloaded, the secret is not used.
+        self.assertEqual([call[0][0] for call in self.run.call_args_list], [
+            ['asterisk', '-rx', 'manager show settings'], ['asterisk', '-rx', 'manager show user mytellpbx_opdesk']])
+        self.assertEqual([call[1] for call in self.run.call_args_list], [{'check': False}] * 2)
+        for call in self.run.call_args_list:
+            for element in call[0][0]:
+                self.assertNotIn('reload', element)
+                self.assertNotIn(self.values['AMI_SECRET'], element)
+
+    def test_ami_check_passes_with_the_all_write_class(self):
+        self.asterisk(user=MANAGER_USER.replace('write perm: ' + WRITE_CLASSES, 'write perm: all'))
+        self.assertIsNone(mod.check_ami_pjsip_reload(self.values))
+
+    def test_ami_check_fails_without_the_command_class(self):
+        # command is in the read perm line of this listing: only the write classes decide.
+        self.asterisk(user=MANAGER_USER.replace('write perm: ' + WRITE_CLASSES, 'write perm: system,call,agent,user'))
+        with self.assertRaisesRegex(RuntimeError, 'AMI account mytellpbx_opdesk lacks the command write class needed to reload PJSIP '
+                                                r'\(write perm: system, call, agent, user\)') as raised:
+            mod.check_ami_pjsip_reload(self.values)
+        self.assertNotIn(self.values['AMI_SECRET'], str(raised.exception))
+        self.assertEqual(self.run.call_count, 2)
+
+    def test_ami_check_fails_for_an_unknown_account_or_a_disabled_manager(self):
+        self.asterisk(user='There is no manager called mytellpbx_opdesk\n')
+        with self.subTest(case='unknown account'), self.assertRaisesRegex(RuntimeError, 'AMI account mytellpbx_opdesk is not configured in Asterisk'):
+            mod.check_ami_pjsip_reload(self.values)
+        for case, settings, exit_code in (('disabled manager', MANAGER_SETTINGS.replace('Yes', 'No'), 0),
+                                          ('the console does not answer', '', 1)):
+            with self.subTest(case=case):
+                self.run.reset_mock()
+                self.asterisk(settings=settings, exit_code=exit_code)
+                with self.assertRaisesRegex(RuntimeError, 'Asterisk AMI is not enabled for the local manager'):
+                    mod.check_ami_pjsip_reload(self.values)
+                # The settings alone answer: the account is never looked up.
+                self.assertEqual([call[0][0] for call in self.run.call_args_list], [['asterisk', '-rx', 'manager show settings']])
+
+    def test_ami_check_refuses_an_account_name_that_is_not_a_plain_name(self):
+        # The name becomes part of an asterisk -rx command line: anything but a plain name is refused,
+        # unread and unechoed, before any command runs.
+        self.asterisk()
+        for name in ('x\nreload', '', 'desk account', 'a;reload', 'x' * 65, 'ünicode'):
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, r'^AMI_USERNAME in the Desk environment is not a plain AMI account name$'):
+                mod.check_ami_pjsip_reload(dict(self.values, AMI_USERNAME=name))
+            mod.run.assert_not_called()
+        with self.subTest(case='no AMI_USERNAME at all'), self.assertRaisesRegex(RuntimeError, '^AMI_USERNAME in the Desk environment is not a plain AMI account name$'):
+            mod.check_ami_pjsip_reload({'AMI_SECRET': 's' * 48})
+        mod.run.assert_not_called()
+
+
 class EmitTests(unittest.TestCase):
     """Doctor lines carry an em dash; an ASCII stdout (C locale) must not abort the run."""
 

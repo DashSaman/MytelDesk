@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from host import detect_platform, read_key_values, render_apache, render_systemd, validate_public_url, missing_grants
-from host import http_server_bound, transport_protocols
+from host import http_server_bound, transport_protocols, ami_write_classes
 from vad import ensure_vad, doctor_vad
 from recording import prepare as prepare_recording_module, from_intent as recording_from_intent, apply_native as apply_native_recording, for_restore as recording_for_restore
 
@@ -115,11 +115,22 @@ def safe_extract(archive, destination):
                 target.chmod(0o755 if member.mode & 0o111 else 0o644)
 
 
-def include_config(text, filename):
+def include_pattern(filename):
+    # The name is validated here, before it can become part of a regular expression or a
+    # config line. #include and the optional-include directive in both of its spellings,
+    # #try include and #tryinclude; quotes optional, the /etc/asterisk/ prefix optional.
+    # "try" and "include" are two words: #(?:try)?include never matched #try include.
     if not re.fullmatch(r'[A-Za-z0-9_-]+\.conf', filename):
         raise ValueError('Invalid include filename')
-    pattern = r'^\s*#(?:try)?include\s+["\']?(?:/etc/asterisk/)?' + re.escape(filename) + r'["\']?\s*(?:;.*)?$'
-    if re.search(pattern, text, re.M):
+    return r'^\s*#(?:try\s*)?include\s+["\']?(?:/etc/asterisk/)?' + re.escape(filename) + r'["\']?\s*(?:;.*)?$'
+
+
+def has_include(text, filename):
+    return bool(re.search(include_pattern(filename), text, re.M))
+
+
+def include_config(text, filename):
+    if has_include(text, filename):
         return text
     return text + ('' if not text or text.endswith('\n') else '\n') + '#include ' + filename + '\n'
 
@@ -417,6 +428,39 @@ def check_dtls_certificate(password, database='myteldesk'):
         if run(['runuser', '-u', 'asterisk', '--', 'test', '-r', path], check=False).returncode:
             raise RuntimeError('DTLS certificate {} is not readable by the asterisk user'.format(path))
     return warning
+
+
+def check_pjsip_custom_writable():
+    # Read-only: the Desk appends browser sidecar endpoints to pjsip_custom.conf, which
+    # Asterisk loads only while pjsip.conf includes it. Nothing is written here; test -w
+    # answers for the real asterisk identity (owner or group of the file), never for root.
+    # The probed path is the literal one, so the operator sees it in the message and the command.
+    target, main = '/etc/asterisk/pjsip_custom.conf', '/etc/asterisk/pjsip.conf'
+    if not Path(target).is_file():
+        raise RuntimeError('/etc/asterisk/pjsip_custom.conf does not exist; browser sidecar endpoints cannot be added')
+    if not Path(main).is_file() or not has_include(Path(main).read_text(errors='replace'), 'pjsip_custom.conf'):
+        raise RuntimeError('/etc/asterisk/pjsip.conf does not include pjsip_custom.conf; browser sidecar endpoints would not be loaded')
+    if run(['runuser', '-u', 'asterisk', '--', 'test', '-w', target], check=False).returncode:
+        raise RuntimeError('/etc/asterisk/pjsip_custom.conf is not writable by the asterisk user')
+
+
+def check_ami_pjsip_reload(values):
+    # Read-only: after writing the sidecar endpoints the Desk reloads PJSIP over AMI, which
+    # needs the command write class. Only permissions are read here; nothing is reloaded,
+    # no AMI connection is opened and the secret is not used.
+    name = values.get('AMI_USERNAME')
+    # The name becomes part of an asterisk -rx command line: a plain account name or nothing.
+    if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', name):
+        raise RuntimeError('AMI_USERNAME in the Desk environment is not a plain AMI account name')
+    settings = run(['asterisk', '-rx', 'manager show settings'], check=False)
+    if settings.returncode or not ami_enabled(settings.stdout):
+        raise RuntimeError('Asterisk AMI is not enabled for the local manager')
+    user = run(['asterisk', '-rx', 'manager show user ' + name], check=False)
+    if user.returncode or 'There is no manager called' in user.stdout:
+        raise RuntimeError('AMI account {} is not configured in Asterisk'.format(name))
+    classes = ami_write_classes(user.stdout)
+    if 'command' not in classes and 'all' not in classes:
+        raise RuntimeError('AMI account {} lacks the command write class needed to reload PJSIP (write perm: {})'.format(name, ', '.join(classes) or 'none'))
 
 
 def fetch_verified(url, path, expected):
@@ -902,10 +946,12 @@ def doctor():
     report('webrtc_transport', check_webrtc_transport)
     report('sip_ws_upgrade', check_sip_ws_upgrade, state['public_url'])
     report('dtls_certificate', certificates)
+    report('pjsip_custom_writable', check_pjsip_custom_writable)
+    report('ami_pjsip_reload', check_ami_pjsip_reload, values)
     report('db_grants', check_db_grants, values)
     if failures:
         raise RuntimeError('{} doctor check(s) failed: '.format(len(failures)) + '; '.join(failures))
-    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate and database grants. ' + state['public_url'])
+    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate, PJSIP sidecar access and database grants. ' + state['public_url'])
 
 
 def uninstall():

@@ -213,6 +213,21 @@ def transport_protocols(text):
     return protocols
 
 
+AMI_WRITE_PERM = re.compile(r"^\s*write perm:\s*(.*)$", re.M)
+
+
+def ami_write_classes(text):
+    """Lower-cased classes of the ``write perm`` line of ``manager show user <name>``.
+
+    Only the first write perm line counts; the read perm line never does. Returns []
+    when there is none, so an unrecognized listing cannot pass as sufficient. Pure parsing.
+    """
+    match = AMI_WRITE_PERM.search(text if isinstance(text, str) else "")
+    if not match:
+        return []
+    return [name.lower() for name in re.split(r"[,\s]+", match.group(1).strip()) if name]
+
+
 def _port(value):
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
         raise ValueError("Port must be an integer from 1 to 65535")
