@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from host import detect_platform, read_key_values, render_apache, render_systemd, validate_public_url, missing_grants
+from host import http_server_bound, transport_protocols
 from vad import ensure_vad, doctor_vad
 from recording import prepare as prepare_recording_module, from_intent as recording_from_intent, apply_native as apply_native_recording, for_restore as recording_for_restore
 
@@ -39,6 +40,8 @@ PROXY = Path('/etc/httpd/conf.d/myteldesk.conf')
 AMI = Path('/etc/asterisk/manager_myteldesk.conf')
 ENV = CONFIG / 'myteldesk.env'
 STATE = CONFIG / 'installation.json'
+# The port render_apache() proxies /MytellDesk/sip-ws to.
+ASTERISK_HTTP_PORT = 8088
 
 
 def digest(path):
@@ -334,6 +337,58 @@ def check_db_grants(values):
         # Named in the order of the installer's own GRANT statement, as the operator writes it.
         lacking = [name for name in ('SELECT', 'INSERT', 'UPDATE', 'DELETE') if name in missing]
         raise RuntimeError('Desk database account {} lacks {} on the asterisk schema'.format(values['DB_USER'], ', '.join(lacking)))
+
+
+def check_webrtc_http():
+    # Read-only: Asterisk's HTTP server must serve the port the SIP WebSocket proxy targets.
+    result = run(['asterisk', '-rx', 'http show status'], check=False)
+    if result.returncode:
+        raise RuntimeError('asterisk -rx "http show status" failed (exit {})'.format(result.returncode))
+    reason = http_server_bound(result.stdout, ASTERISK_HTTP_PORT)
+    if reason:
+        raise RuntimeError(reason)
+
+
+def check_webrtc_transport():
+    # Read-only: the browser phone registers over a PJSIP transport of protocol ws or wss.
+    # The configuration file answers first; the live Asterisk listing is the fallback.
+    path = Path('/etc/asterisk/pjsip_transport_additional.conf')
+    protocols = transport_protocols(path.read_text(errors='replace') if path.is_file() else '')
+    if 'ws' in protocols or 'wss' in protocols:
+        return None
+    result = run(['asterisk', '-rx', 'pjsip show transports'], check=False)
+    if result.returncode:
+        raise RuntimeError('asterisk -rx "pjsip show transports" failed (exit {})'.format(result.returncode))
+    protocols = transport_protocols(result.stdout)
+    if not protocols:
+        raise RuntimeError('no PJSIP transport was found; the browser phone needs a WebSocket transport (protocol=ws or wss)')
+    if 'ws' not in protocols and 'wss' not in protocols:
+        raise RuntimeError('PJSIP has no WebSocket transport (found: {}); the browser phone cannot register'.format(', '.join(sorted(set(protocols)))))
+    return 'the WebSocket transport is not in /etc/asterisk/pjsip_transport_additional.conf; the live transports from Asterisk were used'
+
+
+def check_sip_ws_upgrade(public_url):
+    # Opens the browser's own path (Apache on 127.0.0.1:443 -> Asterisk /ws) with the public
+    # Host and closes it without sending SIP. Passes only on the 101 Switching Protocols answer.
+    key = base64.b64encode(os.urandom(16)).decode('ascii')
+    request = ('GET /MytellDesk/sip-ws HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+               'Sec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: sip\r\n\r\n').format(urlsplit(public_url).netloc, key)
+    received = b''
+    try:
+        with socket.create_connection(('127.0.0.1', 443), timeout=10) as plain:
+            # The same loopback-only exception to certificate validation as verify_proxy.
+            with ssl._create_unverified_context().wrap_socket(plain) as secure:
+                secure.sendall(request.encode('ascii'))
+                while b'\r\n' not in received and len(received) <= 8192:
+                    block = secure.recv(1024)
+                    if not block: break
+                    received += block
+    except OSError as error:
+        raise RuntimeError('SIP WebSocket upgrade through the HTTPS proxy failed: ' + str(error))
+    # The status line is echoed for the operator; a peer that never ends its line stays bounded.
+    line = received.split(b'\r\n', 1)[0].decode('ascii', 'replace')[:200]
+    if not re.match(r'^HTTP/1\.1 101(?:\s|$)', line):
+        raise RuntimeError('SIP WebSocket upgrade through the HTTPS proxy answered {} instead of HTTP/1.1 101'.format(line or 'nothing'))
 
 
 def fetch_verified(url, path, expected):
@@ -811,10 +866,13 @@ def doctor():
     report('proxy', verify_proxy, state['public_url'])
     report('vad', doctor_vad, Path(state['release']), values, run, service_user='asterisk')
     report('recording', recording_doctor)
+    report('webrtc_http', check_webrtc_http)
+    report('webrtc_transport', check_webrtc_transport)
+    report('sip_ws_upgrade', check_sip_ws_upgrade, state['public_url'])
     report('db_grants', check_db_grants, values)
     if failures:
         raise RuntimeError('{} doctor check(s) failed: '.format(len(failures)) + '; '.join(failures))
-    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis and database grants. ' + state['public_url'])
+    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path and database grants. ' + state['public_url'])
 
 
 def uninstall():

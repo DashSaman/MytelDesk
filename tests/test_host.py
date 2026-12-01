@@ -223,5 +223,79 @@ class GrantsTests(unittest.TestCase):
                 self.assertEqual(host.missing_grants(text), ["DELETE", "INSERT", "SELECT", "UPDATE"])
 
 
+HTTP_ENABLED = (
+    "HTTP Server Status:\n"
+    "Prefix: /asterisk\n"
+    "Server Enabled and Bound to 0.0.0.0:8088\n"
+    "\n"
+    "HTTPS Server Enabled and Bound to 0.0.0.0:8089\n"
+    "\n"
+    "Enabled URI's:\n"
+    " /asterisk/ws => Asterisk HTTP WebSocket\n")
+TRANSPORT_HEADER = (
+    "Transport:  <TransportId........>  <Type>  <cos>  <tos>  <BindAddress>\n"
+    "==========================================================================================\n")
+TRANSPORT_CONFIGURATION = (
+    "; keep the native Issabel transports\n"
+    "[transport-udp]\ntype=transport\nprotocol=udp\nbind=0.0.0.0:5060\n\n"
+    "[transport-ws]\ntype=transport\nprotocol=ws   ; browser phone\nbind=0.0.0.0\n\n"
+    "[transport-wss]\ntype = transport\nprotocol = \"wss\"\nbind=0.0.0.0\n\n"
+    "[desk-sidecar]\ntype=endpoint\nprotocol=wss\ntransport=transport-wss\n"
+    "; protocol=tcp\n# protocol = tls\n")
+
+
+def http_status(socket_line):
+    """'http show status' output with the given server line."""
+    return "HTTP Server Status:\nPrefix: /asterisk\n" + socket_line + "\n"
+
+
+class HttpStatusTests(unittest.TestCase):
+    def test_bound_websocket_port_on_any_or_loopback_address_passes(self):
+        self.assertEqual(host.http_server_bound(HTTP_ENABLED), "")
+        for address in ("0.0.0.0", "127.0.0.1", "::", "[::]"):
+            with self.subTest(address=address):
+                self.assertEqual(host.http_server_bound(http_status("Server Enabled and Bound to {}:8088".format(address))), "")
+
+    def test_disabled_server_and_missing_header_are_reported(self):
+        self.assertIn("disabled", host.http_server_bound(http_status("Server Disabled")))
+        for text in ("", "Prefix: /asterisk\nServer Enabled and Bound to 0.0.0.0:8088\n", "asterisk: Unable to connect\n"):
+            with self.subTest(text=text):
+                self.assertIn("unrecognized", host.http_server_bound(text))
+        # The header is there, but no socket line: neither enabled nor disabled.
+        self.assertIn("not bound to any port", host.http_server_bound(http_status("")))
+
+    def test_other_port_or_address_is_reported_with_the_expected_port(self):
+        other_port = ("HTTP Server Status:\nPrefix: /asterisk\nServer Enabled and Bound to 0.0.0.0:8089\n"
+                      "\nHTTPS Server Enabled and Bound to 0.0.0.0:8089\n")
+        self.assertIn("8088", host.http_server_bound(other_port))
+        self.assertIn("8089", host.http_server_bound(other_port))
+        # The proxy speaks plain ws:// to 8088: a TLS listener on that port does not serve it.
+        tls_only = ("HTTP Server Status:\nPrefix: /asterisk\nServer Enabled and Bound to 0.0.0.0:8089\n"
+                    "\nHTTPS Server Enabled and Bound to 0.0.0.0:8088\n")
+        self.assertIn("127.0.0.1:8088", host.http_server_bound(tls_only))
+        specific = http_status("Server Enabled and Bound to 192.0.2.10:8088")
+        self.assertIn("192.0.2.10", host.http_server_bound(specific))
+        self.assertIn("127.0.0.1:8088", host.http_server_bound(specific))
+
+    def test_invalid_port_is_rejected(self):
+        for port in (0, 65536, "8088", True, None):
+            with self.subTest(port=port), self.assertRaises(ValueError):
+                host.http_server_bound(HTTP_ENABLED, port)
+
+
+class TransportTests(unittest.TestCase):
+    def test_configuration_sections_of_type_transport_are_listed(self):
+        self.assertEqual(host.transport_protocols(TRANSPORT_CONFIGURATION), ["udp", "ws", "wss"])
+
+    def test_cli_listing_and_unrelated_text(self):
+        listing = TRANSPORT_HEADER + (" Transport:  transport-udp            udp        0      0  0.0.0.0:5060\n"
+                                      " Transport:  transport-ws             ws         0      0  0.0.0.0:8088\n"
+                                      " Transport:  transport-wss            wss        0      0  0.0.0.0:8089\n")
+        self.assertEqual(host.transport_protocols(listing), ["udp", "ws", "wss"])
+        for text in ("", "No objects found\n", "[desk-sidecar]\ntype=endpoint\nprotocol=ws\n", TRANSPORT_HEADER):
+            with self.subTest(text=text):
+                self.assertEqual(host.transport_protocols(text), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -148,6 +148,71 @@ def missing_grants(text):
     return sorted(set(DESK_GRANTS) - granted)
 
 
+HTTP_SOCKET = re.compile(r"^Server Enabled and Bound to (\S+):(\d+)\s*$", re.M)
+HTTP_ANY_ADDRESSES = ("0.0.0.0", "127.0.0.1", "::", "[::]")
+TRANSPORT_ROW = re.compile(r"^\s*Transport:\s+\S+\s+([A-Za-z]+)\b", re.M)
+CONFIG_SECTION = re.compile(r"^\s*\[\s*([^\]]+?)\s*\]")
+CONFIG_OPTION = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$")
+
+
+def http_server_bound(text, port=8088):
+    """Why Asterisk's HTTP server does not serve ``port`` for the SIP WebSocket proxy.
+
+    Returns "" when the server is enabled and bound on any or the loopback address at
+    ``port``, otherwise the reason. The pattern is anchored at the line start, so the
+    "HTTPS Server Enabled ..." line is not a match: the proxy speaks plain ws:// and
+    a TLS listener on the port would not serve it. Pure parsing of "http show status".
+    """
+    port = _port(port)
+    text = text if isinstance(text, str) else ""
+    if not re.search(r"^\s*HTTP Server Status:\s*$", text, re.M):
+        return 'unrecognized "http show status" output'
+    if re.search(r"^\s*Server Disabled\b", text, re.M):
+        return "Asterisk HTTP server is disabled (enabled=no in http.conf)"
+    sockets = [(match.group(1), int(match.group(2))) for match in HTTP_SOCKET.finditer(text)]
+    if not sockets:
+        return "Asterisk HTTP server is not bound to any port"
+    addresses = sorted({address for address, number in sockets if number == port})
+    if not addresses:
+        ports = ", ".join(str(number) for number in sorted({number for _, number in sockets}))
+        return "Asterisk HTTP server is bound on port(s) {} but the WebSocket proxy targets 127.0.0.1:{}".format(ports, port)
+    if not set(addresses) & set(HTTP_ANY_ADDRESSES):
+        return "Asterisk HTTP server is bound on {} but the WebSocket proxy targets 127.0.0.1:{}".format(", ".join(addresses), port)
+    return ""
+
+
+def _config_value(raw):
+    """A configuration value without surrounding quotes or a trailing ;/# comment."""
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1].strip()
+    return re.split(r"\s*[;#]", value, 1)[0].strip()
+
+
+def transport_protocols(text):
+    """Lower-cased protocol of every PJSIP transport named in ``text``.
+
+    Accepts the ``pjsip show transports`` listing and a configuration file. In a file
+    only sections whose ``type`` is ``transport`` contribute their ``protocol``;
+    commented lines and sections of another type are ignored. Pure parsing.
+    """
+    text = text if isinstance(text, str) else ""
+    protocols = [match.group(1).lower() for match in TRANSPORT_ROW.finditer(text)]
+    sections, options = [], None
+    for line in text.splitlines():
+        if CONFIG_SECTION.match(line):
+            options = {}
+            sections.append(options)
+        elif options is not None:
+            option = CONFIG_OPTION.match(line)
+            if option:
+                options[option.group(1).lower()] = _config_value(option.group(2))
+    for options in sections:
+        if options.get("type", "").lower() == "transport" and options.get("protocol"):
+            protocols.append(options["protocol"].lower())
+    return protocols
+
+
 def _port(value):
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
         raise ValueError("Port must be an integer from 1 to 65535")

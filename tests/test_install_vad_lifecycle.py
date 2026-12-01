@@ -350,7 +350,7 @@ class VadInstallLifecycle(unittest.TestCase):
         with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
         lines=output.getvalue().splitlines()
         self.assertEqual(re.findall(r'^OK: ([a-z_]+)$',output.getvalue(),re.M),
-            ['service','health','database','schema','httpd','proxy','vad','recording','db_grants'])
+            ['service','health','database','schema','httpd','proxy','vad','recording','webrtc_http','webrtc_transport','sip_ws_upgrade','db_grants'])
         self.assertTrue(lines[-1].startswith('OK: service, local health'),lines[-1])
         self.assertTrue(lines[-1].endswith(' https://pbx.example/MytellDesk/'),lines[-1])
         mod.verify_app.assert_called_once_with('fake',mock.ANY,'myteldesk')
@@ -363,6 +363,14 @@ class VadInstallLifecycle(unittest.TestCase):
         # Obtained once and reused by the schema check; never handed to the line printer.
         mod.root_database_password.assert_called_once()
         mod.verify_app.assert_called_once_with('root-secret-fixture',mock.ANY,'myteldesk')
+
+    def test_doctor_warn_line_keeps_the_run_green(self):
+        self.ready_for_doctor()
+        self.checks['check_webrtc_transport'].return_value='the live transports from Asterisk were used'
+        with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
+        lines=output.getvalue().splitlines()
+        self.assertIn('WARN: webrtc_transport \u2014 the live transports from Asterisk were used',lines)
+        self.assertFalse(any(line.startswith('FAIL:') for line in lines),lines)
 
     def test_doctor_prints_each_failure_and_fails_on_a_broken_grant(self):
         self.ready_for_doctor()
