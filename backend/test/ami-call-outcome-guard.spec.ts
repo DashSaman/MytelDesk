@@ -87,3 +87,42 @@ test('no callback, no extension: nothing is sent and nothing throws', () => {
   m2.pushCallOutcome('', 'ANSWERED', LIVE_CALL);
   expect(sent).toEqual([]);
 });
+
+// ---------------------------------------------------------------------------
+// A browser sidecar's channel, PJSIP/<ext>w-..., is its extension's own call
+// (services/webrtc-sidecar): the monitor must treat it exactly like PJSIP/<ext>-...
+// ---------------------------------------------------------------------------
+
+const SIDECAR_LEG = 'PJSIP/1011w-000004e1';
+
+test('a browser sidecar leg is an answered device channel of its extension: the guard withholds for it', () => {
+  const [m, sent] = monitor();
+  answer(m, SIDECAR_LEG, LIVE_CALL);
+  expect(m.answeredCh.get(SIDECAR_LEG)).toBe('1011');
+  m.pushCallOutcome('1011', 'MISSED', OTHER_CALL);
+  expect(sent).toEqual([]);
+  m.pushCallOutcome('1011', 'ANSWERED', LIVE_CALL);
+  expect(sent).toEqual([['1011', 'ANSWERED', LIVE_CALL]]);
+});
+
+test('a browser sidecar channel is an internal call and teaches the extension its channel driver', () => {
+  const m = new AMIExtensionsMonitor({ host: '127.0.0.1', port: 9 });
+  m.learnTech(SIDECAR_LEG);
+  expect(m.deviceTech('1011')).toBe('PJSIP');
+  expect(m.deviceInterface('1011')).toBe('PJSIP/1011'); // the number itself, never the sidecar's name
+  expect(m.getChannelType(SIDECAR_LEG)).toBe('Local');
+  expect(m.getChannelType('PJSIP/sbc-000000a1')).toBe('sbc'); // trunks are still trunks
+});
+
+test("the live query of the hang-up control finds a sidecar channel, and the extension's own channel first", async () => {
+  const m = new AMIExtensionsMonitor({ host: '127.0.0.1', port: 9 });
+  const query = jest.spyOn(m, 'sendActionWithEvents').mockResolvedValue([
+    { Response: 'Success' },
+    { Event: 'Status', Channel: 'PJSIP/21-00000001' },
+    { Event: 'Status', Channel: 'PJSIP/2w-0000001e' },
+  ]);
+  expect(await m.getActiveChannel('2')).toBe('PJSIP/2w-0000001e');
+  expect(await m.getActiveChannel('21')).toBe('PJSIP/21-00000001');
+  expect(await m.getActiveChannel('3')).toBeNull();
+  expect(query).toHaveBeenCalled();
+});

@@ -173,9 +173,14 @@ const WATCHED_EVENTS: ReadonlySet<string> = new Set([
   'UserEvent',
 ]);
 
-const RE_EXT_FROM_CHANNEL = /\/(\d+)-/;
+// A browser sidecar's endpoint is the extension number plus a `w` (services/webrtc-sidecar), so
+// PJSIP/2w-0000001e is extension 2's own call. Everywhere a device channel is recognised as
+// "digits, then a hyphen", that optional `w` belongs to the number.
+const RE_EXT_FROM_CHANNEL = /\/(\d+)(w?)-/;
 const RE_CHANNEL_TYPE = /\/([^-]+)-/;
-const RE_DEVICE_CHANNEL = /^(PJSIP|SIP|IAX2|DAHDI)\/(\d+)-/i;
+const RE_DEVICE_CHANNEL = /^(PJSIP|SIP|IAX2|DAHDI)\/(\d+)(w?)-/i;
+/** An endpoint name that is an extension's browser sidecar: digits and a `w`. */
+const RE_SIDECAR_ENDPOINT = /^\d+w$/;
 // Numbers accepted for origination. `*`/`#` allow feature codes. Must stay a full match:
 // it is what keeps a caller-supplied string from carrying anything but a dial string.
 const ORIGINATE_NUMBER_RE = /^\+?[0-9*#]{2,20}$/;
@@ -215,7 +220,10 @@ export function meaningful(value: unknown): boolean {
   return true;
 }
 
-/** Extract extension from channel like PJSIP/110-0000001a -> '110'. */
+/**
+ * Extract extension from channel like PJSIP/110-0000001a -> '110'. The channel of a browser
+ * sidecar, PJSIP/2w-0000001e, is its extension's own: -> '2'.
+ */
 export function extFromChannel(channel: string | null | undefined): string | null {
   if (!channel) return null;
   const m = RE_EXT_FROM_CHANNEL.exec(channel);
@@ -695,7 +703,7 @@ export class AMIExtensionsMonitor {
   /** Remember the channel driver an extension uses (from a channel or interface name). */
   learnTech(name: string | null | undefined): void {
     if (!name) return;
-    const m = /^(PJSIP|SIP|IAX2|DAHDI)\/(\d+)(?:-|$)/i.exec(name);
+    const m = /^(PJSIP|SIP|IAX2|DAHDI)\/(\d+)(?:w)?(?:-|$)/i.exec(name);
     if (m) this.techByExt.set(m[2], m[1].toUpperCase() === 'IAX2' ? 'IAX2' : m[1].toUpperCase());
   }
 
@@ -809,8 +817,9 @@ export class AMIExtensionsMonitor {
     if (info && info['channel']) return info['channel'];
     for (const [ch, e] of this.ch2ext) if (e === ext) return ch;
 
-    // 2. live query (only if not found in cache)
-    const prefixes = DEVICE_TECHS.map((t) => `${t}/${ext}-`);
+    // 2. live query (only if not found in cache). Both channel forms of the extension: its own,
+    // and its browser sidecar's (PJSIP/<ext>w-..., the companion endpoint of a shared extension).
+    const prefixes = DEVICE_TECHS.flatMap((t) => [`${t}/${ext}-`, `${t}/${ext}w-`]);
     for (const [action, complete] of [['Status', 'StatusComplete'], ['CoreShowChannels', 'CoreShowChannelsComplete']]) {
       const msgs = await this.sendActionWithEvents(action, null, complete);
       for (const m of msgs || []) {
@@ -993,11 +1002,11 @@ export class AMIExtensionsMonitor {
   // ------------------------------------------------------------------
   // Outcomes and notifications
   // ------------------------------------------------------------------
-  /** Extract channel type like 'sbc' from PJSIP/sbc-000000a1, or 'Local' for internal extensions. */
+  /** Extract channel type like 'sbc' from PJSIP/sbc-000000a1, or 'Local' for internal extensions (a browser sidecar's channel too). */
   getChannelType(channel: string): string {
     if (!channel) return '';
     const m = RE_CHANNEL_TYPE.exec(channel);
-    if (m) return isdigit(m[1]) ? 'Local' : m[1];
+    if (m) return isdigit(m[1]) || RE_SIDECAR_ENDPOINT.test(m[1]) ? 'Local' : m[1];
     return '';
   }
 

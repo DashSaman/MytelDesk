@@ -344,6 +344,47 @@ describe('writeExtensionWebrtc', () => {
   });
 });
 
+describe('cdrChannelExt', () => {
+  it('strips the w of a browser sidecar channel and leaves every other name as it was', () => {
+    const sql = pbx.cdrChannelExt('src');
+    // One SQL expression, no subquery: the inner name is written out for each of its four uses
+    // (CASE WHEN, LEFT, CHAR_LENGTH, ELSE) -- the plan's formula needs it four times, not three.
+    expect(sql).toContain('LEFT(SUBSTRING_INDEX');
+    expect(sql).toContain("REGEXP '^[0-9]+w$'");
+    expect(sql.match(/src/g)).toHaveLength(4);
+    expect(sql).not.toMatch(/\(\s*SELECT\b/i);
+    // The exact text, with the inner name (the text after the last slash, in front of the first
+    // hyphen) spelled out once: LEFT(v, CHAR_LENGTH(v) - 1) drops exactly the trailing `w`.
+    const name = "SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(src, '@', 1), '-', 1), '/', -1)";
+    expect(sql).toBe(`CASE WHEN ${name} REGEXP '^[0-9]+w$' THEN LEFT(${name}, CHAR_LENGTH(${name}) - 1) ELSE ${name} END`);
+    expect(pbx.cdrChannelExt('c.dst').match(/c\.dst/g)).toHaveLength(4);
+  });
+
+  it('its logic on the channel forms Asterisk produces here (a model of the two string functions)', () => {
+    // No database is available to this suite (the pools point at 127.0.0.1:1), so the SQL text
+    // is pinned exactly above and its logic is followed here with a small model of
+    // SUBSTRING_INDEX and of the pattern, which is all the fragment uses.
+    const substringIndex = (s: string, delim: string, count: number): string => {
+      const parts = s.split(delim);
+      return count > 0 ? parts.slice(0, count).join(delim) : parts.slice(parts.length + count).join(delim);
+    };
+    const evaluate = (value: string): string => {
+      const name = substringIndex(substringIndex(substringIndex(value, '@', 1), '-', 1), '/', -1);
+      return /^[0-9]+w$/.test(name) ? name.slice(0, -1) : name;
+    };
+    expect(
+      [
+        ['PJSIP/1003-0000abcd', '1003'],
+        ['PJSIP/2w-0000001e', '2'],
+        ['PJSIP/21w-00000002', '21'],
+        ['Local/1003@from-queue-0001;1', '1003'],
+        ['PJSIP/trunk-0000abcd', 'trunk'],
+        ['PJSIP/2week-00000004', '2week'], // w only as the last character of a numeric name
+      ].map(([channel]) => evaluate(channel as string)),
+    ).toEqual(['1003', '2', '21', '1003', 'trunk', '2week']);
+  });
+});
+
 describe('desk users and the profile', () => {
   it('deskHasExtension asks the Desk users table: true for an existing row, false for a missing one or a failed read', async () => {
     route([[/SELECT 1 AS found FROM users/, () => ({ found: 1 })]]);

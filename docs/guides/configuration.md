@@ -22,6 +22,7 @@ variables it does not manage itself. The previous version is saved as `backend/.
 | `OPDESK_LISTEN_PORT` | Optional. Overrides the listen port, for example to run a second instance next to the live one. |
 | `OPDESK_SHADOW` | Optional, for that second instance. `1` makes it watch-only towards the PBX: read-only AMI actions, no Asterisk config writes or reloads, no recording deletes. It still writes its own database, so point `DB_OpDesk` at a copy. |
 | `WEBRTC_AUTO_PROVISION` | Optional, as this variable or as the setting of the same name (the setting wins). `false`, `0` or `no` switches automatic WebRTC provisioning off: `GET /api/webrtc/config` then still answers `webrtc_ready` but never changes the PBX. Default: on. |
+| `OPDESK_PJSIP_CUSTOM_CONF` | Optional. Path of the PJSIP custom configuration file the Desk manages its browser-sidecar block in. Default `/etc/asterisk/pjsip_custom.conf`. See "Browser sidecar block" below. |
 | `NGINX_HTTPS_PORT` | The public HTTPS port. Put into the URLs OpDesk hands out (softphone `wss://`) when it is not 443. |
 | `OPDESK_DOMAIN`, `CORS_ALLOWED_ORIGINS` | The public hostname and the browser origins allowed to call the API. |
 | `JWT_SECRET` | Signs sign-in tokens. Use a long random string; changing it signs everyone out. |
@@ -30,6 +31,31 @@ variables it does not manage itself. The previous version is saved as `backend/.
 | `LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING` or `ERROR`. |
 | `OPDESK_ADMIN_PASSWORD` | Optional. Sets the `admin` password on every start while it is set. |
 | `FCM_*`, `APNS_*`, `MOBILE_WAKE_*` | Mobile push. **Settings → Mobile Wake** overrides them; see [mobile-push.md](mobile-push.md). |
+
+### Browser sidecar block
+
+An extension that is also used by a desk phone or a mobile app cannot carry the browser's
+secure media on its own endpoint, so the Desk gives the browser a companion endpoint
+(`{extension}w`) on the same number. That endpoint lives in one delimited block of
+`/etc/asterisk/pjsip_custom.conf` (the file Issabel includes and never rewrites), between two
+marker lines:
+
+```
+; BEGIN MytellDesk browser sidecar (do not edit inside this block)
+; END MytellDesk browser sidecar
+```
+
+Everything outside the two marker lines is left exactly as it is. The Desk replaces the file
+atomically, from a temporary file in the same directory, keeping the owner and the mode
+(`asterisk:asterisk`, `0640`), so Asterisk never reads a half-written file.
+
+Do not edit inside the block: the Desk owns it and rewrites what it needs. To remove a sidecar,
+switch WebRTC off for that extension in the Desk (the extension's WebRTC switch, or
+`PUT /api/settings/extensions/{extension}/webrtc` with `{"enabled": false}`): the Desk removes
+the endpoint's group, reloads PJSIP and takes the sidecar out of the extension's inbound
+routing; when the last sidecar goes, the whole block goes with it. Do not delete the block by
+hand while the extension still has WebRTC on — the Desk would create it again on the agent's
+next sign-in.
 
 Restart after editing: `sudo systemctl restart opdesk`.
 

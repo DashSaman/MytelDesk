@@ -58,8 +58,13 @@ outside the two marker lines untouched; applies it with the Manager action `pjsi
 and routes inbound calls to the real number to it through Asterisk's own database
 (`AMPUSER/{extension}/device` and the `DEVICE/{extension}w` keys), which it re-asserts
 periodically. The RFC 8599 gateway's Manager client (`backend/src/services/sip-push.ts`)
-gained a general action helper for these actions. Covered by the new test
-`backend/test/webrtc-sidecar.spec.ts` and the extended gateway and route tests.
+gained a general action helper for these actions. Calls on the companion endpoint's channels
+(`PJSIP/{extension}w-…`) are attributed to the real extension by the live call monitor
+(`backend/src/services/ami.ts`) and by the call-detail helper of the database layer
+(`backend/src/db/manager/pbx.ts`), the manual WebRTC switch removes or creates the companion
+endpoint, and the zombie-call guard's periodic sweep covers the companion endpoints. Covered
+by the new test `backend/test/webrtc-sidecar.spec.ts` and the extended gateway, route,
+monitor and guard tests.
 
 ## Third-party materials
 

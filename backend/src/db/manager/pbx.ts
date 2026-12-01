@@ -82,16 +82,26 @@ function resolveSipReloader(): SipReloader | null {
  * Asterisk produces here.
  *
  *     PJSIP/1003-0000abcd          -> 1003
+ *     PJSIP/2w-0000001e             -> 2     (the browser sidecar of extension 2)
  *     Local/1003@from-queue-0001;1 -> 1003   (queue member leg)
  *     PJSIP/trunk-0000abcd         -> trunk  (never matches an extension)
  *
  * Cutting at '@' first is what makes the Local form work: the '-' inside the context
  * name ('from-queue') comes before the channel's own '-uniqueid' tail, so cutting on
- * '-' alone yields '1003@from'. `column` is a fixed identifier chosen by the caller,
- * never request input.
+ * '-' alone yields '1003@from'. A browser sidecar's endpoint is the extension number plus
+ * a `w` (services/webrtc-sidecar); a name of digits and a trailing `w` therefore reads as
+ * the number. The inner expression -- the text after the last slash and in front of the
+ * first hyphen -- is spelled out at each of its four uses (the condition, LEFT, CHAR_LENGTH
+ * and the ELSE branch), so the fragment stays one SQL expression, without a subquery.
+ * `column` is a fixed identifier chosen by the caller, never request input.
  */
 export function cdrChannelExt(column: string): string {
-  return `SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(${column}, '@', 1), '-', 1), '/', -1)`;
+  return (
+    `CASE WHEN SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(${column}, '@', 1), '-', 1), '/', -1) REGEXP '^[0-9]+w$' ` +
+    `THEN LEFT(SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(${column}, '@', 1), '-', 1), '/', -1), ` +
+    `CHAR_LENGTH(SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(${column}, '@', 1), '-', 1), '/', -1)) - 1) ` +
+    `ELSE SUBSTRING_INDEX(SUBSTRING_INDEX(SUBSTRING_INDEX(${column}, '@', 1), '-', 1), '/', -1) END`
+  );
 }
 
 /**

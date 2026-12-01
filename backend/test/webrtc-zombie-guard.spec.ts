@@ -24,6 +24,12 @@ jest.mock('../src/services/sip-push', () => ({
   endpointContacts: jest.fn(),
   setContactStatusListener: jest.fn(),
 }));
+// The browser sidecar module: the sweep reads the sidecar's block and re-asserts its astdb keys.
+jest.mock('../src/services/webrtc-sidecar', () => ({
+  listSidecars: jest.fn(async () => []),
+  assertSidecarAstdb: jest.fn(async () => ({ ok: true, repaired: 0 })),
+  sidecarName: jest.fn((ext: string) => ext + 'w'),
+}));
 // core/audit, which the guard loads for its audit row, imports principalOf.
 jest.mock('../src/core/security', () => ({ principalOf: () => null }));
 jest.mock('../src/core/runtime', () => ({ runtime: runtimeMock }));
@@ -31,6 +37,7 @@ jest.mock('../src/core/runtime', () => ({ runtime: runtimeMock }));
 import { getLogger, setLogLevel } from '../src/core/logger';
 import * as dbm from '../src/db/db-manager';
 import { endpointContacts, liveEndpointDetail, setContactStatusListener } from '../src/services/sip-push';
+import { assertSidecarAstdb, listSidecars, sidecarName } from '../src/services/webrtc-sidecar';
 import * as guard from '../src/services/webrtc-zombie-guard';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
@@ -132,6 +139,8 @@ beforeEach(() => {
   mocked(endpointContacts).mockResolvedValue([]);
   mocked(dbm.getAllUsers).mockResolvedValue([]);
   mocked(dbm.insertAuditLog).mockResolvedValue(true);
+  mocked(listSidecars).mockResolvedValue([]);
+  mocked(assertSidecarAstdb).mockResolvedValue({ ok: true, repaired: 0 });
   monitorFake.sendActionWithEvents.mockResolvedValue([]);
   monitorFake.sendAsync.mockResolvedValue(HANGUP_OK);
 });
@@ -599,5 +608,116 @@ describe('zombie guard sweep', () => {
     mocked(dbm.getAllUsers).mockResolvedValue([]);
     expect(await guard.sweepZombies()).toBe(0);
     expect(dbm.getAllUsers).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The browser sidecars' pass (services/webrtc-sidecar): a sidecar `{ext}w` is no Desk user's
+// extension, so only this pass reaches it.
+// ---------------------------------------------------------------------------
+
+/** One group of the Desk's block, as listSidecars answers it. */
+const sidecar = (extension: string) => ({ extension, secret: 'x'.repeat(24), calleridName: 'Ann', context: 'from-internal', mailboxes: `${extension}@device` });
+/** The call a closed tab left behind on a sidecar, still ringing. */
+const SIDECAR_ZOMBIE = { Event: 'CoreShowChannel', Channel: 'PJSIP/2w-0000001e', State: 'Ring', Uniqueid: '1770000000.9' };
+
+describe('zombie guard sweep of the sidecars', () => {
+  test('the sweep checks the sidecars too: the astdb keys are re-asserted, then the sidecar is read by its own name', async () => {
+    guard.startZombieGuard();
+    mocked(dbm.getAllUsers).mockResolvedValue([]);
+    mocked(listSidecars).mockResolvedValue([sidecar('2')]);
+    mocked(liveEndpointDetail).mockImplementation(async (extension: string) => (extension === '2w' ? { ...DTLS_DETAIL, ObjectName: '2w' } : { ...PLAIN_DETAIL }));
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...SIDECAR_ZOMBIE }]);
+
+    expect(await guard.sweepZombies()).toBe(1);
+    expect(assertSidecarAstdb).toHaveBeenCalledTimes(1);
+    expect(assertSidecarAstdb).toHaveBeenCalledWith('2');
+    expect(sidecarName).toHaveBeenCalledWith('2');
+    expect(mocked(liveEndpointDetail).mock.calls.map((call) => call[0])).toEqual(['2w']); // never the main endpoint
+    expect(monitorFake.sendActionWithEvents).toHaveBeenCalledTimes(1);
+    expect(monitorFake.sendAsync).toHaveBeenCalledTimes(1);
+    expect(monitorFake.sendAsync).toHaveBeenCalledWith('Hangup', { Channel: 'PJSIP/2w-0000001e' });
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    const [, , opts] = mocked(dbm.insertAuditLog).mock.calls[0] as [string, string, { entityId: string; summary: string }];
+    expect([opts.entityId, opts.summary]).toEqual(['2w', 'zombie guard: hung up PJSIP/2w-0000001e']);
+  });
+
+  test('the interval sweep reaches the sidecars as well, after the users', async () => {
+    mocked(dbm.getAllUsers).mockResolvedValue(ONE_USER);
+    mocked(listSidecars).mockResolvedValue([sidecar('2')]);
+    mocked(liveEndpointDetail).mockImplementation(async (extension: string) => (extension === '2' ? { ...PLAIN_DETAIL } : { ...DTLS_DETAIL, ObjectName: extension }));
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...SIDECAR_ZOMBIE }]);
+    guard.startZombieGuard();
+
+    await jest.advanceTimersByTimeAsync(SWEEP);
+    expect(mocked(liveEndpointDetail).mock.calls.map((call) => call[0])).toEqual(['2', '2w']);
+    expect(assertSidecarAstdb).toHaveBeenCalledWith('2');
+    expect(monitorFake.sendAsync).toHaveBeenCalledWith('Hangup', { Channel: 'PJSIP/2w-0000001e' });
+  });
+
+  test('a sidecar whose astdb keys cannot be re-asserted is still checked, and the sweep goes on', async () => {
+    guard.startZombieGuard();
+    mocked(listSidecars).mockResolvedValue([sidecar('2'), sidecar('6002')]);
+    mocked(assertSidecarAstdb).mockImplementation(async (ext: string) => (ext === '2' ? { ok: false, error: 'AMI did not answer' } : { ok: true, repaired: 1 }));
+    mocked(liveEndpointDetail).mockResolvedValue({ ...PLAIN_DETAIL });
+    const error = spyLog('error');
+
+    expect(await guard.sweepZombies()).toBe(0);
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe('zombie guard: the astdb keys of sidecar %sw could not be re-asserted: %s');
+    expect(error.mock.calls[0].slice(1)).toEqual(['2', 'AMI did not answer']);
+    expect(mocked(liveEndpointDetail).mock.calls.map((call) => call[0])).toEqual(['2w', '6002w']);
+    expectNothingHungUp();
+  });
+
+  test('a browser that is still registered keeps its ringing call', async () => {
+    guard.startZombieGuard();
+    mocked(listSidecars).mockResolvedValue([sidecar('2')]);
+    mocked(liveEndpointDetail).mockResolvedValue({ ...DTLS_DETAIL, ObjectName: '2w' });
+    mocked(endpointContacts).mockResolvedValue([WS_CONTACT]);
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...SIDECAR_ZOMBIE }]);
+    expect(await guard.sweepZombies()).toBe(0);
+    expect(assertSidecarAstdb).toHaveBeenCalledWith('2');
+    expectNothingHungUp();
+  });
+
+  test('a shadow instance re-asserts nothing and reads no sidecar', async () => {
+    process.env.OPDESK_SHADOW = '1';
+    guard.startZombieGuard();
+    mocked(listSidecars).mockResolvedValue([sidecar('2')]);
+    expect(await guard.sweepZombies()).toBe(0);
+    expect(listSidecars).not.toHaveBeenCalled();
+    expect(assertSidecarAstdb).not.toHaveBeenCalled();
+    expectNothingTouched();
+  });
+
+  test('a failing sidecar read or assertion never fails the users pass, and the next sweep runs', async () => {
+    guard.startZombieGuard();
+    mocked(dbm.getAllUsers).mockResolvedValue(ONE_USER);
+    mocked(liveEndpointDetail).mockResolvedValue({ ...DTLS_DETAIL });
+    monitorFake.sendActionWithEvents.mockResolvedValue([{ ...ZOMBIE_ROW }]);
+    mocked(listSidecars).mockRejectedValue(new Error('EACCES'));
+    const error = spyLog('error');
+
+    expect(await guard.sweepZombies()).toBe(1); // the user's zombie, still counted
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error.mock.calls[0][0]).toBe('zombie guard: sidecar sweep failed: %s');
+    expect(monitorFake.sendAsync).toHaveBeenCalledWith('Hangup', { Channel: 'PJSIP/2-00000000' });
+
+    mocked(listSidecars).mockResolvedValue([sidecar('2')]);
+    mocked(assertSidecarAstdb).mockRejectedValue(new Error('AMI gone'));
+    expect(await guard.sweepZombies()).toBe(1);
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(mocked(liveEndpointDetail).mock.calls.map((call) => call[0])).toEqual(['2', '2', '2w']);
+  });
+
+  test('no sidecar: nothing is read, asserted or hung up beyond the users', async () => {
+    guard.startZombieGuard();
+    mocked(dbm.getAllUsers).mockResolvedValue(ONE_USER);
+    expect(await guard.sweepZombies()).toBe(0);
+    expect(listSidecars).toHaveBeenCalledTimes(1);
+    expect(assertSidecarAstdb).not.toHaveBeenCalled();
+    expect(mocked(liveEndpointDetail).mock.calls.map((call) => call[0])).toEqual(['2']);
+    expectNothingHungUp();
   });
 });

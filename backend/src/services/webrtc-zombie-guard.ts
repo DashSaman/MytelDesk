@@ -22,7 +22,8 @@
  * Triggers: every ContactStatus event of that AOR (after ZOMBIE_GRACE_SECONDS: a plain page
  * reload drops every contact for a moment, so the browser may be coming back), and -- as the
  * safety net for an event that never reached the Desk -- a sweep every ZOMBIE_SWEEP_SECONDS
- * over the extensions of the active Desk users.
+ * over the extensions of the active Desk users and over the browser sidecars (`{ext}w`, which
+ * also have their astdb keys re-asserted there).
  *
  * The reads go through the gateway's AMI client (services/sip-push), the one state-changing
  * action -- Hangup -- through the call monitor's connection, as hangupCall does. A shadow
@@ -41,6 +42,7 @@ import * as dbm from '../db/db-manager';
 import * as sipPush from './sip-push';
 import type { AmiMessage, EndpointContact } from './sip-push';
 import { readinessFromLiveDetail } from './webrtc-readiness';
+import { assertSidecarAstdb, listSidecars, sidecarName } from './webrtc-sidecar';
 
 const log = getLogger('services.webrtc_zombie_guard');
 
@@ -94,8 +96,8 @@ function isLiveChannel(row: ChannelRow): boolean {
  * The channels to hang up: those named `PJSIP/<extension>-...` (the hyphen keeps extension 2
  * away from the channels of extension 21) which are ringing or up. An empty list when the
  * endpoint is not DTLS-only, and when a contact is registered or the contacts are unknown.
- * A browser sidecar (plan 05-03: AOR `2w`, channels `PJSIP/2w-...`) needs no change: checked
- * as `2w`, it matches exactly its own channels. A name is listed once.
+ * A browser sidecar (services/webrtc-sidecar: AOR `2w`, channels `PJSIP/2w-...`) is checked
+ * as `2w` and then matches exactly its own channels. A name is listed once.
  */
 export function zombieChannels(
   extension: string,
@@ -243,9 +245,36 @@ export function activeDeskExtensions(users: readonly Readonly<Record<string, unk
 }
 
 /**
- * Check every extension of an active Desk user, one after the other. Answers how many channels
- * were hung up. One sweep at a time: a second call while one runs answers 0 at once. A failed
- * user read is logged and changes nothing.
+ * The browser sidecars' pass of the sweep. A sidecar (services/webrtc-sidecar) is the companion
+ * endpoint `{ext}w` of an extension that is shared with a desk phone or a mobile app; it is not
+ * an extension of a Desk user, so the users' pass never reaches it. Issabel rewrites the device
+ * list of an extension whenever it is saved in its panel, so the astdb keys that route calls to
+ * the sidecar are re-asserted here (reads, a write only on a mismatch), then its channels are
+ * checked like any other's: a call left in Ring on the sidecar after the browser was closed is a
+ * zombie. A shadow instance changes nothing, so it skips this pass entirely. A failure of one
+ * sidecar is logged and the others are still checked. Answers how many channels were hung up.
+ */
+async function sweepSidecars(): Promise<number> {
+  if (shadowMode()) return 0;
+  let hung = 0;
+  for (const sidecar of await listSidecars()) {
+    try {
+      const asserted = await assertSidecarAstdb(sidecar.extension);
+      if (!asserted.ok) {
+        log.error('zombie guard: the astdb keys of sidecar %sw could not be re-asserted: %s', sidecar.extension, asserted.error);
+      }
+    } catch (e) {
+      log.error('zombie guard: the astdb keys of sidecar %sw could not be re-asserted: %s', sidecar.extension, e);
+    }
+    hung += (await checkExtensionZombies(sidecarName(sidecar.extension))).length;
+  }
+  return hung;
+}
+
+/**
+ * Check every extension of an active Desk user, one after the other, and then every browser
+ * sidecar. Answers how many channels were hung up. One sweep at a time: a second call while one
+ * runs answers 0 at once. A failed user read is logged and changes nothing.
  */
 export async function sweepZombies(): Promise<number> {
   if (sweeping) return 0;
@@ -255,6 +284,11 @@ export async function sweepZombies(): Promise<number> {
     let hung = 0;
     for (const extension of activeDeskExtensions(users)) {
       hung += (await checkExtensionZombies(extension)).length;
+    }
+    try {
+      hung += await sweepSidecars();
+    } catch (e) {
+      log.error('zombie guard: sidecar sweep failed: %s', e);
     }
     return hung;
   } catch (e) {
