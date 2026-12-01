@@ -186,6 +186,9 @@ async function hiddenTabStops(page,kind){
    const gap=rtl?c.x-(f.x+f.width):f.x-(c.x+c.width);
    assert.ok(gap>=10&&gap<=14,`a 12px gap between chip and button, got ${gap}`);
    assert.ok(c.x>=0&&c.x+c.width<=1280,'the chip stays inside the viewport');
+   // The toast stack is anchored in the same corner: a transient toast is never hidden by the chip.
+   const [chipZ,toastZ]=await page.evaluate(()=>[document.querySelector('.softphone-webrtc-chip'),document.querySelector('.notifications')].map(e=>Number(getComputedStyle(e).zIndex)));
+   assert.ok(chipZ<toastZ,`the chip (${chipZ}) must layer under the toast stack (${toastZ})`);
    await page.screenshot({path:path.join(out,'webrtc-chip-'+lang+'-desktop.png')});
    assert.deepEqual(sipSockets(sockets),[]);
   },{width:1280,api:notReadyApi,lang});

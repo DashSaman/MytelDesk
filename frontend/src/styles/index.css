@@ -3637,12 +3637,14 @@ select.form-input option:checked {
 
 /* Readiness notice chip (WEBRTC-07): beside the FAB on its inline-start side, so it
    mirrors in RTL with no direction rule. Its offsets repeat the FAB's own ones above
-   (inline-end offset + 58px width + 12px gap); change them together. */
+   (inline-end offset + 58px width + 12px gap); change them together.
+   Layered one step under the toast stack, which is anchored in the same corner: a tall
+   chip reaches into the toast band, and a transient toast must never be hidden by it. */
 .softphone-webrtc-chip {
   position: fixed;
   inset-block-end: calc(20px + env(safe-area-inset-bottom, 0px));
   inset-inline-end: calc(clamp(16px, 4vw, 28px) + 58px + 12px);
-  z-index: var(--z-fab);
+  z-index: calc(var(--z-toast) - 1);
   display: flex;
   align-items: center;
   gap: var(--space-2);
