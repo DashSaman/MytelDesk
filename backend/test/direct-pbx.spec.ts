@@ -2,7 +2,7 @@ jest.mock('child_process', () => ({ execFile: jest.fn() }));
 jest.mock('../src/db/db-manager', () => ({ getSetting: jest.fn(async (_k: string, d: unknown) => d) }));
 import * as cp from 'child_process';
 import * as path from 'path';
-import { reloadAsteriskSip, subprocessRun } from '../src/services/dialplan';
+import { reloadAsteriskSip, reloadAsteriskSipDetail, subprocessRun } from '../src/services/dialplan';
 
 const exec = cp.execFile as unknown as jest.Mock;
 describe('standalone PBX account execution', () => {
@@ -34,5 +34,10 @@ describe('standalone PBX account execution', () => {
     exec.mockImplementationOnce((_f, _a, _o, cb) => { cb({ code: 1 }, Buffer.from(''), Buffer.from('failed')); });
     expect(await reloadAsteriskSip('Issabel')).toBe(false);
     expect(exec).toHaveBeenCalledTimes(1);
+  });
+  it('reloadAsteriskSipDetail says what the apply came to', async () => {
+    exec.mockImplementationOnce((_f, _a, _o, cb) => { cb({ code: 1 }, Buffer.from(''), Buffer.from('failed')); });
+    expect(await reloadAsteriskSipDetail('Issabel')).toEqual({ ok: false, error: 'failed' });
+    expect(await reloadAsteriskSipDetail('Issabel')).toEqual({ ok: true, error: null });
   });
 });

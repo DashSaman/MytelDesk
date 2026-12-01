@@ -30,7 +30,6 @@ jest.mock(
       { extension: '100', name: 'Ann', webrtc: 'yes' },
       { extension: '101', name: 'Bob', webrtc: 'no' },
     ]),
-    setExtensionWebrtc: jest.fn(async () => true),
     deskHasExtension: jest.fn(async () => true),
     writeExtensionWebrtc: jest.fn(async () => ({ ok: true })),
     setUsersWebrtcFlag: jest.fn(async () => true),
@@ -463,15 +462,71 @@ describe('extensions and WebRTC', () => {
 
   test('switch: own allowed, others 403, unknown 404', async () => {
     expect(await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } }))).toEqual({ ok: true, extension: '100' });
+    // PROFILE's allow has opus, so no codec fix; the PBX setting is unset, so null.
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, null, { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith(null);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
     await expect(ctl.setExtensionWebrtc(req({ params: { extension: '101' }, body: { enabled: true } }))).rejects.toMatchObject({
       status: 403,
       message: 'Not allowed to change WebRTC for this extension',
     });
-    const sup = { role: 'supervisor', extension: '200', allowed_agent_extensions: ['101'] };
-    mocked(dbm.setExtensionWebrtc).mockResolvedValueOnce(false);
+    const sup = { id: 9, role: 'supervisor', extension: '200', allowed_agent_extensions: ['101'] };
+    mocked(dbm.deskHasExtension).mockResolvedValueOnce(false);
     await expect(ctl.setExtensionWebrtc(req({ params: { extension: '101' }, body: { enabled: false }, principal: sup }))).rejects.toMatchObject({
       status: 404,
       message: 'Extension not found in users',
     });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+  });
+
+  test('switch: disable writes the plain profile and flips the flag to no', async () => {
+    expect(await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: false } }))).toEqual({ ok: true, extension: '100' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', false, null, { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith(null);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'no');
+    expect(dbm.getExtensionSipProfile).not.toHaveBeenCalled();
+  });
+
+  test('switch: the PBX setting names the flavour for both the write and the reload', async () => {
+    settings.PBX = 'Issabel';
+    await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } }));
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, 'Issabel', { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
+  });
+
+  test('switch: a denied write is 502 webrtc.provision_failed, with no reload and the flag untouched', async () => {
+    const error = "UPDATE command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'";
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error });
+    const err = await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } })).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.detail.code).toBe('webrtc.provision_failed');
+    expect(err.detail.message).toContain('100');
+    expect(err.detail.details.reason).toContain('command denied');
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+  });
+
+  test('switch: a failed apply is 502 naming the apply command; the flag already follows the successful write', async () => {
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'reload failed' });
+    const err = await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } })).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.detail.code).toBe('webrtc.provision_failed');
+    expect(err.message).toContain('fwconsole reload');
+    expect(err.detail.details.reason).toContain('reload failed');
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
+  });
+
+  test('switch: a shadow instance answers 503 before any read or write', async () => {
+    process.env.OPDESK_SHADOW = '1';
+    await expect(ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } }))).rejects.toMatchObject({
+      status: 503,
+      message: 'WebRTC cannot be changed from a shadow instance',
+    });
+    expect(dbm.deskHasExtension).not.toHaveBeenCalled();
+    expect(dbm.getExtensionSipProfile).not.toHaveBeenCalled();
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
   });
 });

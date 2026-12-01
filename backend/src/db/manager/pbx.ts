@@ -48,7 +48,7 @@ type SipReloader = (pbx: string | null) => unknown;
 let sipReloader: SipReloader | null | undefined;
 
 /**
- * Override how setExtensionWebrtc reloads Asterisk after a SIP keyword change (tests,
+ * Override how setExtensionMaxContacts reloads Asterisk after a SIP keyword change (tests,
  * or a caller that batches reloads). null disables the reload.
  */
 export function setSipReloader(fn: SipReloader | null): void {
@@ -380,12 +380,15 @@ export async function getExtensionSecretFromDb(extension: string): Promise<strin
   return secret;
 }
 
-// The PJSIP keywords a softphone needs to register and negotiate media. FreePBX and
-// Issabel spell two of them differently (icesupport/ice_support, avpf/use_avpf).
+// The PJSIP keywords a softphone needs to register and negotiate media, plus the DTLS
+// certificate keywords the database fallback of the WebRTC readiness check judges the
+// certificate by. FreePBX and Issabel spell two of them differently (icesupport/ice_support,
+// avpf/use_avpf).
 export const SOFTPHONE_SIP_PROFILE_SQL =
   'SELECT keyword, data FROM sip WHERE id = ? AND keyword IN (' +
   "'secret', 'username', 'transport', 'media_encryption', " +
-  "'icesupport', 'ice_support', 'avpf', 'use_avpf', 'rtcp_mux', 'allow')";
+  "'icesupport', 'ice_support', 'avpf', 'use_avpf', 'rtcp_mux', 'allow', " +
+  "'dtls_cert_file', 'dtls_private_key', 'dtls_auto_generate_cert')";
 
 /**
  * The softphone-relevant PJSIP keywords for one extension, as {keyword: data}.
@@ -629,19 +632,6 @@ export async function setSipKeywordRow(
   return (await execute('UPDATE sip SET data = ? WHERE id = ? AND keyword = ?', [value, ext, keyword], conn)).affectedRows;
 }
 
-// Issabel spells the WebRTC keywords its own way and may lack the rows, so every one
-// is written (inserted when missing). Codec order is OpDesk's, unchanged.
-const ISSABEL_WEBRTC_ON: [string, string][] = [
-  ['allow', 'ulaw,alaw,g722,gsm,vp9,vp8,h264,opus'],
-  ['dtls_cert_file', '/etc/asterisk/keys/asterisk.pem'],
-  ['dtls_private_key', '/etc/asterisk/keys/asterisk.pem'],
-  ['dtls_verify', 'fingerprint'],
-  ['ice_support', 'yes'],
-  ['media_encryption', 'dtls'],
-  ['use_avpf', 'yes'],
-  ['rtcp_mux', 'yes'],
-  ['transport', 'transport-wss'],
-];
 /** The stock plain Issabel profile: disable returns the endpoint to what Issabel created. */
 export const ISSABEL_WEBRTC_OFF: [string, string][] = [
   ['allow', ''],
@@ -834,90 +824,4 @@ export async function setUsersWebrtcFlag(extension: string, flag: 'yes' | 'no'):
     log.warning('set_users_webrtc_flag (%s): %s', ext, e);
     return false;
   }
-}
-
-/**
- * Single place for WebRTC enable/disable and its SIP options.
- * - FreePBX: rtcp_mux, avpf, icesupport, media_encryption + certman_mapping.
- * - Issabel: allow, dtls_cert_file, dtls_private_key, dtls_verify, ice_support,
- *   media_encryption, use_avpf, rtcp_mux, transport.
- *
- * Sets OpDesk users.webrtc, then the Asterisk sip rows. False only when no OpDesk user
- * has this extension (the route's "not found"); a PBX-side failure still returns true,
- * because users.webrtc was set (Python's contract).
- */
-export async function setExtensionWebrtc(extension: string, enabled: boolean, pbx: string | null): Promise<boolean> {
-  const ext = pyStr(extension ?? '').trim();
-  if (!ext || extension === null || extension === undefined) return false;
-  const webrtcVal = enabled ? 'yes' : 'no';
-  const isIssabel = (pbx || '').trim().toLowerCase() === 'issabel';
-
-  // Existence, not affectedRows: re-saving the value an extension already has reads 0
-  // changed rows, and must still (re)write the SIP keywords below.
-  try {
-    const known = await withConnection(async (conn) => {
-      if (!(await rowExists('users', 'extension = ?', [ext], conn))) return false;
-      await execute('UPDATE users SET webrtc = ? WHERE extension = ?', [webrtcVal, ext], conn);
-      return true;
-    });
-    if (!known) return false; // Extension not in users (same as the list; no duplicate path)
-  } catch (err) {
-    log.warning('set_extension_webrtc users (%s): %s', ext, err);
-    return false;
-  }
-
-  let updated = 0;
-  try {
-    await withTransaction(async (conn) => {
-      if (isIssabel) {
-        for (const [keyword, value] of enabled ? ISSABEL_WEBRTC_ON : ISSABEL_WEBRTC_OFF) {
-          updated += await setSipKeywordRow(conn, ext, keyword, value, true);
-        }
-        if (updated) log.info('Updated WebRTC for extension %s (Issabel): users.webrtc=%s', ext, webrtcVal);
-        return;
-      }
-      const flag = enabled ? 'yes' : 'no';
-      const enc = enabled ? 'dtls' : 'no';
-      for (const [keyword, value] of [
-        ['rtcp_mux', flag],
-        ['avpf', flag],
-        ['icesupport', flag],
-        ['media_encryption', enc],
-      ] as [string, string][]) {
-        updated += await setSipKeywordRow(conn, ext, keyword, value, false);
-      }
-      // certman_mapping binds the DTLS certificate. A FreePBX without the Certificate
-      // Manager module has no such table; the keywords above still apply.
-      try {
-        if (enabled) {
-          await execute(
-            "REPLACE INTO certman_mapping (id, cid, verify, setup, rekey, auto_generate_cert) VALUES (?, 2, 'fingerprint', 'actpass', 0, 0)",
-            [ext],
-            conn,
-          );
-        } else {
-          await execute('DELETE FROM certman_mapping WHERE id = ?', [ext], conn);
-        }
-      } catch (e) {
-        if (dbErrno(e) !== ERR_NO_SUCH_TABLE) throw e;
-        log.debug('set_extension_webrtc: no certman_mapping table (%s)', ext);
-      }
-      if (updated) {
-        log.info(
-          'Updated WebRTC for extension %s: users.webrtc=%s, rtcp_mux=%s, avpf=%s, icesupport=%s, media_encryption=%s',
-          ext, webrtcVal, flag, flag, flag, enc,
-        );
-      }
-    }, 'pbx');
-  } catch (err) {
-    log.warning('set_extension_webrtc sip/certman (%s): %s', ext, err);
-    return true; // users.webrtc was set
-  }
-  // Outside the try: in Python only a DB error became `return True`; a reload failure
-  // propagated to the caller.
-  if (updated) {
-    const reload = resolveSipReloader();
-    if (reload) await reload(pbx);
-  }
-  return true;
 }

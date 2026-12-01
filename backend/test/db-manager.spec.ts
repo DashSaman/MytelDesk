@@ -113,56 +113,283 @@ describe('setExtensionNameInPbx', () => {
   });
 });
 
-describe('setExtensionWebrtc', () => {
+describe('writeExtensionWebrtc', () => {
+  type SipRow = { id: string; keyword: string; data: string; flags: number };
+  const PEM = pbx.ISSABEL_DTLS_CERTIFICATE;
+  const INSERT_DENIED = "INSERT command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'";
+  const UPDATE_DENIED = "UPDATE command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'";
+  const key = (id: unknown, keyword: unknown) => JSON.stringify([String(id), String(keyword)]);
+
+  /**
+   * An in-memory asterisk.sip behind the pool mock: the existence read, the INSERT (flags 0,
+   * or refused), the UPDATE (rows changed, or refused) and the read-back. `silent` makes an
+   * UPDATE be answered as done without changing the row, the way a lost write or a trigger
+   * would look; `certman` is FreePBX's certificate mapping table.
+   */
+  function sipTable(seed: SipRow[] = []) {
+    const table = {
+      rows: new Map<string, SipRow>(seed.map((row) => [key(row.id, row.keyword), { ...row }])),
+      denied: { insert: false, update: false },
+      silent: new Set<string>(),
+      certman: { missing: false, replaces: 0, deletes: 0 },
+      row: (keyword: string): SipRow | undefined => table.rows.get(key('1001', keyword)),
+    };
+    route([
+      [/SELECT 1 AS found FROM sip/, (p) => (table.rows.has(key(p[0], p[1])) ? { found: 1 } : null)],
+      [/^INSERT INTO sip/, (p) => {
+        if (table.denied.insert) throw dbError(1142, INSERT_DENIED);
+        table.rows.set(key(p[0], p[1]), { id: String(p[0]), keyword: String(p[1]), data: String(p[2]), flags: 0 });
+        return { affectedRows: 1, insertId: 0 };
+      }],
+      [/^UPDATE sip SET data/, (p) => {
+        if (table.denied.update) throw dbError(1142, UPDATE_DENIED);
+        const row = table.rows.get(key(p[1], p[2]));
+        if (!row || row.data === String(p[0])) return { affectedRows: 0 };
+        if (!table.silent.has(row.keyword)) row.data = String(p[0]);
+        return { affectedRows: 1 };
+      }],
+      [/^SELECT keyword, data FROM sip/, (p) => {
+        const keywords = new Set(p.slice(1).map(String));
+        return [...table.rows.values()]
+          .filter((row) => row.id === String(p[0]) && keywords.has(row.keyword))
+          .map((row) => ({ keyword: row.keyword, data: row.data }));
+      }],
+      [/^REPLACE INTO certman_mapping/, () => {
+        if (table.certman.missing) throw dbError(1146);
+        table.certman.replaces += 1;
+        return { affectedRows: 1 };
+      }],
+      [/^DELETE FROM certman_mapping/, () => {
+        if (table.certman.missing) throw dbError(1146);
+        table.certman.deletes += 1;
+        return { affectedRows: 0 };
+      }],
+    ]);
+    return table;
+  }
+  const data = (table: ReturnType<typeof sipTable>, keyword: string): string | undefined => table.row(keyword)?.data;
+  /** What a stock Issabel extension looks like before the Desk touches it. */
+  const PLAIN_SEED: SipRow[] = [
+    { id: '1001', keyword: 'secret', data: 'x', flags: 11 },
+    { id: '1001', keyword: 'media_encryption', data: 'no', flags: 11 },
+    { id: '1001', keyword: 'transport', data: 'transport-udp', flags: 11 },
+  ];
+  /** FreePBX always has the four rows; a stock extension has them off. */
+  const FREEPBX_SEED = (value: string, enc: string): SipRow[] => [
+    { id: '1001', keyword: 'rtcp_mux', data: value, flags: 11 },
+    { id: '1001', keyword: 'avpf', data: value, flags: 11 },
+    { id: '1001', keyword: 'icesupport', data: value, flags: 11 },
+    { id: '1001', keyword: 'media_encryption', data: enc, flags: 11 },
+  ];
+  /** The real withTransaction rolls back when the callback throws: observe that the throw reaches it. */
+  function observeRollback(): () => boolean {
+    let thrown = false;
+    withTx.mockImplementation(async (fn: (c: unknown) => unknown) => {
+      try {
+        return await fn(CONN);
+      } catch (e) {
+        thrown = true;
+        throw e;
+      }
+    });
+    return () => thrown;
+  }
+
   afterEach(() => pbx.setSipReloader(undefined as unknown as null));
 
-  it('returns false when no OpDesk user has the extension', async () => {
-    route([[/SELECT 1 AS found FROM users/, () => null]]);
-    expect(await pbx.setExtensionWebrtc('1001', true, 'FreePBX')).toBe(false);
-    expect(ex).not.toHaveBeenCalled();
-  });
-
-  it('FreePBX: updates the four keywords, maps certman and reloads when something changed', async () => {
+  it('Issabel enable inserts the missing rows with the WebRTC profile and a blank transport, and writes allow only when asked', async () => {
     const reload = jest.fn();
     pbx.setSipReloader(reload);
-    route([
-      [/SELECT 1 AS found FROM users/, () => ({ found: 1 })],
-      [/^UPDATE users SET webrtc/, () => ({ affectedRows: 0 })],
-      [/^UPDATE sip SET data/, () => ({ affectedRows: 1 })],
-      [/^REPLACE INTO certman_mapping/, () => ({ affectedRows: 1 })],
-    ]);
-    expect(await pbx.setExtensionWebrtc('1001', true, 'FreePBX')).toBe(true);
-    const keywords = ex.mock.calls.filter((c) => /^UPDATE sip/.test(c[0])).map((c) => c[1][2]);
-    expect(keywords).toEqual(['rtcp_mux', 'avpf', 'icesupport', 'media_encryption']);
-    expect(reload).toHaveBeenCalledWith('FreePBX');
+    const table = sipTable(PLAIN_SEED);
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'Issabel', { certificate: true, fixCodecs: false })).toEqual({ ok: true });
+    expect(data(table, 'media_encryption')).toBe('dtls');
+    expect(data(table, 'ice_support')).toBe('yes');
+    expect(data(table, 'use_avpf')).toBe('yes');
+    expect(data(table, 'rtcp_mux')).toBe('yes');
+    expect(data(table, 'dtls_verify')).toBe('fingerprint');
+    expect(data(table, 'dtls_cert_file')).toBe(PEM);
+    expect(data(table, 'dtls_private_key')).toBe(PEM);
+    expect(data(table, 'dtls_auto_generate_cert')).toBe('no');
+    expect(data(table, 'transport')).toBe('');
+    // Untouched rows, and the flags of rows that already existed, stay as they were.
+    expect(table.row('secret')).toEqual({ id: '1001', keyword: 'secret', data: 'x', flags: 11 });
+    expect(table.row('media_encryption')?.flags).toBe(11);
+    expect(table.row('transport')?.flags).toBe(11);
+    expect(table.row('allow')).toBeUndefined();
+    const inserted = [...table.rows.values()].filter((row) => !PLAIN_SEED.some((seeded) => seeded.keyword === row.keyword));
+    expect(inserted).toHaveLength(7);
+    expect(inserted.every((row) => row.flags === 0)).toBe(true);
+    // One transaction on the PBX pool, the one INSERT shape, and no reload from inside the write.
+    expect(withTx).toHaveBeenCalledTimes(1);
+    expect(withTx.mock.calls[0][1]).toBe('pbx');
+    expect(new Set(executed().filter((s) => /^INSERT INTO sip/.test(s)))).toEqual(
+      new Set(['INSERT INTO sip (id, keyword, data, flags) VALUES (?, ?, ?, 0)']),
+    );
+    expect(reload).not.toHaveBeenCalled();
   });
 
-  it('FreePBX without certman_mapping still succeeds', async () => {
-    pbx.setSipReloader(null);
-    route([
-      [/SELECT 1 AS found FROM users/, () => ({ found: 1 })],
-      [/^UPDATE users SET webrtc/, () => ({ affectedRows: 1 })],
-      [/^UPDATE sip SET data/, () => ({ affectedRows: 1 })],
-      [/certman_mapping/, () => { throw dbError(1146); }],
-    ]);
-    expect(await pbx.setExtensionWebrtc('1001', false, 'FreePBX')).toBe(true);
+  it('without the certificate the write uses the auto-generated one', async () => {
+    const table = sipTable(PLAIN_SEED);
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'Issabel', { certificate: false, fixCodecs: false })).toEqual({ ok: true });
+    expect(data(table, 'dtls_auto_generate_cert')).toBe('yes');
+    expect(table.row('dtls_cert_file')).toBeUndefined();
+    expect(table.row('dtls_private_key')).toBeUndefined();
+    expect(table.row('allow')).toBeUndefined();
   });
 
-  it('Issabel: inserts missing keyword rows with its own spellings and codec order', async () => {
-    pbx.setSipReloader(null);
-    route([
-      [/SELECT 1 AS found FROM users/, () => ({ found: 1 })],
-      [/^UPDATE users SET webrtc/, () => ({ affectedRows: 1 })],
-      [/SELECT 1 AS found FROM sip/, () => null],
-      [/^INSERT INTO sip/, () => ({ affectedRows: 1 })],
+  it('with fixCodecs it also writes the browser codec list', async () => {
+    const table = sipTable(PLAIN_SEED);
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'Issabel', { certificate: true, fixCodecs: true })).toEqual({ ok: true });
+    expect(data(table, 'allow')).toBe('ulaw,alaw,g722,opus');
+    expect(data(table, 'dtls_cert_file')).toBe(PEM);
+  });
+
+  it('disable returns the endpoint to the stock plain profile and never reloads by itself', async () => {
+    const reload = jest.fn();
+    pbx.setSipReloader(reload);
+    const table = sipTable([...PLAIN_SEED, { id: '1001', keyword: 'rtcp_mux', data: 'yes', flags: 3 }]);
+    expect(await pbx.writeExtensionWebrtc('1001', false, 'Issabel', { certificate: true })).toEqual({ ok: true });
+    expect(data(table, 'media_encryption')).toBe('no');
+    expect(data(table, 'ice_support')).toBe('no');
+    expect(data(table, 'use_avpf')).toBe('no');
+    expect(data(table, 'rtcp_mux')).toBe('no');
+    expect(table.row('rtcp_mux')?.flags).toBe(3);
+    expect(data(table, 'dtls_verify')).toBe('no');
+    expect(data(table, 'dtls_cert_file')).toBe('');
+    expect(data(table, 'dtls_private_key')).toBe('');
+    expect(data(table, 'transport')).toBe('transport-udp');
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['INSERT', 'insert'],
+    ['UPDATE', 'update'],
+  ] as const)('a denied %s fails the whole write with the driver message, reaching the rollback, and nothing reloads', async (_statement, arm) => {
+    const reload = jest.fn();
+    pbx.setSipReloader(reload);
+    const rolledBack = observeRollback();
+    const table = sipTable(PLAIN_SEED);
+    table.denied[arm] = true;
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'Issabel', { certificate: true, fixCodecs: false })).toEqual({
+      ok: false,
+      error: expect.stringContaining('command denied'),
+    });
+    expect(rolledBack()).toBe(true);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it('a row that does not read back as written fails the write instead of reporting success', async () => {
+    const rolledBack = observeRollback();
+    const table = sipTable([...PLAIN_SEED, { id: '1001', keyword: 'rtcp_mux', data: 'no', flags: 5 }]);
+    table.silent.add('rtcp_mux');
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'Issabel', { certificate: false, fixCodecs: false })).toEqual({
+      ok: false,
+      error: expect.stringContaining('rtcp_mux'),
+    });
+    expect(rolledBack()).toBe(true);
+    expect(withTx).toHaveBeenCalledTimes(1);
+  });
+
+  it('FreePBX enable updates its four keywords and binds the certificate mapping once', async () => {
+    const table = sipTable(FREEPBX_SEED('no', 'no'));
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'FreePBX', { certificate: true })).toEqual({ ok: true });
+    expect(data(table, 'rtcp_mux')).toBe('yes');
+    expect(data(table, 'avpf')).toBe('yes');
+    expect(data(table, 'icesupport')).toBe('yes');
+    expect(data(table, 'media_encryption')).toBe('dtls');
+    // The FreePBX keyword set is not extended: nothing is inserted, every row keeps its flags.
+    expect(executed().some((s) => /^INSERT INTO sip/.test(s))).toBe(false);
+    expect(table.row('allow')).toBeUndefined();
+    expect([...table.rows.values()].every((row) => row.flags === 11)).toBe(true);
+    expect(table.certman.replaces).toBe(1);
+    expect(executed().filter((s) => /certman/.test(s))).toEqual([
+      "REPLACE INTO certman_mapping (id, cid, verify, setup, rekey, auto_generate_cert) VALUES (?, 2, 'fingerprint', 'actpass', 0, 0)",
     ]);
-    expect(await pbx.setExtensionWebrtc('1001', true, 'Issabel')).toBe(true);
-    const inserted = Object.fromEntries(ex.mock.calls.filter((c) => /^INSERT INTO sip/.test(c[0])).map((c) => [c[1][1], c[1][2]]));
-    expect(inserted.allow).toBe('ulaw,alaw,g722,gsm,vp9,vp8,h264,opus');
-    expect(inserted.ice_support).toBe('yes');
-    expect(inserted.use_avpf).toBe('yes');
-    expect(inserted.transport).toBe('transport-wss');
-    expect(executed().some((s) => /certman/.test(s))).toBe(false);
+  });
+
+  it('FreePBX without the keyword rows is a failure, not a success', async () => {
+    const rolledBack = observeRollback();
+    sipTable([]);
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'FreePBX')).toEqual({ ok: false, error: expect.stringContaining('rtcp_mux') });
+    expect(rolledBack()).toBe(true);
+  });
+
+  it('FreePBX without a certman_mapping table still applies the keywords', async () => {
+    const table = sipTable(FREEPBX_SEED('no', 'no'));
+    table.certman.missing = true;
+    expect(await pbx.writeExtensionWebrtc('1001', true, 'FreePBX')).toEqual({ ok: true });
+    expect(data(table, 'rtcp_mux')).toBe('yes');
+    expect(data(table, 'media_encryption')).toBe('dtls');
+  });
+
+  it('FreePBX disable turns the four keywords off and removes the certificate mapping', async () => {
+    const table = sipTable(FREEPBX_SEED('yes', 'dtls'));
+    expect(await pbx.writeExtensionWebrtc('1001', false, 'FreePBX')).toEqual({ ok: true });
+    expect(data(table, 'rtcp_mux')).toBe('no');
+    expect(data(table, 'avpf')).toBe('no');
+    expect(data(table, 'icesupport')).toBe('no');
+    expect(data(table, 'media_encryption')).toBe('no');
+    expect(table.certman.deletes).toBe(1);
+    expect(executed()).toContain('DELETE FROM certman_mapping WHERE id = ?');
+  });
+
+  it('a blank extension is refused before any statement', async () => {
+    for (const blank of ['', '   ', null, undefined]) {
+      expect(await pbx.writeExtensionWebrtc(blank as string, true, 'Issabel')).toEqual({ ok: false, error: 'extension required' });
+    }
+    expect(ex).not.toHaveBeenCalled();
+    expect(q).not.toHaveBeenCalled();
+    expect(q1).not.toHaveBeenCalled();
+    expect(withTx).not.toHaveBeenCalled();
+  });
+});
+
+describe('desk users and the profile', () => {
+  it('deskHasExtension asks the Desk users table: true for an existing row, false for a missing one or a failed read', async () => {
+    route([[/SELECT 1 AS found FROM users/, () => ({ found: 1 })]]);
+    expect(await pbx.deskHasExtension('1001')).toBe(true);
+    expect(withConn).toHaveBeenCalledTimes(1);
+    expect(withConn.mock.calls[0]).toHaveLength(1); // no database argument: the default app pool
+    expect(q1.mock.calls[0][0]).toBe('SELECT 1 AS found FROM users WHERE extension = ? LIMIT 1');
+    expect(q1.mock.calls[0][1]).toEqual(['1001']);
+    route([[/SELECT 1 AS found FROM users/, () => null]]);
+    expect(await pbx.deskHasExtension('1001')).toBe(false);
+    withConn.mockRejectedValue(dbError(2003));
+    expect(await pbx.deskHasExtension('1001')).toBe(false);
+    withConn.mockClear();
+    expect(await pbx.deskHasExtension('  ')).toBe(false);
+    expect(withConn).not.toHaveBeenCalled();
+  });
+
+  it('setUsersWebrtcFlag is the only writer of users.webrtc, on the app pool', async () => {
+    route([[/^UPDATE users SET webrtc/, () => ({ affectedRows: 0 })]]);
+    expect(await pbx.setUsersWebrtcFlag('1001', 'yes')).toBe(true);
+    expect(ex.mock.calls[0].slice(0, 2)).toEqual(['UPDATE users SET webrtc = ? WHERE extension = ?', ['yes', '1001']]);
+    expect(ex.mock.calls[0][2]).toBeUndefined(); // no target: the default app pool
+    ex.mockRejectedValueOnce(dbError(1142));
+    expect(await pbx.setUsersWebrtcFlag('1001', 'no')).toBe(false);
+  });
+
+  it("the softphone profile carries the DTLS certificate keywords the readiness fallback judges by", async () => {
+    const pem = pbx.ISSABEL_DTLS_CERTIFICATE;
+    route([
+      [
+        /FROM sip WHERE id = \? AND keyword IN/,
+        () => [
+          { keyword: 'secret', data: 'x' },
+          { keyword: 'dtls_cert_file', data: pem },
+          { keyword: 'dtls_auto_generate_cert', data: 'no' },
+          { keyword: 'allow', data: null },
+        ],
+      ],
+    ]);
+    expect(await pbx.getExtensionSipProfile('1001')).toEqual({ secret: 'x', dtls_cert_file: pem, dtls_auto_generate_cert: 'no', allow: '' });
+    const [sql, params, target] = q.mock.calls[0];
+    expect(sql).toContain("'dtls_cert_file'");
+    expect(sql).toContain("'dtls_private_key'");
+    expect(sql).toContain("'dtls_auto_generate_cert'");
+    expect(params).toEqual(['1001']);
+    expect(target).toBe('pbx');
   });
 });
 

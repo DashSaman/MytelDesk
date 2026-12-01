@@ -7,7 +7,9 @@
 jest.mock('../src/db/pool', () => ({
   ...jest.requireActual('../src/db/pool'),
   execute: jest.fn(),
+  query: jest.fn(),
   queryOne: jest.fn(),
+  withTransaction: jest.fn(),
 }));
 
 import type { PoolConnection } from 'mysql2/promise';
@@ -69,6 +71,7 @@ class NativeSipTable {
 }
 
 const execute = pool.execute as jest.Mock, queryOne = pool.queryOne as jest.Mock;
+const query = pool.query as jest.Mock, withTransaction = pool.withTransaction as jest.Mock;
 const connection = {} as PoolConnection;
 
 function use(table: NativeSipTable): void {
@@ -77,6 +80,15 @@ function use(table: NativeSipTable): void {
     if (!sql.includes('FROM sip')) throw new Error('Unexpected test read');
     return table.rows.has(table.key(params[0], params[1])) ? { found: 1 } : null;
   });
+  // The strict WebRTC write reads its rows back on the transaction's own connection.
+  query.mockImplementation(async (sql: string, params: unknown[]) => {
+    if (!sql.startsWith('SELECT keyword, data FROM sip')) throw new Error('Unexpected test read');
+    const id = String(params[0]), keywords = new Set(params.slice(1).map(String));
+    return [...table.rows.values()]
+      .filter((row) => row.id === id && keywords.has(row.keyword))
+      .map((row) => ({ keyword: row.keyword, data: row.data }));
+  });
+  withTransaction.mockImplementation(async (fn: (c: unknown) => unknown) => fn(connection));
 }
 
 beforeAll(() => setLogLevel('CRITICAL'));
@@ -129,6 +141,28 @@ test('a schema with the legacy flags default keeps the same new-row and duplicat
   expect(await pbx.setExtensionUsernameInPbx('101', 'fixture')).toBe(true);
   expect(table.rows.get(table.key('100', 'secret'))?.flags).toBe(9);
   expect(table.rows.get(table.key('101', 'username'))?.flags).toBe(0);
+});
+
+test('the strict WebRTC write inserts every missing row with explicit flags on the native no-default schema', async () => {
+  const table = new NativeSipTable([{ id: '9916101', keyword: 'transport', data: 'transport-udp', flags: 42 }]);
+  use(table);
+  expect(await pbx.writeExtensionWebrtc('9916101', true, 'Issabel', { certificate: false, fixCodecs: false })).toEqual({ ok: true });
+  const inserted = [...table.rows.values()].filter((row) => row.keyword !== 'transport');
+  expect(inserted.map((row) => [row.keyword, row.data])).toEqual([
+    ['media_encryption', 'dtls'],
+    ['ice_support', 'yes'],
+    ['use_avpf', 'yes'],
+    ['rtcp_mux', 'yes'],
+    ['dtls_verify', 'fingerprint'],
+    ['dtls_auto_generate_cert', 'yes'],
+  ]);
+  expect(inserted.every((row) => row.flags === 0)).toBe(true);
+  expect(table.rows.get(table.key('9916101', 'transport'))).toEqual({ id: '9916101', keyword: 'transport', data: '', flags: 42 });
+  // One transaction on the PBX pool; the read-back ran on its connection.
+  expect(withTransaction).toHaveBeenCalledTimes(1);
+  expect(withTransaction.mock.calls[0][1]).toBe('pbx');
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(query.mock.calls[0][2]).toBe(connection);
 });
 
 test('real database failures still propagate as false or a rejected missing-row write', async () => {
