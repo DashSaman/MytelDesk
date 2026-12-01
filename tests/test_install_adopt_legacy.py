@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import sys
 import tempfile
@@ -106,7 +107,9 @@ class AdoptLegacyTests(unittest.TestCase):
 
         def database(sql, password, name=None):
             self.sql.append(sql)
-            if 'FROM mysql.user' in sql: return self.hosts
+            # Only the adoption's own host query lists the host rows of the legacy account;
+            # the collision query of a fresh install finds nothing.
+            if sql.startswith('SELECT Host FROM mysql.user WHERE User='): return self.hosts
             self.grant_sql.append(sql); return ''
 
         def node(_bundle):
@@ -575,6 +578,99 @@ class AdoptLegacyTests(unittest.TestCase):
             self.assertEqual(clean['OPDESK_ADMIN_INIT_HASH_FILE'], '/var/lib/myteldesk/bootstrap-admin.hash')
             with self.assertRaisesRegex(ValueError, 'unsupported quoting'):
                 mod.legacy_env_values(dict(self.legacy_values, JWT_SECRET='bad"secret'), public_url, self.vad)
+
+    # ---- Task 3: an adopted host behaves like an installer-owned host ----
+
+    def test_adopt_legacy_stops_before_the_transaction_when_grants_do_not_hold(self):
+        self.checks['check_db_grants'].side_effect = RuntimeError('Desk database account opdesk lacks INSERT, UPDATE, DELETE on the asterisk schema')
+        with self.assertRaisesRegex(RuntimeError, 'lacks INSERT, UPDATE, DELETE'): self.adopt()
+        # The grants were applied as root, then the account's own login could not prove them.
+        self.assertTrue(self.grant_sql)
+        self.assert_no_service_change(); self.assert_legacy_untouched()
+        for path in (self.env, self.unit, self.proxy, self.state_file): self.assertFalse(path.exists(), str(path))
+        self.assertFalse(self.recording.started)
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        self.assertNotIn('Legacy Desk adopted.', self.output)
+
+    def test_adopted_installation_is_upgraded_the_normal_way_and_is_a_no_op_for_the_same_release(self):
+        self.adopt()
+        self.checks['check_db_grants'].reset_mock()
+        output = self.install()
+        self.assertIn('Already installed and healthy. URL: https://pbx.example/MytellDesk/', output)
+        self.assertEqual(self.checks['check_db_grants'].call_args[0][0]['DB_USER'], 'opdesk')
+        self.assertEqual(sum(1 for argv in self.calls if argv == ['systemctl', 'disable', '--now', 'mytellpbx-opdesk']), 1)
+        mod.wait_health.assert_called_with(20)
+        self.assertEqual(self.grant_sql, ["GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'localhost';\n"])
+
+    def test_later_upgrade_of_an_adopted_installation_keeps_the_legacy_account_and_database(self):
+        mod.render_apache.side_effect = self.real_render_apache
+        self.adopt()
+        self.grant_sql.clear(); self.checks['check_db_grants'].reset_mock()
+        mod.verify_bundle.return_value = {'schema': 1, 'version': '1.2.1', 'source_tree': 'c' * 40}
+        self.install()
+        # Only the asterisk grant, for the account that exists: no myteldesk account, no database.
+        self.assertEqual(len(self.grant_sql), 1)
+        for sql in self.grant_sql:
+            self.assertIn("'opdesk'@'localhost'", sql)
+            for forbidden in ("'myteldesk'@", 'CREATE DATABASE', 'CREATE USER', 'myteldesk'):
+                self.assertNotIn(forbidden, sql)
+        self.assertEqual(self.checks['check_db_grants'].call_args[0][0]['DB_USER'], 'opdesk')
+        mod.backup_database.assert_called_with('fake', mock.ANY, 'OpDesk')
+        state = self.state()
+        self.assertEqual((state['version'], state['tree']), ('1.2.1', 'c' * 40))
+        self.assertEqual(state['previous']['version'], '1.2.0'); self.assertNotIn('legacy', state['previous'])
+        # The host stays an adopted one: the memory of where it came from survives the upgrade.
+        self.assertEqual(state['adopted_from'], {'unit': str(self.legacy_unit), 'env': str(self.legacy_env),
+                                                 'release': str(self.root / 'releases' / LEGACY_RELEASE)})
+        # The legacy Apache routes and the single include in manager.conf survive the upgrade.
+        proxy = self.proxy.read_text()
+        self.assertTrue(proxy.startswith(self.real_render_apache()), proxy); self.assertIn(LEGACY_REDIRECT, proxy)
+        self.assertEqual(proxy, self.real_render_apache() + mod.render_legacy_apache())
+        self.assertEqual(self.manager.read_text().count('#include manager_myteldesk.conf'), 1)
+        self.assertEqual(self.custom.read_bytes(), LEGACY_MANAGER_TEXT.encode('utf-8'))
+        self.assertFalse(self.legacy_unit.exists()); self.assertEqual(self.legacy_env.read_bytes(), self.legacy_bytes[self.legacy_env])
+        self.assertEqual(self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted').read_bytes(), LEGACY_PROXY_TEXT.encode('utf-8'))
+
+    def test_doctor_passes_on_an_adopted_installation_with_the_legacy_database_name(self):
+        self.adopt()
+        self.checks['check_db_grants'].reset_mock(); mod.verify_app.reset_mock()
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output): mod.doctor()
+        mod.verify_app.assert_called_with('fake', mock.ANY, 'OpDesk')
+        self.checks['check_db_grants'].assert_called_with(mock.ANY)
+        self.assertEqual(self.checks['check_db_grants'].call_args[0][0]['DB_PASSWORD'], 'legacy-database-secret')
+        # The AMI check reads the account of the adopted environment: the installer's standard one.
+        self.assertEqual(self.checks['check_ami_pjsip_reload'].call_args[0][0]['AMI_USERNAME'], 'myteldesk')
+        self.assertEqual(re.findall(r'^OK: ([a-z_]+)$', output.getvalue(), re.M),
+                         ['service', 'health', 'database', 'schema', 'httpd', 'proxy', 'vad', 'recording', 'webrtc_http', 'webrtc_transport',
+                          'sip_ws_upgrade', 'dtls_certificate', 'pjsip_custom_writable', 'ami_pjsip_reload', 'db_grants'])
+        self.assertNotIn('legacy-database-secret', output.getvalue())
+
+    def test_rollback_refuses_on_an_adopted_installation_without_changing_anything(self):
+        # The journal of an adoption never held the 1.1.0-era unit file or Apache file:
+        # restoring that journal alone would leave the host without any Desk.
+        self.adopt()
+        self.calls.clear()
+        before = {path: path.read_bytes() for path in (self.unit, self.proxy, self.ami, self.env, self.state_file)}
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output):
+            with self.assertRaisesRegex(RuntimeError, '1.1.0-era'): mod.rollback()
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assert_no_service_change()
+        self.assertNotIn('Previous code/config restored', output.getvalue())
+
+    def test_fresh_install_recognises_the_try_include_spelling(self):
+        # configure_ami() is shared by a fresh install and the adoption. Its include
+        # detection is has_include(), so the optional-include spelling is recognised too.
+        self.manager.write_bytes(b'[general]\nenabled=yes\n#try include manager_custom.conf\n')
+        self.custom.unlink()
+        shutil.rmtree(self.root)
+        for path in (self.legacy_unit, self.legacy_env, self.legacy_proxy, self.other_proxy): path.unlink()
+        self.install()
+        self.assertEqual(self.custom.read_text(), '#include manager_myteldesk.conf\n')
+        self.assertEqual(self.manager.read_bytes(), b'[general]\nenabled=yes\n#try include manager_custom.conf\n')
+        self.assertEqual(self.ami.read_text().splitlines()[0], '[myteldesk]')
+        self.assertEqual(self.state()['version'], '1.2.0')
 
 
 if __name__ == '__main__':

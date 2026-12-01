@@ -1121,7 +1121,14 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         atomic(initial_admin, 'URL: ' + public_url + '\nUsername: admin\nPassword: ' + admin_password + '\n')
         state['status'] = 'prepared'
         save_state(state)
-    mysql(database_sql(values['DB_PASSWORD']), password)
+    # An adopted installation keeps the account and schema it was installed with: the
+    # grants go to the host rows of that account, and no myteldesk account or database is
+    # ever created here.
+    adopted = bool(state.get('adopted_from'))
+    if adopted:
+        mysql(legacy_database_sql(values, desk_account_hosts(values['DB_USER'], password)), password)
+    else:
+        mysql(database_sql(values['DB_PASSWORD']), password)
     # INST-02 gate: the grants were just applied and no transaction has started,
     # so a failure here changes no service and needs no rollback.
     check_db_grants(values)
@@ -1143,10 +1150,12 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         if read_key_values(ENV) != values:
             transaction.write(ENV, render_env(values), 0o640, 0, group.gr_gid)
         progress(5, 'Adding isolated loopback-only AMI account')
-        configure_ami(transaction, values, account, group)
+        # An adopted installation includes the account from manager.conf itself, as adopt_legacy() did.
+        configure_ami(transaction, values, account, group, parent=Path('/etc/asterisk/manager.conf') if adopted else None)
         progress(6, 'Configuring unprivileged service and scoped Apache proxy')
         transaction.write(UNIT, service_unit(node, release))
-        transaction.write(PROXY, render_apache())
+        # An adopted host keeps serving the routes of its 1.1.0-era Apache file.
+        transaction.write(PROXY, render_apache() + (render_legacy_apache() if adopted else ''))
         transaction.write(Path('/usr/local/sbin/myteldesk'), command_wrapper(), 0o755)
         run(['httpd', '-t'])
         # SELinux state and firewall policy stay owned by the PBX administrator.
@@ -1291,6 +1300,10 @@ def rollback():
     state = read_state()
     if not state or state.get('status') != 'ready' or not state.get('previous') or not state.get('last_journal'):
         raise RuntimeError('No previous installed release is available')
+    if state['previous'].get('legacy'):
+        # The journal of an adoption never held the 1.1.0-era unit file or Apache file:
+        # restoring it alone would leave the host without any Desk.
+        raise RuntimeError('Returning to the 1.1.0-era unit of an adopted installation is not supported by this installer version; the previous unit file and Apache configuration are kept under ' + str(Path(state['last_journal']).parent) + '. Nothing changed.')
     entries = json.loads(Path(state['last_journal']).read_text())
     # Validate everything before stopping the running service.
     for item in entries:
