@@ -177,6 +177,11 @@ class AdoptLegacyTests(unittest.TestCase):
         for path in (self.unit, self.proxy, self.ami, self.wrapper, self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted')):
             if path.exists(): path.unlink()
         self.calls.clear(); self.sql.clear(); self.grant_sql.clear()
+        # Call counters of the previous run do not leak into the next one.
+        for double in (mod.backup_database, mod.verify_app, mod.verify_proxy, mod.apply_native_recording, self.recording.activate,
+                       self.recording.doctor, self.recording.before_restore, self.recording.after_restore):
+            double.reset_mock()
+        self.recording.started = False
         self.active = {'httpd', 'mariadb', 'asterisk', 'mytellpbx-opdesk'}; self.enabled = {'httpd', 'mariadb', 'asterisk', 'mytellpbx-opdesk'}
         self.legacy_values = dict(LEGACY_VALUES)
         for key, value in env_changes.items():
