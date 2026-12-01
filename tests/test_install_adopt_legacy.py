@@ -3,7 +3,8 @@ import importlib.util
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shutil
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,10 @@ REAL_RENDER_ENV = mod.render_env
 
 LEGACY_RELEASE = '1.1.0-59c96ab9ad25'
 LEGACY_RUNTIME = '/opt/myteldesk/runtime/node-v24.22.3-linux-x64'
+LEGACY_VALUES = {'MYTELDESK_DIRECT_PBX': '1', 'PBX': 'Issabel', 'OS': 'rocky', 'DB_OpDesk': 'OpDesk', 'DB_USER': 'opdesk',
+                 'DB_PASSWORD': 'legacy-database-secret', 'DB_HOST': '127.0.0.1', 'AMI_USERNAME': 'mytellpbx_opdesk',
+                 'AMI_SECRET': 'legacy-ami-secret', 'PORT': '8765', 'OPDESK_BIND_HOST': '127.0.0.1',
+                 'CORS_ALLOWED_ORIGINS': 'https://pbx.example'}
 LEGACY_UNIT_TEXT = (
     '[Unit]\nDescription=OpDesk\n[Service]\nUser=asterisk\nEnvironmentFile=/etc/mytellpbx/opdesk.env\n'
     'NoNewPrivileges=yes\nExecStart=' + LEGACY_RUNTIME + '/bin/node /opt/myteldesk/releases/' + LEGACY_RELEASE + '/backend/dist/main.js\n'
@@ -45,10 +50,7 @@ class AdoptLegacyTests(unittest.TestCase):
         (self.bundle / 'backend/schema.sql').write_text('CREATE TABLE IF NOT EXISTS users (id INT);')
         self.manifest = {'schema': 1, 'version': '1.2.0', 'source_tree': 'b' * 40}
         self.vad = {'VAD_PYTHON': '/opt/myteldesk/runtime/vad/ready/bin/python', 'VAD_MODEL_PATH': '/opt/myteldesk/runtime/vad/model.onnx', 'VAD_MODEL_SHA256': 'b' * 64}
-        self.legacy_values = {'MYTELDESK_DIRECT_PBX': '1', 'PBX': 'Issabel', 'OS': 'rocky', 'DB_OpDesk': 'OpDesk', 'DB_USER': 'opdesk',
-                              'DB_PASSWORD': 'legacy-database-secret', 'DB_HOST': '127.0.0.1', 'AMI_USERNAME': 'mytellpbx_opdesk',
-                              'AMI_SECRET': 'legacy-ami-secret', 'PORT': '8765', 'OPDESK_BIND_HOST': '127.0.0.1',
-                              'CORS_ALLOWED_ORIGINS': 'https://pbx.example'}
+        self.legacy_values = dict(LEGACY_VALUES)
         self.real_render_apache = mod.render_apache
         real_path = Path
 
@@ -168,11 +170,19 @@ class AdoptLegacyTests(unittest.TestCase):
         self.other_proxy.write_bytes(OTHER_PROXY_TEXT)
         self.legacy_bytes = {path: path.read_bytes() for path in (self.legacy_unit, self.legacy_env, self.legacy_proxy, self.other_proxy)}
 
-    def write_legacy_env(self, **changes):
-        values = dict(self.legacy_values); values.update(changes)
-        for key, value in list(changes.items()):
-            if value is None: values.pop(key, None)
-        self.legacy_env.write_bytes(''.join(key + '=' + value + '\n' for key, value in values.items()).encode('utf-8'))
+    def reset(self, **env_changes):
+        # A complete 1.1.0-era tree again, as setUp left it, with the given environment
+        # changes (None removes a key); nothing of a previous adoption remains.
+        for path in (self.config, self.data): shutil.rmtree(path, ignore_errors=True)
+        for path in (self.unit, self.proxy, self.ami, self.wrapper, self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted')):
+            if path.exists(): path.unlink()
+        self.calls.clear(); self.sql.clear(); self.grant_sql.clear()
+        self.active = {'httpd', 'mariadb', 'asterisk', 'mytellpbx-opdesk'}; self.enabled = {'httpd', 'mariadb', 'asterisk', 'mytellpbx-opdesk'}
+        self.legacy_values = dict(LEGACY_VALUES)
+        for key, value in env_changes.items():
+            if value is None: self.legacy_values.pop(key, None)
+            else: self.legacy_values[key] = value
+        self.write_legacy_tree()
 
     def adopt(self, public_url='https://pbx.example'):
         output = io.StringIO()
@@ -369,6 +379,197 @@ class AdoptLegacyTests(unittest.TestCase):
         self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
         self.assertEqual(self.grant_sql, [])
         self.assertFalse(self.recording.started)
+
+    # ---- Task 2: evidence strictness and the environment, grant and URL rules ----
+
+    def test_adopt_legacy_refuses_on_incomplete_evidence_without_changes(self):
+        def drop(path): return lambda: path.unlink()
+
+        def other_root():
+            self.legacy_unit.write_bytes(LEGACY_UNIT_TEXT.replace('/opt/myteldesk/releases/', '/opt/other/releases/').encode('utf-8'))
+
+        def other_entry():
+            self.legacy_unit.write_bytes(LEGACY_UNIT_TEXT.replace(
+                'ExecStart=' + LEGACY_RUNTIME + '/bin/node /opt/myteldesk/releases/' + LEGACY_RELEASE + '/backend/dist/main.js',
+                '# /opt/myteldesk/releases/ was the old root\nExecStart=/usr/bin/node /opt/other/main.js').encode('utf-8'))
+
+        def unversioned_release():
+            other = self.root / 'releases/latest/backend/dist/main.js'
+            other.parent.mkdir(parents=True, exist_ok=True); other.write_bytes(b'x')
+            self.legacy_unit.write_bytes(LEGACY_UNIT_TEXT.replace(LEGACY_RELEASE, 'latest').encode('utf-8'))
+
+        def without(key): return lambda: self.reset(**{key: None})
+
+        def with_value(key, value): return lambda: self.reset(**{key: value})
+
+        def state_file():
+            self.config.mkdir(); self.state_file.write_text(json.dumps({'owner': 'MytelDesk', 'schema': 1, 'status': 'preparing'}))
+
+        def leftover(path):
+            return lambda: (path.parent.mkdir(parents=True, exist_ok=True), path.write_bytes(b'leftover'))
+        adopted = self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted')
+        cases = [
+            ('unit file removed', drop(self.legacy_unit), 'mytellpbx-opdesk.service'),
+            ('unit runs a release elsewhere', other_root, 'releases/'),
+            ('unit does not start the release entry', other_entry, 'does not start a release'),
+            ('legacy release has no main.js', drop(self.legacy_main), 'not a complete release'),
+            ('legacy release is not a version tree', unversioned_release, 'not a complete release'),
+            ('environment file removed', drop(self.legacy_env), 'opdesk.env'),
+            ('DB_USER missing', without('DB_USER'), 'DB_USER'),
+            ('DB_PASSWORD missing', without('DB_PASSWORD'), 'DB_PASSWORD'),
+            ('DB_OpDesk missing', without('DB_OpDesk'), 'DB_OpDesk'),
+            ('account name needs SQL quoting', with_value('DB_USER', 'op desk'), 'unsupported SQL quoting'),
+            ('schema name needs SQL quoting', with_value('DB_OpDesk', 'Op`Desk'), 'unsupported SQL quoting'),
+            ('already owned by the installer', state_file, 'already owned by the installer'),
+            ('Apache configuration missing', drop(self.legacy_proxy), 'Apache configuration'),
+            ('earlier adoption left .adopted behind', leftover(adopted), 'previous adoption'),
+            ('earlier install left a unit behind', leftover(self.unit), 'previous installation attempt'),
+            ('earlier install left a proxy behind', leftover(self.proxy), 'previous installation attempt'),
+            ('earlier install left an AMI file behind', leftover(self.ami), 'previous installation attempt'),
+            ('earlier install left an environment behind', leftover(self.env), 'previous installation attempt'),
+            ('earlier install left the wrapper behind', leftover(self.wrapper), 'previous installation attempt'),
+        ]
+        legacy_files = (self.legacy_unit, self.legacy_env, self.legacy_proxy, self.other_proxy, self.legacy_main, self.manager, self.custom)
+        for name, arrange, fragment in cases:
+            with self.subTest(case=name):
+                self.reset(); arrange()
+                kept = {path: path.read_bytes() for path in legacy_files if path.exists()}
+                with self.assertRaisesRegex(RuntimeError, fragment):
+                    self.adopt()
+                self.assert_no_service_change()
+                self.assertEqual((self.sql, self.grant_sql), ([], []))
+                self.assertFalse(self.data.exists())
+                # One case creates the environment file itself, as the leftover it is about.
+                if name != 'earlier install left an environment behind': self.assertFalse(self.env.exists())
+                # Two cases create that directory themselves, to place the file they are about.
+                if name not in ('already owned by the installer', 'earlier install left an environment behind'):
+                    self.assertFalse(self.config.exists())
+                mod.backup_database.assert_not_called(); self.assertFalse(self.recording.started)
+                self.assertEqual({path: path.read_bytes() for path in kept}, kept)
+                self.assertNotIn('Legacy Desk adopted.', self.output)
+
+    def test_evidence_passes_every_legacy_file_through_root_owned(self):
+        # T-07-12: the unit, the environment and the Apache file are checked before their
+        # content is trusted, and a refusal there stops the adoption before any change.
+        asked = []
+        mod.root_owned.side_effect = lambda path: asked.append(Path(path))
+        self.adopt()
+        trusted = [str(self.legacy_unit), str(self.legacy_env), str(self.legacy_proxy)]
+        self.assertEqual([str(path) for path in asked if str(path) in trusted], trusted)
+        self.reset(); asked.clear()
+
+        def refuse_environment(path):
+            asked.append(Path(path))
+            if Path(path) == self.legacy_env: raise RuntimeError('Installer code/config path must be root-owned and not group/world writable')
+        mod.root_owned.side_effect = refuse_environment
+        with self.assertRaisesRegex(RuntimeError, 'root-owned'): self.adopt()
+        self.assertEqual(asked, [self.legacy_unit, self.legacy_env])
+        self.assertEqual((self.sql, self.grant_sql), ([], []))
+        self.assertFalse(self.config.exists()); self.assertFalse(self.data.exists())
+        self.assert_no_service_change()
+
+    def test_adopt_legacy_tolerates_stale_opdesk_directories_with_a_warning(self):
+        stale = [self.path('/opt/opdesk'), self.path('/opt/OpDesk')]
+        # One directory on a case-insensitive filesystem; two WARN lines either way.
+        for path in stale: path.mkdir(parents=True, exist_ok=True)
+        self.adopt()
+        self.assertEqual(self.output.count('WARN: legacy pre-release'), 2)
+        self.assertIn('WARN: legacy pre-release ' + str(stale[0]) + ' is present and was left untouched', self.output)
+        for path in stale:
+            self.assertTrue(path.is_dir(), str(path)); self.assertEqual(list(path.iterdir()), [])
+        self.assertEqual(self.state()['status'], 'ready')
+
+    def test_adopt_legacy_derives_the_public_url_and_refuses_another(self):
+        # Without --public-url the single CORS origin of the legacy environment decides.
+        self.adopt(public_url=None)
+        self.assertEqual(self.state()['public_url'], 'https://pbx.example/MytellDesk/')
+        self.assertEqual(mod.read_key_values(self.env)['OPDESK_DOMAIN'], 'pbx.example')
+        self.assertEqual(mod.read_key_values(self.env)['CORS_ALLOWED_ORIGINS'], 'https://pbx.example')
+        # Another URL is refused before anything changes: the origin of a legacy Desk is fixed.
+        self.reset()
+        with self.assertRaisesRegex(RuntimeError, 'fixed by its CORS origin'): self.adopt('https://other.example')
+        self.assertEqual((self.sql, self.grant_sql), ([], [])); self.assertFalse(self.config.exists())
+        # Several origins, or none: the environment does not name a single origin.
+        for origin, url in (('https://a.example,https://b.example', None), ('https://a.example,https://b.example', 'https://a.example'),
+                            (None, None)):
+            with self.subTest(origin=origin, url=url):
+                self.reset(CORS_ALLOWED_ORIGINS=origin)
+                with self.assertRaisesRegex(RuntimeError, 'single CORS origin'): self.adopt(url)
+                self.assertEqual((self.sql, self.grant_sql), ([], [])); self.assertFalse(self.config.exists())
+        # Without an origin the operator passes the URL.
+        self.reset(CORS_ALLOWED_ORIGINS=None)
+        self.adopt()
+        self.assertEqual(self.state()['public_url'], 'https://pbx.example/MytellDesk/')
+        # The same origin written differently is the same origin.
+        self.reset(CORS_ALLOWED_ORIGINS='https://PBX.example/')
+        self.adopt()
+        self.assertEqual(self.state()['public_url'], 'https://pbx.example/MytellDesk/')
+        self.assertEqual(mod.read_key_values(self.env)['CORS_ALLOWED_ORIGINS'], 'https://pbx.example')
+
+    def test_legacy_grants_touch_only_the_asterisk_schema_of_the_existing_account(self):
+        # Pure function. The owner's account: opdesk@127.0.0.1, with read-only access to asterisk.
+        values = {'DB_USER': 'opdesk', 'DB_PASSWORD': 'legacy-database-secret', 'DB_OpDesk': 'OpDesk'}
+        sql = mod.legacy_database_sql(values, ['127.0.0.1'])
+        self.assertEqual(sql, "GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'127.0.0.1';\n")
+        for forbidden in ('CREATE DATABASE', 'CREATE USER', 'IDENTIFIED BY', 'ALTER USER', 'DROP ', 'ON *.*', 'FLUSH',
+                          'legacy-database-secret', 'OpDesk', 'asteriskcdrdb'):
+            self.assertNotIn(forbidden, sql)
+        # Two host rows: two statements, in the order MariaDB listed them.
+        sql = mod.legacy_database_sql(values, ['localhost', '127.0.0.1'])
+        self.assertEqual(sql.count('GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO '), 2)
+        self.assertEqual(sql.splitlines()[1], "GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'127.0.0.1';")
+        # A hostile host value is a literal, never SQL (T-07-11).
+        sql = mod.legacy_database_sql(values, ["evil'host", 'a\\b'])
+        self.assertEqual(sql, "GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'evil''host';\n"
+                              "GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'a\\\\b';\n")
+        self.assertEqual(mod.sql_literal("it's"), "'it''s'"); self.assertEqual(mod.sql_literal('a\\b'), "'a\\\\b'")
+        for user in ('evil user', "op' desk", 'op`desk', '', 'op\ndesk'):
+            with self.subTest(user=user), self.assertRaises(ValueError):
+                mod.legacy_database_sql(dict(values, DB_USER=user), ['localhost'])
+        for hosts in ([], [''], ['', None]):
+            with self.subTest(hosts=hosts), self.assertRaises(ValueError):
+                mod.legacy_database_sql(values, hosts)
+
+    def test_legacy_env_keeps_credentials_sets_current_keys_and_generates_only_what_is_missing(self):
+        # Pure function.
+        public_url = 'https://pbx.example/MytellDesk/'
+        old = dict(self.legacy_values, JWT_SECRET='kept-jwt', OPDESK_BRIDGE_PW='kept-bridge', SETTINGS_ENCRYPTION_KEY_FILE='/srv/keys/settings.key')
+        values = mod.legacy_env_values(old, public_url, self.vad)
+        # Secrets and the encryption key decision of the old file are kept.
+        self.assertEqual((values['JWT_SECRET'], values['OPDESK_BRIDGE_PW'], values['SETTINGS_ENCRYPTION_KEY_FILE']),
+                         ('kept-jwt', 'kept-bridge', '/srv/keys/settings.key'))
+        self.assertEqual((values['OS'], values['PBX'], values['MYTELDESK_DIRECT_PBX'], values['OPDESK_BASE_PATH'], values['OPDESK_DOMAIN']),
+                         ('Linux', 'Issabel', '1', '/MytellDesk/', 'pbx.example'))
+        self.assertEqual((values['DB_NAME'], values['DB_CDR'], values['AMI_CONTEXT']), ('asterisk', 'asteriskcdrdb', 'ext-local'))
+        for key, value in self.vad.items(): self.assertEqual(values[key], value)
+        # The database account, its password, the schema, the endpoint and the origin are the legacy ones.
+        for key in ('DB_USER', 'DB_PASSWORD', 'DB_HOST', 'DB_OpDesk', 'PORT', 'OPDESK_BIND_HOST', 'CORS_ALLOWED_ORIGINS'):
+            self.assertEqual(values[key], self.legacy_values[key], key)
+        # The installer's standard AMI account with a new secret; the legacy pair is not carried.
+        self.assertEqual(values['AMI_USERNAME'], 'myteldesk')
+        self.assertEqual(len(values['AMI_SECRET']), 48); self.assertNotEqual(values['AMI_SECRET'], 'legacy-ami-secret')
+        # Without secrets they are generated, and an unknown key of an old environment is not carried.
+        first = mod.legacy_env_values(dict(self.legacy_values, OPERATOR_CHOICE='keep'), public_url, self.vad)
+        for key in ('JWT_SECRET', 'OPDESK_BRIDGE_PW'):
+            self.assertRegex(first[key], r'^[A-Za-z0-9_-]{48}$')
+        self.assertNotIn('OPERATOR_CHOICE', first)
+        self.assertNotEqual(first['AMI_SECRET'], values['AMI_SECRET'])
+        # render_env() validated exactly the mapping that is returned.
+        self.assertIs(mod.render_env.call_args[0][0], first)
+        # Encryption key decision: the 1.1.0-era default key file, else the current install's path.
+        self.assertEqual(first['SETTINGS_ENCRYPTION_KEY_FILE'], str(self.data / 'secrets/settings.key'))
+        legacy_key = self.path('/opt/OpDesk/secrets/settings_encryption.key')
+        legacy_key.parent.mkdir(parents=True, exist_ok=True); legacy_key.write_bytes(b'key')
+        self.assertEqual(mod.legacy_env_values(self.legacy_values, public_url, self.vad)['SETTINGS_ENCRYPTION_KEY_FILE'],
+                         '/opt/OpDesk/secrets/settings_encryption.key')
+        inline = mod.legacy_env_values(dict(self.legacy_values, SETTINGS_ENCRYPTION_KEY='inline-key'), public_url, self.vad)
+        self.assertEqual(inline['SETTINGS_ENCRYPTION_KEY'], 'inline-key'); self.assertNotIn('SETTINGS_ENCRYPTION_KEY_FILE', inline)
+        # An old value that needs quoting is refused by the real render_env, once, before anything is written.
+        with mock.patch.object(mod, 'DATA', PurePosixPath('/var/lib/myteldesk')), mock.patch.object(mod, 'render_env', REAL_RENDER_ENV):
+            clean = mod.legacy_env_values(self.legacy_values, public_url, self.vad)
+            self.assertEqual(clean['OPDESK_ADMIN_INIT_HASH_FILE'], '/var/lib/myteldesk/bootstrap-admin.hash')
+            with self.assertRaisesRegex(ValueError, 'unsupported quoting'):
+                mod.legacy_env_values(dict(self.legacy_values, JWT_SECRET='bad"secret'), public_url, self.vad)
 
 
 if __name__ == '__main__':

@@ -808,7 +808,9 @@ def legacy_evidence(public_url):
         if not re.fullmatch(pattern, old[key]):
             raise RuntimeError('Legacy database account or schema name in /etc/mytellpbx/opdesk.env needs unsupported SQL quoting')
     origin = old.get('CORS_ALLOWED_ORIGINS', '')
-    if not public_url and (not origin or ',' in origin):
+    if ',' in origin:
+        raise RuntimeError('The legacy environment does not name a single CORS origin, so the public URL of this Desk cannot be verified; leave one origin in CORS_ALLOWED_ORIGINS before adopting')
+    if not public_url and not origin:
         raise RuntimeError('Pass --public-url: the legacy environment does not name a single CORS origin')
     public_url = validate_public_url(public_url or origin)
     if origin and public_url != validate_public_url(origin):
