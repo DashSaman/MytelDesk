@@ -788,19 +788,16 @@ def doctor():
         else:
             emit('OK: ' + name)
 
-    root = {}
+    cache = {}
 
     def root_password():
-        # One MariaDB root authentication per doctor run; later checks reuse it.
-        if 'password' not in root: root['password'] = root_database_password()
-        return root['password']
-
-    def database_ready():
-        # Returns None on purpose: report() prints a returned string, and this is the root password.
-        root_password()
+        # Proves MariaDB root access and keeps the password in the closure. It returns
+        # None on purpose: report() prints a returned string, and this one is a secret.
+        if 'password' not in cache: cache['password'] = root_database_password()
 
     def application():
-        verify_app(root_password(), Path(state['release']), database)
+        root_password()
+        verify_app(cache['password'], Path(state['release']), database)
 
     def recording_doctor():
         if not state.get('recording_module'): raise RuntimeError('Native recording generation module ownership is missing; run the reviewed installer upgrade')
@@ -808,7 +805,7 @@ def doctor():
 
     report('service', run, ['systemctl', 'is-active', '--quiet', 'myteldesk'])
     report('health', wait_health, 15)
-    report('database', database_ready)
+    report('database', root_password)
     report('schema', application)
     report('httpd', run, ['httpd', '-t'])
     report('proxy', verify_proxy, state['public_url'])
