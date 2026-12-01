@@ -17,12 +17,10 @@ import * as dbm from '../../db/db-manager';
 import type { Row } from '../../db/pool';
 import { pbxApplyCommand, reloadAsteriskSip } from '../../services/dialplan';
 import {
-  codecsNeedFix,
   ensureExtensionWebrtc,
   NOTICE,
   notice,
-  provisionExtensionWebrtc,
-  sanitizeError,
+  setExtensionWebrtcManual,
 } from '../../services/webrtc-readiness';
 import type { EnsureResult, WebrtcNotice, WebrtcProvisioning } from '../../services/webrtc-readiness';
 import { publicHost } from '../../services/sip-push';
@@ -736,10 +734,12 @@ export class SoftphoneController {
 
   /**
    * Enable/disable WebRTC on an extension (enable = DTLS/AVPF/ICE/rtcp-mux on, disable = all
-   * off). Admin: any extension; agent: their own; supervisor: own or allowed. The write is the
-   * strict verified one (services/webrtc-readiness.ts): a PBX write or apply that fails is a
-   * 502 with the code webrtc.provision_failed, never a success, and the Desk's own WebRTC
-   * flag follows only a successful write.
+   * off). Admin: any extension; agent: their own; supervisor: own or allowed. The engine
+   * (setExtensionWebrtcManual, services/webrtc-readiness.ts) chooses the same path as the
+   * automatic provisioning: an extension shared with a desk phone or a mobile app gets its
+   * browser sidecar, and disabling removes that sidecar completely. A PBX write or apply that
+   * fails is a 502 with the code webrtc.provision_failed, never a success, and the Desk's own
+   * WebRTC flag follows only a successful write.
    */
   @Put('/api/settings/extensions/:extension/webrtc')
   @Auth('user')
@@ -751,18 +751,17 @@ export class SoftphoneController {
     }
     if (shadowMode()) throw new HttpError(503, 'WebRTC cannot be changed from a shadow instance');
     if (!(await dbm.deskHasExtension(ext))) throw new HttpError(404, 'Extension not found in users');
-    const pbx = await pbxSetting();
-    // Enabling also writes a browser-capable codec list when the extension has none.
-    const fixCodecs = enabled ? await codecsNeedFix(await dbm.getExtensionSipProfile(ext)) : false;
-    const outcome = await provisionExtensionWebrtc(ext, enabled, pbx, { fixCodecs });
-    if (!outcome.ok) {
-      log.error('WebRTC toggle for extension %s failed at %s: %s', ext, outcome.stage, outcome.error);
-      const message =
-        outcome.stage === 'write'
-          ? `The PBX did not accept the WebRTC settings for extension ${ext}.`
-          : `The WebRTC settings for extension ${ext} were saved, but the PBX did not apply them. Run '${pbxApplyCommand(pbx)}'.`;
-      throw new HttpError(502, { code: 'webrtc.provision_failed', message, details: { reason: sanitizeError(outcome.error) } });
+    const outcome = await setExtensionWebrtcManual(ext, enabled, await pbxSetting());
+    if (outcome.provisioning === 'failed') {
+      const message = outcome.notice ? outcome.notice.message : `The WebRTC settings for extension ${ext} could not be changed.`;
+      log.error('WebRTC toggle for extension %s failed: %s', ext, message);
+      throw new HttpError(502, {
+        code: 'webrtc.provision_failed',
+        message,
+        details: { reason: outcome.notice && outcome.notice.detail ? outcome.notice.detail : null },
+      });
     }
+    if (outcome.provisioning === 'blocked') throw new HttpError(503, 'WebRTC cannot be changed from a shadow instance');
     log.info('WebRTC enabled/disabled for extension: %s - %s', ext, enabled);
     setRedactedAuditDetail(req, { extension: ext, webrtc: enabled });
     return { ok: true, extension: ext };

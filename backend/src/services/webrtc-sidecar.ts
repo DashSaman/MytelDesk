@@ -597,19 +597,27 @@ export async function assertSidecarAstdb(ext: string): Promise<{ ok: true; repai
 }
 
 /**
- * Undo the inbound routing of a sidecar: `DBDelTree` of `DEVICE/<ext>w` (which must answer
- * Success), then `AMPUSER/<ext>/device` without `<ext>w` -- put back only when the list carries
- * it; an absent key, or one without the sidecar, needs no restore. False when a step did not
- * succeed.
+ * Undo the inbound routing of a sidecar, with the reason when a step did not succeed:
+ * `DBDelTree` of `DEVICE/<ext>w` (which must answer Success), then `AMPUSER/<ext>/device`
+ * without `<ext>w` -- put back only when the list carries it; an absent key, or one without the
+ * sidecar, needs no restore.
+ */
+async function releaseAstdb(ext: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const del = await amiAction('DBDelTree', { Family: 'DEVICE', Key: sidecarName(ext) });
+  if (!succeeded(del)) return { ok: false, error: failureText(del) };
+  const devices = await dbGet('AMPUSER', `${ext}/device`);
+  if (devices.error) return { ok: false, error: devices.error };
+  if (devices.value === null || !deviceItems(devices.value).includes(sidecarName(ext))) return { ok: true };
+  const put = await amiAction('DBPut', { Family: 'AMPUSER', Key: `${ext}/device`, Val: deviceListWithoutSidecar(devices.value, ext) });
+  return succeeded(put) ? { ok: true } : { ok: false, error: failureText(put) };
+}
+
+/**
+ * Undo the inbound routing of a sidecar: true when every step succeeded. The steps and their
+ * conditions are those of releaseAstdb, which also carries the reason of a failure.
  */
 export async function releaseSidecarAstdb(ext: string): Promise<boolean> {
-  const del = await amiAction('DBDelTree', { Family: 'DEVICE', Key: sidecarName(ext) });
-  if (!succeeded(del)) return false;
-  const devices = await dbGet('AMPUSER', `${ext}/device`);
-  if (devices.error) return false;
-  if (devices.value === null || !deviceItems(devices.value).includes(sidecarName(ext))) return true;
-  const put = await amiAction('DBPut', { Family: 'AMPUSER', Key: `${ext}/device`, Val: deviceListWithoutSidecar(devices.value, ext) });
-  return succeeded(put);
+  return (await releaseAstdb(ext)).ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -715,9 +723,10 @@ export async function removeSidecar(extension: string): Promise<SidecarOutcome> 
     log.info('PJSIP reloaded after removing sidecar %sw', ext);
   }
 
-  if (!(await releaseSidecarAstdb(ext))) {
-    log.error('sidecar %sw: the astdb keys of the sidecar could not be released', ext);
-    return { ok: false, stage: 'astdb', error: 'Asterisk did not release the astdb keys of the sidecar' };
+  const released = await releaseAstdb(ext);
+  if (!released.ok) {
+    log.error('sidecar %sw: the astdb keys of the sidecar could not be released: %s', ext, released.error);
+    return { ok: false, stage: 'astdb', error: released.error };
   }
   return { ok: true, written, secret: '' };
 }

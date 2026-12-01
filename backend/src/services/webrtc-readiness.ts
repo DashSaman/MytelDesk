@@ -33,10 +33,10 @@ import { getLogger } from '../core/logger';
 import { monotonic } from '../core/py';
 import { shadowMode } from '../core/shadow';
 import * as dbm from '../db/db-manager';
-import { reloadAsteriskSipDetail } from './dialplan';
+import { pbxApplyCommand, reloadAsteriskSipDetail } from './dialplan';
 import { endpointContacts, liveEndpointDetail } from './sip-push';
 import type { EndpointContact } from './sip-push';
-import { listSidecars, pjsipReload, provisionSidecar, sidecarName } from './webrtc-sidecar';
+import { listSidecars, pjsipReload, provisionSidecar, removeSidecar, sidecarName } from './webrtc-sidecar';
 
 const log = getLogger('services.webrtc_readiness');
 
@@ -370,25 +370,36 @@ function notReady(provisioning: WebrtcProvisioning, n: WebrtcNotice | null, sour
   return { webrtc_ready: false, provisioning, notice: n, source, sidecar: null };
 }
 
+/** Which entry point asked for a provisioning attempt: the config route, or the manual toggle. */
+type Trigger = 'webrtc-config' | 'webrtc-toggle';
+
 /**
  * Close one attempt of either tier: a failed or not-yet-live outcome is remembered for the retry
  * window, one info line is written, and so is the attempt's own audit row (GET requests are never
  * recorded by the audit middleware, core/audit.ts). The audit write is best-effort: an audit
  * problem must not undo a provisioning that worked.
  */
-async function recordAttempt(ext: string, result: EnsureResult, source: ReadinessSource, actor: EnsureInput['actor']): Promise<EnsureResult> {
+async function recordAttempt(
+  ext: string,
+  result: EnsureResult,
+  source: ReadinessSource,
+  actor: EnsureInput['actor'],
+  trigger: Trigger = 'webrtc-config',
+): Promise<EnsureResult> {
   if (result.provisioning === 'failed' || result.provisioning === 'pending_apply') {
     remembered.set(ext, { provisioning: result.provisioning, notice: result.notice, at: monotonic() });
   } else {
     remembered.delete(ext);
   }
 
-  log.info('WebRTC auto-provision for extension %s: %s (source=%s)', ext, result.provisioning, source);
+  if (trigger === 'webrtc-config') log.info('WebRTC auto-provision for extension %s: %s (source=%s)', ext, result.provisioning, source);
+  else log.info('WebRTC manual toggle for extension %s: %s (source=%s)', ext, result.provisioning, source);
+  const label = trigger === 'webrtc-config' ? 'auto-provision WebRTC' : 'manual WebRTC toggle';
 
   // Built from an explicit field list: the sidecar secret is not among them.
   const detail = auditDetailText(
     redactAuditDetail({
-      trigger: 'webrtc-config',
+      trigger,
       extension: ext,
       provisioning: result.provisioning,
       source: result.source,
@@ -401,7 +412,7 @@ async function recordAttempt(ext: string, result: EnsureResult, source: Readines
       actorExt: actor?.actorExt ?? null,
       actorUserId: actor?.actorUserId ?? null,
       entityId: ext,
-      summary: `auto-provision WebRTC: ${result.provisioning}`,
+      summary: `${label}: ${result.provisioning}`,
       detail,
     });
   } catch (e) {
@@ -431,6 +442,13 @@ async function runAttempt(ext: string, source: ReadinessSource, actor: EnsureInp
   return run;
 }
 
+/** What a failed manual tier-1 step means to an administrator: the extension, and the command to run. */
+function toggleWriteFailure(ext: string, stage: 'write' | 'apply', pbx: string | null): string {
+  return stage === 'write'
+    ? `The PBX did not accept the WebRTC settings for extension ${ext}.`
+    : `The WebRTC settings for extension ${ext} were saved, but the PBX did not apply them. Run '${pbxApplyCommand(pbx)}'.`;
+}
+
 /** Tier 1: one strict write, the Desk flag, one apply, the live re-check. */
 async function provision(
   ext: string,
@@ -439,6 +457,7 @@ async function provision(
   liveCodecs: string[],
   profile: Record<string, string> | null | undefined,
   actor: EnsureInput['actor'],
+  trigger: Trigger = 'webrtc-config',
 ): Promise<EnsureResult> {
   // Which codecs the endpoint offers: the live Allow list when it has one, else the profile's
   // allow row (read here when the database fallback did not), else the PBX-wide list.
@@ -453,10 +472,14 @@ async function provision(
   const outcome = await provisionExtensionWebrtc(ext, true, pbx, { fixCodecs });
   let result: EnsureResult;
   if (!outcome.ok) {
+    // An administrator who asked for the change gets the extension and the command to run; a
+    // signed-in agent gets the short sentence.
     const message =
-      outcome.stage === 'write'
-        ? 'WebRTC could not be written into the PBX for this extension.'
-        : 'The WebRTC settings were saved, but the PBX did not apply them.';
+      trigger === 'webrtc-toggle'
+        ? toggleWriteFailure(ext, outcome.stage, pbx)
+        : outcome.stage === 'write'
+          ? 'WebRTC could not be written into the PBX for this extension.'
+          : 'The WebRTC settings were saved, but the PBX did not apply them.';
     result = notReady('failed', notice(NOTICE.provisionFailed, message, sanitizeError(outcome.error)), source);
   } else {
     // The live re-check decides: Asterisk shows the new profile, or it does not yet.
@@ -475,7 +498,7 @@ async function provision(
             nowSource,
           );
   }
-  return recordAttempt(ext, result, source, actor);
+  return recordAttempt(ext, result, source, actor, trigger);
 }
 
 /** What a failed sidecar step means to an administrator. */
@@ -485,12 +508,24 @@ const SIDECAR_FAILURES: Record<'write' | 'reload' | 'astdb', string> = {
   astdb: 'The browser sidecar was written, but incoming calls could not be routed to it.',
 };
 
+/** The same steps when the sidecar is removed. */
+const SIDECAR_REMOVAL_FAILURES: Record<'write' | 'reload' | 'astdb', string> = {
+  write: 'The browser sidecar could not be removed from the PBX configuration.',
+  reload: 'The browser sidecar was removed, but Asterisk did not reload.',
+  astdb: 'The browser sidecar was removed, but incoming calls could not be taken off it.',
+};
+
 /**
  * Tier 2, the browser sidecar (services/webrtc-sidecar): the companion endpoint of an extension
  * shared with a desk phone or a mobile app. The main endpoint is never written here. The live
  * state of the sidecar decides the answer, never the write alone.
  */
-async function provisionSidecarTier(ext: string, source: ReadinessSource, actor: EnsureInput['actor']): Promise<EnsureResult> {
+async function provisionSidecarTier(
+  ext: string,
+  source: ReadinessSource,
+  actor: EnsureInput['actor'],
+  trigger: Trigger = 'webrtc-config',
+): Promise<EnsureResult> {
   // The companion endpoint copies the dial plan context and the mailboxes of the main endpoint,
   // and shows the Desk user's display name (else the number) as its caller id name.
   const dial = (await dbm.getExtensionDialContext(ext)) ?? { context: null, mailboxes: null };
@@ -505,6 +540,7 @@ async function provisionSidecarTier(ext: string, source: ReadinessSource, actor:
       notReady('failed', notice(NOTICE.provisionFailed, SIDECAR_FAILURES[outcome.stage], sanitizeError(outcome.error)), source),
       source,
       actor,
+      trigger,
     );
   }
 
@@ -529,7 +565,77 @@ async function provisionSidecarTier(ext: string, source: ReadinessSource, actor:
   const result: EnsureResult = ready
     ? { webrtc_ready: true, provisioning: 'sidecar', notice: null, source: 'live', sidecar }
     : notReady('failed', notice(NOTICE.provisionFailed, 'The browser sidecar was saved, but Asterisk has not loaded it yet.'), source);
-  return recordAttempt(ext, result, source, actor);
+  return recordAttempt(ext, result, source, actor, trigger);
+}
+
+// ---------------------------------------------------------------------------
+// The manual toggle
+// ---------------------------------------------------------------------------
+
+/**
+ * The manual WebRTC toggle's engine (PUT /api/settings/extensions/:extension/webrtc). The
+ * administrator asked for the change, so the WEBRTC_AUTO_PROVISION switch is not consulted and a
+ * remembered failure does not suppress the attempt; a shadow instance never changes the PBX.
+ * It shares the in-flight map with the automatic path: a toggle never runs beside a config
+ * request's run of the same extension, and awaits it instead. A failed step is `failed` with
+ * webrtc.provisionFailed and the sanitized reason -- never a success.
+ *
+ *   off  an extension with a sidecar loses it completely (group, reload, astdb keys, the device
+ *       list, the Desk's flag back to no); any other endpoint gets its WebRTC profile written
+ *       off (tier 1).
+ *   on   an extension that has a sidecar keeps it; an endpoint that is already ready answers
+ *       ready without a write; unknown or mixed contacts get the sidecar (creating one never
+ *       touches the main endpoint); no or WebSocket-only contacts the tier-1 conversion.
+ */
+export async function setExtensionWebrtcManual(extension: string, enabled: boolean, pbx: string | null): Promise<EnsureResult> {
+  const ext = String(extension ?? '').trim();
+  if (shadowMode()) {
+    return notReady('blocked', notice(NOTICE.shadow, 'This Desk instance runs in shadow mode and never changes the PBX.'), 'none');
+  }
+  const running = inflight.get(ext);
+  if (running) return running;
+
+  const run: Promise<EnsureResult> = toggleExtensionWebrtc(ext, enabled, pbx).finally(() => {
+    if (inflight.get(ext) === run) inflight.delete(ext);
+  });
+  inflight.set(ext, run);
+  return run;
+}
+
+/** The manual toggle's engine. setExtensionWebrtcManual holds the in-flight entry while it runs. */
+async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string | null): Promise<EnsureResult> {
+  const hasSidecar = (await listSidecars()).some((g) => g.extension === ext);
+
+  if (!enabled) {
+    if (hasSidecar) {
+      const removal = await removeSidecar(ext);
+      if (!removal.ok) {
+        return notReady('failed', notice(NOTICE.provisionFailed, SIDECAR_REMOVAL_FAILURES[removal.stage], sanitizeError(removal.error)), 'none');
+      }
+      // The Desk's flag back to no (the tier-1 disable sets it itself).
+      await dbm.setUsersWebrtcFlag(ext, 'no');
+    } else {
+      const outcome = await provisionExtensionWebrtc(ext, false, pbx, { fixCodecs: false });
+      if (!outcome.ok) {
+        return notReady('failed', notice(NOTICE.provisionFailed, toggleWriteFailure(ext, outcome.stage, pbx), sanitizeError(outcome.error)), 'none');
+      }
+    }
+    // A remembered failure of the extension says nothing about its state now.
+    remembered.delete(ext);
+    log.info('WebRTC disabled for extension %s (%s)', ext, hasSidecar ? 'sidecar removed' : 'profile written off');
+    return { webrtc_ready: false, provisioning: 'none', notice: null, source: 'none', sidecar: null };
+  }
+
+  if (hasSidecar) return provisionSidecarTier(ext, 'live', undefined, 'webrtc-toggle');
+  // Already capable: nothing to write.
+  const detail = await liveEndpointDetail(ext);
+  const facts = detail ? readinessFromLiveDetail(detail) : null;
+  if (facts && isWebRTCReady(facts)) return ready('live');
+  // The tier of the automatic path, except that unknown devices may have the sidecar: creating
+  // one never touches the main endpoint, so nothing can break.
+  const contacts = await endpointContacts(ext);
+  if (contacts === null || classifyContacts(contacts) === 'mixed') return provisionSidecarTier(ext, 'live', undefined, 'webrtc-toggle');
+  return provision(ext, pbx, detail ? 'live' : 'database', facts ? facts.codecs : [], undefined, undefined, 'webrtc-toggle');
 }
 
 /**

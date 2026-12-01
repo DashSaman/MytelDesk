@@ -631,10 +631,10 @@ describe('removeSidecar', () => {
     expect(mocked(amiAction).mock.calls.filter((c) => c[0] === 'DBPut')).toEqual([]);
   });
 
-  test('a refused DBDelTree answers the astdb stage, after the group was removed and reloaded', async () => {
+  test('a refused DBDelTree answers the astdb stage with the reason, after the group was removed and reloaded', async () => {
     await sidecar.provisionSidecar('2', OPTS);
     mocked(amiAction).mockImplementation(refusing('DBDelTree'));
-    expect(await sidecar.removeSidecar('2')).toMatchObject({ ok: false, stage: 'astdb' });
+    expect(await sidecar.removeSidecar('2')).toEqual({ ok: false, stage: 'astdb', error: 'Permission denied' });
     expect(fileText()).not.toContain('MytellDesk browser sidecar');
     expect(astdb.get('AMPUSER/2/device')).toBe('2&2w'); // the device list is left alone
     expect(await sidecar.removeSidecar('2')).toMatchObject({ ok: false, stage: 'astdb' }); // a retry: the same honest answer
@@ -774,5 +774,34 @@ describe('sidecar tier selection', () => {
     } finally {
       delete process.env.OPDESK_SHADOW;
     }
+  });
+
+  test('a desk phone that is switched off does not move the extension back', async () => {
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE]);
+    const first = await ensure();
+    expect(first).toMatchObject({ provisioning: 'sidecar' });
+    const text = fileText();
+    // Later: no contact at all, which alone would be tier 1.
+    readiness.resetProvisioningState();
+    mocked(endpointContacts).mockResolvedValue([]);
+    mocked(amiAction).mockClear();
+    expect(await ensure()).toEqual(first);
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(fileText()).toBe(text);
+    // Only the astdb keys were read; nothing was reloaded.
+    expect(mocked(amiAction).mock.calls.map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']);
+  });
+
+  test('Issabel rewrote the device list: the next config request repairs it with one write', async () => {
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE]);
+    expect(await ensure()).toMatchObject({ provisioning: 'sidecar' });
+    astdb.set('AMPUSER/2/device', '2'); // saved in Issabel's panel: the sidecar is gone from the list
+    readiness.resetProvisioningState();
+    mocked(amiAction).mockClear();
+    expect(await ensure()).toMatchObject({ webrtc_ready: true, provisioning: 'sidecar' });
+    expect(mocked(amiAction).mock.calls.filter((c) => c[0] === 'DBPut')).toEqual([['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2&2w' }]]);
+    expect(astdb.get('AMPUSER/2/device')).toBe('2&2w');
+    expect(mocked(amiAction).mock.calls.some((c) => c[0] === 'Command')).toBe(false);
   });
 });

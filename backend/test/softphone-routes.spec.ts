@@ -701,27 +701,57 @@ describe('extensions and WebRTC', () => {
     });
   });
 
+  // ---- the manual toggle: the same tiers as the automatic path, extension 2 where a sidecar is involved ----
+  const ADMIN = { ...AGENT, role: 'admin' };
+  const toggle = (extension: string, enabled: boolean, principal: unknown = ADMIN) =>
+    ctl.setExtensionWebrtc(req({ params: { extension }, body: { enabled }, principal }));
+  /** Extension 100 as Asterisk shows a stock endpoint. */
+  const plainEndpoint = () => mocked(liveEndpointDetail).mockResolvedValue({ ...PLAIN_DETAIL });
+  /** Extension 2's live state: a plain main endpoint, a capable companion once it exists. */
+  const sharedEndpoint = () => {
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext.endsWith('w') ? SIDECAR_DETAIL : PLAIN_DETAIL) }));
+  };
+  /** A sidecar of extension 2 in the temporary file, with its astdb keys, as enabling it leaves them. */
+  const provisionedSidecar = async () => {
+    sharedEndpoint();
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE_OF_2]);
+    await toggle('2', true);
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 2w\n');
+    jest.clearAllMocks();
+    sharedEndpoint();
+  };
+
   test('switch: own allowed, others 403, unknown 404', async () => {
-    expect(await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } }))).toEqual({ ok: true, extension: '100' });
+    plainEndpoint(); // not capable yet: enabling writes
+    expect(await toggle('100', true, AGENT)).toEqual({ ok: true, extension: '100' });
     // PROFILE's allow has opus, so no codec fix; the PBX setting is unset, so null.
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, null, { fixCodecs: false });
     expect(reloadAsteriskSipDetail).toHaveBeenCalledWith(null);
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
-    await expect(ctl.setExtensionWebrtc(req({ params: { extension: '101' }, body: { enabled: true } }))).rejects.toMatchObject({
+    await expect(toggle('101', true, AGENT)).rejects.toMatchObject({
       status: 403,
       message: 'Not allowed to change WebRTC for this extension',
     });
     const sup = { id: 9, role: 'supervisor', extension: '200', allowed_agent_extensions: ['101'] };
     mocked(dbm.deskHasExtension).mockResolvedValueOnce(false);
-    await expect(ctl.setExtensionWebrtc(req({ params: { extension: '101' }, body: { enabled: false }, principal: sup }))).rejects.toMatchObject({
+    await expect(toggle('101', false, sup)).rejects.toMatchObject({
       status: 404,
       message: 'Extension not found in users',
     });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
   });
 
+  test('switch: a ready endpoint toggled on answers ok without any write', async () => {
+    expect(await toggle('100', true, AGENT)).toEqual({ ok: true, extension: '100' });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(amiAction).not.toHaveBeenCalled();
+    expect(fs.existsSync(confPath)).toBe(false);
+  });
+
   test('switch: disable writes the plain profile and flips the flag to no', async () => {
-    expect(await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: false } }))).toEqual({ ok: true, extension: '100' });
+    expect(await toggle('100', false, AGENT)).toEqual({ ok: true, extension: '100' });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', false, null, { fixCodecs: false });
     expect(reloadAsteriskSipDetail).toHaveBeenCalledWith(null);
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'no');
@@ -730,15 +760,17 @@ describe('extensions and WebRTC', () => {
 
   test('switch: the PBX setting names the flavour for both the write and the reload', async () => {
     settings.PBX = 'Issabel';
-    await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } }));
+    plainEndpoint();
+    await toggle('100', true, AGENT);
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, 'Issabel', { fixCodecs: false });
     expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
   });
 
   test('switch: a denied write is 502 webrtc.provision_failed, with no reload and the flag untouched', async () => {
+    plainEndpoint();
     const error = "UPDATE command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'";
     mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error });
-    const err = await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } })).catch((e) => e);
+    const err = await toggle('100', true, AGENT).catch((e) => e);
     expect(err.status).toBe(502);
     expect(err.detail.code).toBe('webrtc.provision_failed');
     expect(err.detail.message).toContain('100');
@@ -748,8 +780,9 @@ describe('extensions and WebRTC', () => {
   });
 
   test('switch: a failed apply is 502 naming the apply command; the flag already follows the successful write', async () => {
+    plainEndpoint();
     mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'reload failed' });
-    const err = await ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } })).catch((e) => e);
+    const err = await toggle('100', true, AGENT).catch((e) => e);
     expect(err.status).toBe(502);
     expect(err.detail.code).toBe('webrtc.provision_failed');
     expect(err.message).toContain('fwconsole reload');
@@ -758,9 +791,86 @@ describe('extensions and WebRTC', () => {
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
   });
 
+  test('switch on with WebSocket-only contacts writes the endpoint itself, and no sidecar exists', async () => {
+    plainEndpoint();
+    mocked(liveEndpointDetail).mockResolvedValueOnce({ ...PLAIN_DETAIL }).mockResolvedValue({ ...READY_DETAIL });
+    mocked(endpointContacts).mockResolvedValue([WS_CONTACT]);
+    expect(await toggle('100', true, AGENT)).toEqual({ ok: true, extension: '100' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, null, { fixCodecs: false });
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
+    expect(amiAction).not.toHaveBeenCalled();
+    expect(fs.existsSync(confPath)).toBe(false);
+  });
+
+  test('switch on with a desk phone registered: the sidecar is created and the shared endpoint is never written', async () => {
+    sharedEndpoint();
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE_OF_2]);
+    expect(await toggle('2', true)).toEqual({ ok: true, extension: '2' });
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 2w\n[2w]\n');
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'sidecar');
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+
+  test('switch on with unknown devices also creates the sidecar: it cannot break the main endpoint', async () => {
+    sharedEndpoint();
+    mocked(endpointContacts).mockResolvedValue(null);
+    expect(await toggle('2', true)).toEqual({ ok: true, extension: '2' });
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 2w\n');
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'sidecar');
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('switch off with a sidecar: the group goes, PJSIP reloads, the astdb keys go, the device list and the flag are restored', async () => {
+    await provisionedSidecar();
+    expect(await toggle('2', false)).toEqual({ ok: true, extension: '2' });
+    expect(fs.readFileSync(confPath, 'utf8')).not.toContain('MytellDesk browser sidecar');
+    expect(mocked(amiAction).mock.calls).toEqual([
+      ['Command', { Command: 'pjsip reload' }, 15],
+      ['DBDelTree', { Family: 'DEVICE', Key: '2w' }],
+      ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
+      ['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2' }],
+    ]);
+    expect(astdb.get('AMPUSER/2/device')).toBe('2');
+    expect([...astdb.keys()].some((key) => key.startsWith('DEVICE/2w'))).toBe(false);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'no');
+    // The main endpoint is not written on the way out either.
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+
+  test('switch off with a sidecar whose astdb keys cannot be released is 502 webrtc.provision_failed', async () => {
+    await provisionedSidecar();
+    const refused = { response: { Response: 'Error', Message: 'Permission denied' }, events: [] };
+    mocked(amiAction).mockImplementation(async (name: string, params: Record<string, string>) =>
+      name === 'DBDelTree' ? refused : fakeAmi(name, params),
+    );
+    const err = await toggle('2', false).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.detail.code).toBe('webrtc.provision_failed');
+    expect(err.detail.message).toBe('The browser sidecar was removed, but incoming calls could not be taken off it.');
+    expect(err.detail.details.reason).toBe('Permission denied');
+    // The Desk's flag still says sidecar: the removal is not reported as done.
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+  });
+
+  test('switch on with a sidecar whose reload fails is 502 webrtc.provision_failed', async () => {
+    sharedEndpoint();
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE_OF_2]);
+    const refused = { response: { Response: 'Error', Message: 'Command failed' }, events: [] };
+    mocked(amiAction).mockImplementation(async (name: string, params: Record<string, string>) =>
+      name === 'Command' ? refused : fakeAmi(name, params),
+    );
+    const err = await toggle('2', true).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.detail.code).toBe('webrtc.provision_failed');
+    expect(err.detail.message).toBe('The browser sidecar was written, but Asterisk did not load it.');
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+  });
+
   test('switch: a shadow instance answers 503 before any read or write', async () => {
     process.env.OPDESK_SHADOW = '1';
-    await expect(ctl.setExtensionWebrtc(req({ params: { extension: '100' }, body: { enabled: true } }))).rejects.toMatchObject({
+    await expect(toggle('100', true, AGENT)).rejects.toMatchObject({
       status: 503,
       message: 'WebRTC cannot be changed from a shadow instance',
     });
@@ -769,5 +879,6 @@ describe('extensions and WebRTC', () => {
     expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
     expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(amiAction).not.toHaveBeenCalled();
   });
 });
