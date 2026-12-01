@@ -2,6 +2,7 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WebPhone, type WebPhoneStatus, type WebPhoneCallbacks, type IncomingCallInfo } from '../lib/webPhone';
 import { normalizeWebRtcConfig, type WebRtcConfig } from '../lib/webrtcConfig';
+import { bindPageUnload } from '../lib/pageUnload';
 import type { CallStats } from '../lib/callStats';
 import { fetchWithAuth } from '../auth';
 
@@ -364,6 +365,20 @@ export function useWebPhone() {
       phoneRef.current = null;
       dialingRef.current?.pause();
     };
+  }, []);
+
+  // WEBRTC-08: a page that goes away hangs its call up (BYE/CANCEL leave before the socket
+  // closes). A hidden or backgrounded tab keeps its call: only the page-unload events act.
+  useEffect(() => {
+    // The adapter reads phoneRef when the event fires, not when the effect runs; nulling the
+    // ref makes the second of the two events (both fire for one navigation) a no-op. The
+    // returned uninstaller is the effect's cleanup, so the listeners go when the hook does.
+    return bindPageUnload(window, {
+      disconnect: (reason: string) => {
+        phoneRef.current?.disconnect(reason);
+        phoneRef.current = null;
+      },
+    });
   }, []);
 
   const canConnect =

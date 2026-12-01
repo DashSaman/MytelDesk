@@ -194,3 +194,56 @@ test('the Persian texts keep their ZWNJ',()=>{
  assert.ok(fa.autoDisabled.includes('\u200C')&&fa.shadow.includes('\u200C'));
  assert.ok(fa.unknown.includes('می\u200Cکند'));
 });
+
+// ── Page unload: hang up when the page goes away (WEBRTC-08) ───────────────
+const unload=later(()=>load('src/lib/pageUnload.ts'));
+/** An EventTarget stand-in that records listeners per event type and can dispatch them. */
+function fakeTarget(){
+ const listeners=new Map(),removed=[];
+ const target={
+  addEventListener(type,listener){ if(!listeners.has(type))listeners.set(type,new Set()); listeners.get(type).add(listener); },
+  removeEventListener(type,listener){ removed.push([type,listener]); listeners.get(type)?.delete(listener); },
+  dispatch(type){ for(const listener of [...(listeners.get(type)??[])]) listener({type}); },
+ };
+ return {target,types:()=>[...listeners.keys()].sort(),removed};
+}
+test('bindPageUnload listens to pagehide and beforeunload only, and each tears the phone down',()=>{
+ const {target,types}=fakeTarget(),calls=[];
+ const uninstall=unload().bindPageUnload(target,{disconnect:r=>calls.push(r)});
+ assert.deepEqual(plain(unload().PAGE_UNLOAD_EVENTS),['pagehide','beforeunload']);
+ assert.equal(unload().PAGE_UNLOAD_REASON,'page-unload');
+ assert.deepEqual(types(),['beforeunload','pagehide']);
+ assert.equal(typeof uninstall,'function');
+ target.dispatch('pagehide');target.dispatch('beforeunload');
+ assert.deepEqual(calls,['page-unload','page-unload']);
+});
+test('a hidden, blurred or frozen page never tears the call down',()=>{
+ const {target}=fakeTarget(),calls=[];
+ unload().bindPageUnload(target,{disconnect:r=>calls.push(r)});
+ assert.ok(!unload().PAGE_UNLOAD_EVENTS.includes('visibilitychange'));
+ for(const type of ['visibilitychange','blur','freeze'])target.dispatch(type);
+ assert.deepEqual(calls,[]);
+});
+test('the listener acts on the phone that exists when the event fires',()=>{
+ const {target}=fakeTarget(),calls=[];
+ let phone=null;
+ unload().bindPageUnload(target,{disconnect:r=>phone?.disconnect(r)});
+ target.dispatch('pagehide');
+ assert.deepEqual(calls,[],'no phone, nothing to tear down');
+ phone={disconnect:r=>calls.push(r)};
+ target.dispatch('pagehide');
+ assert.deepEqual(calls,['page-unload']);
+});
+test('the uninstaller removes both listeners and later events do nothing',()=>{
+ const {target,removed}=fakeTarget(),calls=[];
+ unload().bindPageUnload(target,{disconnect:r=>calls.push(r)})();
+ assert.deepEqual(removed.map(([type])=>type).sort(),['beforeunload','pagehide']);
+ for(const type of ['pagehide','beforeunload'])target.dispatch(type);
+ assert.deepEqual(calls,[]);
+});
+test('the hook owns the unload teardown and App.tsx no longer registers its own page-hide listener',()=>{
+ const hook=source('src/hooks/useWebPhone.ts'),app=source('src/App.tsx');
+ assert.ok(hook.includes('bindPageUnload(window'),'the hook binds the page-unload teardown');
+ assert.equal(occurrences(hook,'visibilitychange'),0,'a hidden tab never tears the call down');
+ assert.equal(occurrences(app,"addEventListener('pagehide'"),0,'App.tsx has no page-hide listener of its own');
+});

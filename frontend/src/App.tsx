@@ -138,10 +138,9 @@ function App({ onLogout }: AppProps) {
   const { connect, disconnect, canConnect, isConnected, configLoading, incomingCall, hasActiveCall } = webPhone;
   const disconnectRef = useRef(disconnect);
   disconnectRef.current = disconnect;
-  // Tracks whether a call is ringing/active so the page-lifecycle teardown below
-  // never unregisters SIP mid-call. On mobile, pagehide/freeze can fire while the
-  // tab still looks foregrounded (notification overlay, screen-state change, memory
-  // pressure); without this guard that kills a ringing incoming call.
+  // Tracks whether a call is ringing/active so the service-worker message handlers below
+  // never re-register SIP mid-call (a forced connect would tear the call down). The
+  // page-unload teardown is owned by useWebPhone (WEBRTC-08).
   const hasCallRef = useRef(false);
   hasCallRef.current = !!incomingCall || hasActiveCall;
 
@@ -448,23 +447,6 @@ function App({ onLogout }: AppProps) {
     if (!canConnect || isConnected || configLoading) return;
     connect();
   }, [canConnect, isConnected, configLoading, connect]);
-
-  // Disconnect SIP on tab close
-  useEffect(() => {
-    const onUnload = () => {
-      // Don't tear down (and unregister) while a call is ringing/active — on mobile
-      // pagehide fires spuriously and would drop the call. A real tab close lets the
-      // WS die and the registration lapse on its own.
-      if (hasCallRef.current) return;
-      disconnectRef.current('pagehide/beforeunload');
-    };
-    window.addEventListener('beforeunload', onUnload);
-    window.addEventListener('pagehide', onUnload);
-    return () => {
-      window.removeEventListener('beforeunload', onUnload);
-      window.removeEventListener('pagehide', onUnload);
-    };
-  }, []);
 
   // Show browser notification when incoming call (the floating dialer auto-opens itself).
   useEffect(() => {
