@@ -38,4 +38,4 @@ jobs:
         working-directory: frontend
       - run: npm audit --omit=dev
         working-directory: frontend
-      - run: node --test scripts/test-web-transport.cjs scripts/test-web-worker.cjs
+      - run: node --test scripts/test-web-transport.cjs scripts/test-web-worker.cjs scripts/test-web-webrtc-config.cjs

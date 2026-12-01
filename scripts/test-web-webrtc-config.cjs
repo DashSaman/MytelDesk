@@ -1,0 +1,134 @@
+/* WebRTC readiness and ICE configuration for the browser phone. The real TypeScript
+   modules are bundled in memory with esbuild and evaluated in a bare vm context that has
+   no window, document or console, so a module that touches the DOM fails at load.
+   Later groups read the sources as text to guard the wiring between them. */
+'use strict';
+const test=require('node:test'),assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
+const {createRequire}=require('node:module');
+const frontend=path.resolve(__dirname,'../frontend');
+const esbuild=createRequire(path.join(frontend,'package.json'))('esbuild');
+
+/** Bundle one frontend module and evaluate it in a bare context. */
+function load(entry){
+ const bundle=esbuild.buildSync({entryPoints:[path.join(frontend,entry)],bundle:true,write:false,format:'cjs',platform:'browser'}).outputFiles[0].text;
+ const module={exports:{}};
+ vm.runInNewContext(bundle,{module,exports:module.exports},{filename:entry});
+ return module.exports;
+}
+/** Loads on first use and caches, so each test fails on its own when a module is missing. */
+function later(loader){let value;return ()=>(value??=loader());}
+const webrtc=later(()=>load('src/lib/webrtcConfig.ts'));
+const source=entry=>fs.readFileSync(path.join(frontend,entry),'utf8');
+/** Objects created inside the vm realm carry that realm's Object.prototype, which strict
+    deepEqual rejects; a JSON round trip compares values only. */
+const plain=value=>JSON.parse(JSON.stringify(value));
+const occurrences=(text,needle)=>text.split(needle).length-1;
+const norm=data=>plain(webrtc().normalizeWebRtcConfig(data));
+
+// ── normalizeWebRtcConfig: API response -> internal config ─────────────────
+test('older server, three fields only, reads as ready with no notice and no ICE servers',()=>{
+ const c=norm({server:'wss://pbx.example/ws',extension:'201',extension_secret:'s'});
+ assert.equal(c.webrtcReady,true);assert.equal(c.provisioning,'unknown');assert.equal(c.notice,null);
+ assert.deepEqual(c.iceServers,[]);
+ assert.equal(c.server,'wss://pbx.example/ws');assert.equal(c.extension,'201');assert.equal(c.extension_secret,'s');
+});
+test('null credentials stay null and a non-string server becomes an empty string',()=>{
+ const c=norm({server:42,extension:null,extension_secret:null});
+ assert.equal(c.server,'');assert.equal(c.extension,null);assert.equal(c.extension_secret,null);
+});
+test('a non-object input reads as an empty object',()=>{
+ for(const data of [null,undefined,'x',7])assert.equal(norm(data).webrtcReady,true);
+});
+test('not ready with a shared-extension notice keeps the notice and its administrator text',()=>{
+ const c=norm({server:'wss://pbx.example/ws',extension:'201',extension_secret:'s',webrtc_ready:false,provisioning:'blocked',
+  notice:{code:'webrtc.sharedExtension',message:'Shared.',detail:null}});
+ assert.equal(c.webrtcReady,false);assert.equal(c.provisioning,'blocked');
+ assert.equal(c.notice.code,'webrtc.sharedExtension');assert.equal(c.notice.adminText,'Shared.');
+});
+test('webrtc_ready is true when absent or not a boolean (an older server sends nothing)',()=>{
+ for(const data of [{},{webrtc_ready:true},{webrtc_ready:'false'},{webrtc_ready:0}])assert.equal(norm(data).webrtcReady,true);
+ assert.equal(norm({webrtc_ready:false}).webrtcReady,false);
+});
+test('the eight documented provisioning literals pass through; anything else is unknown',()=>{
+ for(const value of ['none','ready','provisioned','pending_apply','blocked','failed','disabled','unknown'])
+  assert.equal(norm({provisioning:value}).provisioning,value);
+ assert.equal(norm({provisioning:'nonsense'}).provisioning,'unknown');
+ assert.equal(norm({}).provisioning,'unknown');
+});
+test('an undocumented provisioning value never overrides an explicit webrtc_ready',()=>{
+ const sidecar=norm({server:'wss://pbx.example/ws',extension:'201',extension_secret:'s',webrtc_ready:true,provisioning:'sidecar'});
+ assert.equal(sidecar.webrtcReady,true);assert.equal(sidecar.provisioning,'unknown');assert.equal(sidecar.notice,null);
+ assert.equal(norm({extension:'201',webrtc_ready:false,provisioning:'sidecar'}).webrtcReady,false);
+});
+test('a notice with a detail joins message and detail for display',()=>{
+ const c=norm({webrtc_ready:false,notice:{code:'webrtc.provisionFailed',message:'Write failed.',detail:'denied'}});
+ assert.equal(c.notice.detail,'denied');assert.equal(c.notice.adminText,'Write failed. — denied');
+ assert.equal(norm({notice:{code:'webrtc.provisionFailed',message:'Write failed.',detail:'  '}}).notice.adminText,'Write failed.');
+});
+test('a notice without a code is dropped',()=>{
+ assert.equal(norm({webrtc_ready:false,notice:{message:'x'}}).notice,null);
+ assert.equal(norm({webrtc_ready:false,notice:'webrtc.unknown'}).notice,null);
+});
+test('not ready without a notice and with an extension gets a synthesized unknown notice',()=>{
+ const c=norm({extension:'201',webrtc_ready:false});
+ assert.equal(c.notice.code,'webrtc.unknown');assert.equal(c.notice.adminText,'');
+ assert.equal(norm({extension:'201',webrtc_ready:false,notice:{message:'x'}}).notice.code,'webrtc.unknown');
+});
+test('not ready without a notice and without an extension keeps no notice (the credentials hint explains it)',()=>{
+ assert.equal(norm({extension:null,webrtc_ready:false}).notice,null);
+ assert.equal(norm({webrtc_ready:false}).notice,null);
+});
+test('ice_servers keeps only stun/turn entries and only non-empty username and credential',()=>{
+ const c=norm({ice_servers:[
+  {urls:'stun:stun.example:3478',username:null,credential:null},
+  {urls:'turn:turn.example:3478?transport=tcp',username:'u',credential:'p'},
+  {urls:'https://bad.example'},
+  {username:'u'},
+  {urls:''},
+ ]});
+ assert.deepEqual(c.iceServers,[{urls:'stun:stun.example:3478'},{urls:'turn:turn.example:3478?transport=tcp',username:'u',credential:'p'}]);
+});
+test('ice_servers trims, ignores scheme case and keeps only valid URLs of an array',()=>{
+ assert.deepEqual(norm({ice_servers:[{urls:'  TURN:turn.example:3478  ',username:'  ',credential:''},{urls:['https://bad.example','stun:a.example:3478','turns:b.example:5349']},{urls:['https://bad.example']},{urls:3478},null]}).iceServers,
+  [{urls:'turn:turn.example:3478'},{urls:['stun:a.example:3478','turns:b.example:5349']}]);
+});
+test('a missing or non-array ice_servers gives an empty list',()=>{
+ assert.deepEqual(norm({}).iceServers,[]);assert.deepEqual(norm({ice_servers:'stun:x'}).iceServers,[]);
+});
+
+// ── peerConnectionConfig: ICE servers -> RTCConfiguration ─────────────────
+test('peerConnectionConfig copies the given ICE servers and pools one candidate',()=>{
+ assert.deepEqual(plain(webrtc().peerConnectionConfig([{urls:'stun:s.example:3478'},{urls:'turn:t.example',username:'u',credential:'p'}])),
+  {iceServers:[{urls:'stun:s.example:3478'},{urls:'turn:t.example',username:'u',credential:'p'}],iceCandidatePoolSize:1});
+});
+test('peerConnectionConfig falls back to the three public Google STUN servers only when none are given',()=>{
+ const fallback=plain(webrtc().PUBLIC_STUN_FALLBACK);
+ assert.deepEqual(fallback.map(s=>s.urls),['stun:stun.l.google.com:19302','stun:stun1.l.google.com:19302','stun:stun2.l.google.com:19302']);
+ assert.ok(fallback.every(s=>Object.keys(s).length===1));
+ for(const given of [[],undefined,[{}],[{urls:''}]])
+  assert.deepEqual(plain(webrtc().peerConnectionConfig(given)),{iceServers:fallback,iceCandidatePoolSize:1});
+});
+test('two peerConnectionConfig calls return independent objects',()=>{
+ const a=webrtc().peerConnectionConfig(),b=webrtc().peerConnectionConfig();
+ a.iceServers.length=0;
+ assert.equal(plain(b.iceServers).length,3);
+});
+
+// ── noticeTextKey: server code -> i18n key ────────────────────────────────
+test('noticeTextKey maps the six documented codes and nothing else',()=>{
+ const expected={sharedExtension:'softphone.webrtc.sharedExtension',unknown:'softphone.webrtc.unknown',autoDisabled:'softphone.webrtc.autoDisabled',
+  shadow:'softphone.webrtc.shadow',provisionFailed:'softphone.webrtc.provisionFailed',pendingApply:'softphone.webrtc.pendingApply'};
+ for(const [code,key] of Object.entries(expected))assert.equal(webrtc().noticeTextKey('webrtc.'+code),key);
+ for(const code of ['webrtc.somethingNew','','constructor','__proto__','sharedExtension'])assert.equal(webrtc().noticeTextKey(code),null);
+});
+
+// ── display_extension: a sidecar identity is never what the user sees ─────
+test('display_extension is carried through and falls back to the SIP identity',()=>{
+ const sidecar=norm({server:'wss://pbx.example/ws',extension:'2w',extension_secret:'s',webrtc_ready:true,provisioning:'sidecar',display_extension:'2'});
+ assert.equal(sidecar.extension,'2w');assert.equal(sidecar.displayExtension,'2');assert.equal(sidecar.webrtcReady,true);
+ assert.equal(norm({server:'wss://pbx.example/ws',extension:'201',extension_secret:'s'}).displayExtension,'201');
+ assert.equal(norm({extension:'201',display_extension:'  '}).displayExtension,'201');
+ assert.equal(norm({extension:null,display_extension:'2'}).displayExtension,'2');
+ assert.equal(norm({}).displayExtension,null);
+});

@@ -10,6 +10,7 @@
     "lint": "eslint src",
     "lint:errors": "eslint src --quiet",
     "lint:css": "stylelint \"src/styles/*.css\"",
+    "test:web": "node --test ../scripts/test-web-transport.cjs ../scripts/test-web-worker.cjs ../scripts/test-web-webrtc-config.cjs",
     "audit:standards": "bash ../scripts/audit-standards.sh",
     "verify": "tsc --noEmit && npm run lint:errors && npm run lint:css && npm run audit:standards"
   },
