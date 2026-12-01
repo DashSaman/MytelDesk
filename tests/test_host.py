@@ -58,7 +58,8 @@ class ConfigTests(unittest.TestCase):
 
 class PlatformTests(unittest.TestCase):
     def test_authorized_version_matrix_without_private_host_details(self):
-        for os_version, ast_version in (("8.10", "20.12.0"), ("8.8", "18.19.0"), ("8.8", "16.30.1"), ("9.4", "20.7.0")):
+        for os_version, ast_version in (("8.10", "20.12.0"), ("8.8", "18.19.0"), ("8.8", "16.30.1"), ("9.4", "20.7.0"),
+                                        ("8.10", "22.1.0"), ("9.4", "22.1.0")):
             with self.subTest(os_version=os_version, ast_version=ast_version):
                 actual = host.detect_platform('ID=rocky\nVERSION_ID=' + os_version, "Asterisk " + ast_version)
                 self.assertEqual(actual, {"os": "rocky", "os_major": int(os_version[0]), "os_version": os_version,
@@ -76,9 +77,29 @@ class PlatformTests(unittest.TestCase):
                 host.detect_platform(text, "Asterisk 20.12.0")
 
     def test_wrong_or_unknown_asterisk_version_is_rejected(self):
-        for version in ("Asterisk 22.0.0", "Asterisk 13.38.0", "not installed", "Asterisk GIT-unknown", "20.12.0"):
+        # 21 and 23 are the majors around the newest accepted one; 22 has its own test below.
+        for version in ("Asterisk 21.6.0", "Asterisk 23.0.0", "Asterisk 13.38.0", "not installed", "Asterisk GIT-unknown", "20.12.0"):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 host.detect_platform(ROCKY_8, version)
+
+    def test_rejected_asterisk_major_names_the_accepted_versions(self):
+        # The operator reads this line to learn which versions the installer takes: it must name 22 too.
+        for reported in ("Asterisk 21.6.0", "Asterisk 23.0.0"):
+            with self.subTest(reported=reported), self.assertRaisesRegex(ValueError, "A recognized Asterisk 16, 18, 20 or 22 version is required"):
+                host.detect_platform(ROCKY_8, reported)
+
+    def test_asterisk_22_is_accepted_with_the_same_major_as_its_version(self):
+        rocky_9 = 'ID=rocky\nVERSION_ID=9.4\n'
+        for os_text, os_major, os_version in ((ROCKY_8, 8, "8.10"), (rocky_9, 9, "9.4")):
+            for reported, version in (("22.1.0", "22.1.0"), ("22.12.3", "22.12.3"), ("certified/22.2.0", "22.2.0")):
+                with self.subTest(os_major=os_major, reported=reported):
+                    result = host.detect_platform(os_text, "Asterisk " + reported + "\n")
+                    self.assertEqual(result["asterisk_major"], 22)
+                    self.assertEqual(result["asterisk_version"], version)
+                    self.assertEqual(result["os_major"], os_major)
+                    # Parsed exactly like 20: the same keys, the certified/ prefix dropped, nothing else added.
+                    self.assertEqual(result, {"os": "rocky", "os_major": os_major, "os_version": os_version,
+                                              "asterisk_major": 22, "asterisk_version": version, "arch": "x86_64"})
 
     def test_unsupported_architecture_is_rejected(self):
         with self.assertRaises(ValueError):

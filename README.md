@@ -33,7 +33,7 @@ cat /etc/myteldesk/initial-admin.txt
 | مورد | پیش‌نیاز نصاب |
 |---|---|
 | سیستم‌عامل | Rocky Linux 8 یا 9، معماری `x86_64` |
-| مرکز تلفن | Issabel نصب‌شده با Asterisk 16، 18 یا 20 |
+| مرکز تلفن | Issabel نصب‌شده با Asterisk 16، 18، 20 یا 22 |
 | سرویس‌ها | `asterisk`، `mariadb` و `httpd` فعال |
 | Apache | ماژول‌های `proxy`، `proxy_http` و `proxy_wstunnel` |
 | دسترسی | root، دسترسی محلی به MariaDB از تنظیمات Issabel و AMI فعال |
@@ -49,7 +49,7 @@ Asterisk 16 از **۹ اکتبر ۲۰۲۳** و Asterisk 18 از **۲۰ اکتب�
 - نسخه‌های برنامه در `/opt/myteldesk/releases/` و Node.js 24 اختصاصی در `/opt/myteldesk/runtime/` قرار می‌گیرند؛ نسخهٔ فعال از `/opt/myteldesk/current` مشخص است.
 - سرویس `myteldesk` با کاربر `asterisk` اجرا می‌شود. backend روی `127.0.0.1:8765` گوش می‌دهد و Apache موجود، مسیر `/MytellDesk/` را به آن متصل می‌کند.
 - محصول از HTTPS و گواهی فعلی Issabel استفاده می‌کند. دامنه و گواهی معتبر را روی همان Apache آماده کنید؛ تعیین `--public-url` گواهی صادر نمی‌کند.
-- دیتابیس و کاربر MariaDB با نام `myteldesk` و حساب AMI جداگانه ایجاد می‌شوند. حساب دیتابیس برای عملیات محصول به تنظیمات `asterisk` دسترسی خواندن/نوشتن و به `asteriskcdrdb` دسترسی خواندن دارد. حساب AMI به اتصال محلی محدود است.
+- دیتابیس و کاربر MariaDB با نام `myteldesk` و حساب AMI جداگانه ایجاد می‌شوند. حساب دیتابیس برای عملیات محصول به تنظیمات `asterisk` دسترسی خواندن/نوشتن و به `asteriskcdrdb` دسترسی خواندن دارد. حساب AMI به اتصال محلی محدود است. نصاب این دسترسی‌ها را بلافاصله با همان حساب دیتابیس بررسی می‌کند و اگر برقرار نباشند، نصب با خطا متوقف می‌شود؛ نصبی که حساب دیتابیسش نمی‌تواند تنظیمات `asterisk` را بنویسد هرگز موفق گزارش نمی‌شود.
 - تنظیمات و اسرار در `/etc/myteldesk/` و دادهٔ قابل‌نوشتن برنامه در `/var/lib/myteldesk/` نگهداری می‌شوند. هش اولیهٔ مدیر فقط پس از ایجاد موفق حساب در جدول خالی کاربران مصرف می‌شود.
 - نصب شامل `manager reload`، بارگذاری مجدد Apache و شروع یا راه‌اندازی مجدد سرویس MytellDesk است. نصاب Asterisk را restart نمی‌کند و ترانک‌ها را بازنویسی نمی‌کند.
 
@@ -63,12 +63,47 @@ Asterisk 16 از **۹ اکتبر ۲۰۲۳** و Asterisk 18 از **۲۰ اکتب�
 
 | فرمان با root | نتیجه |
 |---|---|
-| `myteldesk doctor` | بررسی سرویس، سلامت backend، اتصال AMI، جداول برنامه، مدیر فعال، مسیر HTTPS و اجرای واقعی مدل VAD |
+| `myteldesk doctor` | بررسی سرویس، سلامت backend، اتصال AMI، جداول برنامه، مدیر فعال، مسیر HTTPS، اجرای واقعی مدل VAD، مسیر WebSocket تلفن مرورگری، گواهی DTLS و دسترسی نوشتن حساب دیتابیس |
 | `myteldesk rollback` | بازگشت کد و پیکربندی آخرین ارتقا، در صورت وجود نسخهٔ قبلی؛ دادهٔ دیتابیس حفظ می‌شود |
 | `myteldesk uninstall` | توقف سرویس و برداشتن اتصال‌های تحت مدیریت نصاب؛ دیتابیس، حساب‌ها، داده، اطلاعات ورود و پشتیبان‌ها باقی می‌مانند |
 | `journalctl -u myteldesk -n 100 --no-pager` | مشاهدهٔ لاگ اخیر سرویس |
 
 بازگردانی داده یا شمای دیتابیس، در صورت نیاز، فرایندی جداگانه با بررسی پشتیبان SQL است. اگر فایل‌های تحت مدیریت نصاب از خارج ویرایش شده باشند، بازگشت یا حذف خودکار متوقف می‌شود تا تغییرات جدید بازنویسی نشوند.
+
+### خروجی `myteldesk doctor`
+
+دستور `myteldesk doctor` هر بررسی را در یک خط چاپ می‌کند: `OK:` برای بررسی موفق، `WARN:` برای مسئله‌ای که doctor را متوقف نمی‌کند و `FAIL:` همراه با دلیل شکست همان بررسی. همهٔ بررسی‌ها اجرا می‌شوند و اگر حتی یک `FAIL:` چاپ شود، فرمان در پایان با کد خروج ۱ تمام می‌شود. نمونهٔ یک اجرای سالم:
+
+```text
+OK: service
+OK: health
+OK: database
+OK: schema
+OK: httpd
+OK: proxy
+OK: vad
+OK: recording
+OK: webrtc_http
+OK: webrtc_transport
+OK: sip_ws_upgrade
+OK: dtls_certificate
+OK: pjsip_custom_writable
+OK: ami_pjsip_reload
+OK: db_grants
+OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate, PJSIP sidecar access and database grants. https://pbx.example.com/MytellDesk/
+```
+
+هفت بررسی آخر مسیر تلفن مرورگری را اثبات می‌کنند:
+
+- بررسی `webrtc_http`: سرور HTTP ماژول Asterisk فعال است و روی همان پورتی گوش می‌دهد که پروکسی به آن وصل می‌شود (`127.0.0.1:8088`).
+- بررسی `webrtc_transport`: یک ترنسپورت PJSIP از نوع `ws` یا `wss` وجود دارد؛ ابتدا `/etc/asterisk/pjsip_transport_additional.conf` خوانده می‌شود و در صورت نبود ترنسپورت WebSocket در آن، فهرست زندهٔ Asterisk (`pjsip show transports`).
+- بررسی `sip_ws_upgrade`: درخواست ارتقای WebSocket برای `/MytellDesk/sip-ws` از میان Apache با پاسخ `101` برمی‌گردد؛ یعنی همان مسیری که مرورگر برای ثبت‌نام استفاده می‌کند.
+- بررسی `dtls_certificate`: گواهی DTLS داخلی‌های کاربران فعال میز کار برای کاربر `asterisk` خواندنی است. اگر هیچ داخلی گواهی مشخص نکرده باشد، گواهی پیش‌فرض `/etc/asterisk/keys/asterisk.pem` بررسی می‌شود و یک `WARN:` چاپ می‌شود.
+- بررسی `pjsip_custom_writable`: فایل `/etc/asterisk/pjsip_custom.conf` وجود دارد، `/etc/asterisk/pjsip.conf` آن را با `#include pjsip_custom.conf` بارگیری می‌کند و کاربر `asterisk` می‌تواند در آن بنویسد. میز کار endpointهای جانبی مرورگر را در همین فایل می‌نویسد.
+- بررسی `ami_pjsip_reload`: حساب AMI میز کار (`AMI_USERNAME` در فایل محیط) دسترسی نوشتن کلاس `command` را دارد؛ میز کار با آن پس از نوشتن endpointهای جانبی، PJSIP را بارگذاری مجدد می‌کند. این بررسی فقط دسترسی را می‌خواند و خودش چیزی را بارگذاری مجدد نمی‌کند.
+- بررسی `db_grants`: حساب دیتابیس میز کار روی شمای `asterisk` دسترسی `SELECT`، `INSERT`، `UPDATE` و `DELETE` دارد؛ بدون این دسترسی، میز کار نمی‌تواند داخلی را برای WebRTC آماده کند و نصب یا ارتقا روی همان سرور هم متوقف می‌شود.
+
+مسیر کامل گزارش هر بررسی در خط `FAIL:` آمده است. خط `WARN:` به‌خودی‌خود شکست نیست، اما موضوع آن را قبل از استفاده از تلفن مرورگری بررسی کنید.
 
 **نصب قدیمی OpDesk/MyTel:** وجود `/opt/opdesk`، `/opt/OpDesk` یا تنظیمات هم‌نام بدون سابقهٔ مالکیت این نصاب، نصب خودکار را متوقف می‌کند. مهاجرت چنین استقراری نیازمند بررسی جداگانهٔ کاربران، داده، تنظیمات و مسیرهای موجود است. برای عبور از بررسی اولیه، نصب قدیمی یا فایل مالکیت آن را حذف نکنید.
 
@@ -76,7 +111,7 @@ Asterisk 16 از **۹ اکتبر ۲۰۲۳** و Asterisk 18 از **۲۰ اکتب�
 
 WebRTC به داخلی و اطلاعات SIP معتبر، ماژول‌های مناسب Asterisk، TLS مورد اعتماد مرورگر، DTLS/ICE و مسیر صحیح رسانه از میان NAT نیاز دارد. مسیر WebSocket تلفنی محصول `/MytellDesk/sip-ws` است و به WebSocket محلی Asterisk متصل می‌شود. نصاب، ترانک یا اطلاعات داخلی‌های شما را به‌طور خودکار پیکربندی نمی‌کند. [راهنمای رسمی WebRTC در Asterisk](https://docs.asterisk.org/Configuration/WebRTC/Configuring-Asterisk-for-WebRTC-Clients/)
 
-موفقیت `doctor` آمادگی سرویس، اتصال AMI و اجرای واقعی مدل VAD را نشان می‌دهد. تماس مرورگری ورودی/خروجی، صدای دوطرفه، نگه‌داشتن، میکروفن و انتقال روی Asterisk 16، 18 و 20 آزمایش شده‌اند؛ جزئیات محیط و شواهد هر نسخه در صفحهٔ انتشار درج می‌شود. شبکهٔ NAT، داخلی‌ها و مسیر رسانهٔ هر مرکز تلفن باید مطابق محیط همان مرکز تنظیم شوند.
+موفقیت `doctor` آمادگی سرویس، اتصال AMI، اجرای واقعی مدل VAD و مسیر WebSocket تلفن مرورگری را نشان می‌دهد؛ فهرست بررسی‌ها در بخش «خروجی doctor» آمده است. تماس مرورگری ورودی/خروجی، صدای دوطرفه، نگه‌داشتن، میکروفن و انتقال روی Asterisk 16، 18 و 20 آزمایش شده‌اند؛ جزئیات محیط و شواهد هر نسخه در صفحهٔ انتشار درج می‌شود. شبکهٔ NAT، داخلی‌ها و مسیر رسانهٔ هر مرکز تلفن باید مطابق محیط همان مرکز تنظیم شوند.
 
 تحلیل سکوت/گفتار **VAD به‌صورت خودکار نصب و بررسی می‌شود**: Python 3.11 مستقل، وابستگی‌های قفل‌شده و مدل Silero با هش مشخص. مدل همراه انتشار است و اجرای آن از CPU استفاده می‌کند. نصاب بسته‌های Python را با یک فرمان محدود از BaseOS/AppStream رسمی Rocky نصب می‌کند و Python اصلی ایزابل را حفظ می‌کند. مراحل شکست‌خورده قابل تکرارند و محیط قبلی در صورت شکست فعال‌سازی حفظ می‌شود.
 
@@ -105,9 +140,11 @@ node --test scripts/test-web-transport.cjs scripts/test-web-worker.cjs scripts/t
 
 ## English quick reference
 
-MytellDesk is the Persian/RTL MyTel operator workspace, distributed independently for an existing Issabel PBX. Run the one-line installer above **as root on the PBX**. It accepts Rocky Linux 8/9 x86_64 with Asterisk 16/18/20, installs a private Node.js 24 runtime, reuses Issabel's Apache/TLS endpoint, and serves `/MytellDesk/`.
+MytellDesk is the Persian/RTL MyTel operator workspace, distributed independently for an existing Issabel PBX. Run the one-line installer above **as root on the PBX**. It accepts Rocky Linux 8/9 x86_64 with Asterisk 16/18/20/22, installs a private Node.js 24 runtime, reuses Issabel's Apache/TLS endpoint, and serves `/MytellDesk/`.
 
 Read `/etc/myteldesk/initial-admin.txt` as root, then choose **Desk account** on the sign-in screen. The generated local administrator password is unique; existing users are not reset on restart or update. Re-run the installer to update. Use `myteldesk doctor`, `myteldesk rollback` or `myteldesk uninstall` for maintenance; uninstall retains data and credentials.
+
+`myteldesk doctor` prints one line per check: `OK:` for a passing check, `WARN:` for a problem that does not stop it and `FAIL: <check> — <reason>` for a failed one. Every check runs, and the command exits non-zero when one fails. Besides service, health, AMI, application schema, HTTPS proxy and CPU VAD it proves the browser-phone path: Asterisk's HTTP server on the WebSocket port, a `ws`/`wss` PJSIP transport, the `101` WebSocket upgrade of `/MytellDesk/sip-ws` through Apache, a DTLS certificate readable by the `asterisk` user, that `/etc/asterisk/pjsip_custom.conf` exists, is included by `/etc/asterisk/pjsip.conf` and is writable by the `asterisk` user (the Desk writes browser sidecar endpoints there), that the Desk AMI account has the `command` write class (read from `manager show user`, nothing is reloaded), and write access of the Desk database account to `asterisk` settings. An install stops with a failure while those grants do not hold.
 
 Existing legacy OpDesk deployments require a separately reviewed migration. The installer reloads AMI configuration and Apache and restarts its own service; it does not restart Asterisk. See each release's notes for the actual tested host and feature scope. Live WebRTC calls and two-way audio require separate validation. CPU VAD is provisioned and inference-tested automatically in an isolated Python 3.11 environment with hash-locked dependencies and the bundled verified Silero model. Existing recording/retention policies and Issabel’s system Python are preserved.
 

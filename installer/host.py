@@ -65,8 +65,8 @@ def detect_platform(os_release_text, asterisk_version_output, architecture="x86_
         raise ValueError("Only x86_64 is supported by this runtime bundle")
     match = re.search(r"^\s*Asterisk\s+(?:certified/)?([0-9]+\.[0-9]+(?:\.[0-9]+)*(?:[-+][A-Za-z0-9._-]+)?)(?:\s|$)",
                       asterisk_version_output, re.M)
-    if not match or int(match.group(1).split(".")[0]) not in (16, 18, 20):
-        raise ValueError("A recognized Asterisk 16, 18 or 20 version is required")
+    if not match or int(match.group(1).split(".")[0]) not in (16, 18, 20, 22):
+        raise ValueError("A recognized Asterisk 16, 18, 20 or 22 version is required")
     return {"os": "rocky", "os_major": major, "os_version": version,
             "asterisk_major": int(match.group(1).split(".")[0]),
             "asterisk_version": match.group(1), "arch": architecture}
