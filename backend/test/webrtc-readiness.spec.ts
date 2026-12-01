@@ -22,9 +22,12 @@ jest.mock('../src/db/db-manager', () => ({
   writeExtensionWebrtc: jest.fn(),
   setUsersWebrtcFlag: jest.fn(),
   insertAuditLog: jest.fn(),
+  getExtensionDialContext: jest.fn(),
+  getExtensionsWithWebrtcFromUsers: jest.fn(),
+  ISSABEL_DTLS_CERTIFICATE: '/etc/asterisk/keys/asterisk.pem',
 }));
 jest.mock('../src/services/dialplan', () => ({ reloadAsteriskSipDetail: jest.fn() }));
-jest.mock('../src/services/sip-push', () => ({ liveEndpointDetail: jest.fn(), endpointContacts: jest.fn() }));
+jest.mock('../src/services/sip-push', () => ({ liveEndpointDetail: jest.fn(), endpointContacts: jest.fn(), amiAction: jest.fn() }));
 // core/audit, which the service loads for its audit row, imports principalOf.
 jest.mock('../src/core/security', () => ({ principalOf: () => null }));
 jest.mock('../src/core/py', () => ({ ...jest.requireActual('../src/core/py'), monotonic: () => now }));
@@ -32,7 +35,7 @@ jest.mock('../src/core/py', () => ({ ...jest.requireActual('../src/core/py'), mo
 import { getLogger, setLogLevel } from '../src/core/logger';
 import * as dbm from '../src/db/db-manager';
 import { reloadAsteriskSipDetail } from '../src/services/dialplan';
-import { endpointContacts, liveEndpointDetail } from '../src/services/sip-push';
+import { amiAction, endpointContacts, liveEndpointDetail } from '../src/services/sip-push';
 import * as readiness from '../src/services/webrtc-readiness';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
@@ -41,7 +44,35 @@ const PEM = '/etc/asterisk/keys/asterisk.pem';
 /** The verified WebSocket contact of a SIP.js browser. */
 const WS_URI = 'sip:jesd58h7@127.0.0.1:39480;transport=ws;x-ast-orig-host=6as8g8oscmdr.invalid:0';
 const PN_URI = 'sip:100@10.0.0.9:5060;transport=tcp;pn-provider=fcm;pn-prid=tok%3A1;pn-param=proj';
+const DESK_URI = 'sip:100@10.0.0.9:5060;transport=udp';
 const DENIED = "UPDATE command denied to user 'opdesk'@'localhost' for table 'asterisk'.'sip'";
+
+// The astdb behind the AMI mock (the browser sidecar routes inbound calls through it): `${Family}/${Key}` -> Val.
+const astdb = new Map<string, string>();
+
+/** The AMI of Asterisk 20 for the four actions the sidecar uses. */
+function fakeAmi(name: string, params: Record<string, string>): { response: Record<string, string>; events: Array<Record<string, string>> } {
+  if (name === 'DBGet') {
+    const val = astdb.get(`${params.Family}/${params.Key}`);
+    if (val === undefined) return { response: { Response: 'Error', Message: 'Key not found' }, events: [] };
+    return {
+      response: { Response: 'Success', EventList: 'start', Message: 'Result will follow' },
+      events: [{ Event: 'DBGetResponse', Family: params.Family, Key: params.Key, Val: val }],
+    };
+  }
+  if (name === 'DBPut') {
+    astdb.set(`${params.Family}/${params.Key}`, params.Val);
+    return { response: { Response: 'Success', Message: 'Updated database successfully' }, events: [] };
+  }
+  if (name === 'DBDelTree') {
+    for (const key of [...astdb.keys()]) if (key.startsWith(`${params.Family}/${params.Key}`)) astdb.delete(key);
+    return { response: { Response: 'Success', Message: 'Key deleted' }, events: [] };
+  }
+  if (name === 'Command') {
+    return { response: { Response: 'Success', Message: 'Command output follows' }, events: [{ Event: 'CommandOutput', Output: params.Command }] };
+  }
+  return { response: { Response: 'Error', Message: 'Action not found' }, events: [] };
+}
 
 // The EndpointDetail of AMI PJSIPShowEndpoint, as Asterisk 20 on Issabel answers it.
 const LIVE_READY: Record<string, string> = {
@@ -90,6 +121,8 @@ const ENV_KEYS = ['OPDESK_SHADOW', 'WEBRTC_AUTO_PROVISION'];
 const savedEnv: Record<string, string | undefined> = {};
 let tmpDir = '';
 let certFile = '';
+/** The Desk's sidecar block: a file of the temp directory, never the real path. */
+let confPath = '';
 
 beforeAll(() => {
   setLogLevel('CRITICAL');
@@ -97,6 +130,8 @@ beforeAll(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opdesk-webrtc-readiness-'));
   certFile = path.join(tmpDir, 'asterisk.pem');
   fs.writeFileSync(certFile, 'not a real certificate: only that it is readable matters here\n');
+  confPath = path.join(tmpDir, 'pjsip_custom.conf');
+  process.env.OPDESK_PJSIP_CUSTOM_CONF = confPath;
 });
 
 afterAll(() => {
@@ -104,6 +139,7 @@ afterAll(() => {
     if (savedEnv[k] === undefined) delete process.env[k];
     else process.env[k] = savedEnv[k] as string;
   }
+  delete process.env.OPDESK_PJSIP_CUSTOM_CONF;
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -113,6 +149,12 @@ beforeEach(() => {
   now = 1000;
   for (const k of ENV_KEYS) delete process.env[k];
   for (const k of Object.keys(settings)) delete settings[k];
+  // No sidecar block and an empty astdb.
+  fs.rmSync(confPath, { force: true, recursive: true });
+  astdb.clear();
+  mocked(amiAction).mockImplementation(fakeAmi);
+  mocked(dbm.getExtensionDialContext).mockResolvedValue({ context: 'from-internal', mailboxes: `${EXT}@device` });
+  mocked(dbm.getExtensionsWithWebrtcFromUsers).mockResolvedValue([{ extension: EXT, name: 'Ann', webrtc: 'no' }]);
   // A plain live endpoint with no contacts: the starting point of every provisioning path.
   mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN });
   mocked(endpointContacts).mockResolvedValue([]);
@@ -366,7 +408,7 @@ describe('ensureExtensionWebrtc', () => {
 
   test('ready from live state answers source live and touches nothing', async () => {
     mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_READY, DtlsCertFile: certFile });
-    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'ready', notice: null, source: 'live' });
+    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'ready', notice: null, source: 'live', sidecar: null });
     expect(endpointContacts).not.toHaveBeenCalled();
     expect(dbm.getExtensionSipProfile).not.toHaveBeenCalled();
     noWrites();
@@ -376,7 +418,7 @@ describe('ensureExtensionWebrtc', () => {
   test('AMI unavailable: a ready database profile answers ready with source database', async () => {
     mocked(liveEndpointDetail).mockResolvedValue(null);
     mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_READY });
-    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'ready', notice: null, source: 'database' });
+    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'ready', notice: null, source: 'database', sidecar: null });
     noWrites();
   });
 
@@ -388,6 +430,7 @@ describe('ensureExtensionWebrtc', () => {
       provisioning: 'unknown',
       notice: expect.objectContaining({ code: 'webrtc.unknown' }),
       source: 'none',
+      sidecar: null,
     });
     noWrites();
   });
@@ -417,15 +460,28 @@ describe('ensureExtensionWebrtc', () => {
     noWrites();
   });
 
-  test('a desk phone or mobile app on the extension: pending_sidecar, nothing written', async () => {
-    mocked(endpointContacts).mockResolvedValue([contact('sip:100@10.0.0.9:5060;transport=udp', 'Yealink T42S 66.84.0.25')]);
-    expect(await ensure()).toEqual({
-      webrtc_ready: false,
-      provisioning: 'pending_sidecar',
-      notice: expect.objectContaining({ code: 'webrtc.sidecarPending' }),
-      source: 'live',
-    });
-    noWrites();
+  test('a desk phone or mobile app on the extension: the browser sidecar, and the endpoint itself is never written', async () => {
+    const sidecarLive = { ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile };
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext === '100w' ? sidecarLive : LIVE_PLAIN) }));
+    for (const uri of [DESK_URI, PN_URI, 'sip:100@10.0.0.9']) {
+      jest.clearAllMocks();
+      mocked(endpointContacts).mockResolvedValue([contact(uri)]);
+      const out = await ensure();
+      expect(out).toEqual({
+        webrtc_ready: true,
+        provisioning: 'sidecar',
+        notice: null,
+        source: 'live',
+        sidecar: { extension: '100w', secret: expect.stringMatching(/^[A-Za-z0-9]{24}$/) },
+      });
+      expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+      expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    }
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'sidecar');
+    // The live check read the sidecar, by the name the browser registers as.
+    expect(mocked(liveEndpointDetail).mock.calls.map((c) => c[0])).toEqual(['100', '100w']);
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('callerid=100 <Ann>\n');
+    expect(astdb.get('AMPUSER/100/device')).toBe('100&100w');
   });
 
   test('shadow mode: blocked, nothing written', async () => {
@@ -445,7 +501,7 @@ describe('ensureExtensionWebrtc', () => {
   test('a browser-only extension is provisioned: one write, the flag, one apply, and the live re-check says provisioned', async () => {
     appliedLive();
     mocked(endpointContacts).mockResolvedValue([contact(WS_URI, 'SIP.js/0.21.1')]);
-    expect(await ensure({ pbx: 'FreePBX' })).toEqual({ webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live' });
+    expect(await ensure({ pbx: 'FreePBX' })).toEqual({ webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live', sidecar: null });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'FreePBX', { fixCodecs: false });
     // The flag follows the successful write, before the apply is judged.
@@ -511,6 +567,7 @@ describe('ensureExtensionWebrtc', () => {
       provisioning: 'pending_apply',
       notice: expect.objectContaining({ code: 'webrtc.pendingApply' }),
       source: 'live',
+      sidecar: null,
     });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
     expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
@@ -613,7 +670,10 @@ describe('ensureExtensionWebrtc', () => {
     );
     const first = ensure();
     const second = ensure();
-    await new Promise((r) => setImmediate(r)); // both requests have reached the write
+    // Both requests pass the tier selection (a read of the sidecar block) and reach the single write.
+    for (let i = 0; i < 400 && mocked(dbm.writeExtensionWebrtc).mock.calls.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
     live = { ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' };
     release({ ok: true });

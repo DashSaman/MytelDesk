@@ -55,6 +55,8 @@ interface FakeAmi {
   /** extension -> its EndpointDetail headers; null for an endpoint Asterisk does not have */
   endpoints: Record<string, Record<string, string> | null>;
   registered: Array<Record<string, string>>;
+  /** The astdb: `${Family}/${Key}` -> Val */
+  db: Record<string, string>;
   sockets: net.Socket[];
   server: net.Server;
   push(ev: Record<string, string>): void;
@@ -73,6 +75,7 @@ async function startFakeAmi(): Promise<FakeAmi> {
     contacts: {},
     endpoints: {},
     registered: [],
+    db: {},
     sockets: [],
     server: net.createServer(),
     push(ev) {
@@ -111,6 +114,24 @@ async function startFakeAmi(): Promise<FakeAmi> {
             for (const c of fake.contacts[msg.Endpoint] ?? []) sock.write(block({ Event: 'ContactStatusDetail', ActionID: id, ...c }));
             sock.write(block({ Event: 'EndpointDetailComplete', ActionID: id, EventList: 'Complete' }));
           }
+        } else if (msg.Action === 'DBGet') {
+          // As Asterisk answers it: a list reply carrying the value, or an error for a missing key.
+          const val = fake.db[`${msg.Family}/${msg.Key}`];
+          if (val === undefined) {
+            sock.write(block({ Response: 'Error', ActionID: id, Message: 'Key not found' }));
+          } else {
+            sock.write(block({ Response: 'Success', ActionID: id, EventList: 'start', Message: 'Result will follow' }));
+            // As Asterisk sends it: the value event closes the list itself.
+            sock.write(block({ Event: 'DBGetResponse', ActionID: id, Family: msg.Family, Key: msg.Key, Val: val, EventList: 'Complete' }));
+          }
+        } else if (msg.Action === 'DBPut') {
+          fake.db[`${msg.Family}/${msg.Key}`] = msg.Val;
+          sock.write(block({ Response: 'Success', ActionID: id, Message: 'Updated database successfully' }));
+        } else if (msg.Action === 'DBDelTree') {
+          for (const key of Object.keys(fake.db)) if (key.startsWith(`${msg.Family}/${msg.Key}`)) delete fake.db[key];
+          sock.write(block({ Response: 'Success', ActionID: id, Message: 'Key deleted' }));
+        } else if (msg.Action === 'Command') {
+          sock.write(block({ Response: 'Success', ActionID: id, Message: 'Command output follows', Output: msg.Command }));
         }
       }
     });
@@ -280,6 +301,22 @@ describe('gateway over a fake AMI', () => {
     expect(await sipPush.liveEndpointDetail('999')).toBeNull();
   });
 
+  test('amiAction: DBGet, DBPut and a command', async () => {
+    // The browser sidecar's four actions on the gateway's own connection (services/webrtc-sidecar).
+    expect(await sipPush.amiAction('DBPut', { Family: 'DEVICE', Key: '2w/dial', Val: 'PJSIP/2w' })).toMatchObject({ response: { Response: 'Success' } });
+    expect(fake.db['DEVICE/2w/dial']).toBe('PJSIP/2w');
+    const got = await sipPush.amiAction('DBGet', { Family: 'DEVICE', Key: '2w/dial' });
+    expect(got?.response).toMatchObject({ Response: 'Success', EventList: 'start' });
+    expect(got?.events).toEqual([expect.objectContaining({ Event: 'DBGetResponse', Family: 'DEVICE', Key: '2w/dial', Val: 'PJSIP/2w' })]);
+    // A missing key is an error response, the way Asterisk answers it.
+    expect(await sipPush.amiAction('DBGet', { Family: 'DEVICE', Key: '2w/missing' })).toMatchObject({ response: { Response: 'Error', Message: 'Key not found' }, events: [] });
+    expect(await sipPush.amiAction('DBDelTree', { Family: 'DEVICE', Key: '2w' })).toMatchObject({ response: { Response: 'Success' } });
+    expect(fake.db['DEVICE/2w/dial']).toBeUndefined();
+    expect(await sipPush.amiAction('Command', { Command: 'pjsip reload' })).toMatchObject({ response: { Response: 'Success', Output: ['pjsip reload'] } });
+    // The headers went out as given: the action, then its parameters.
+    expect(fake.actions.filter((a) => a.Action === 'DBPut')).toEqual([expect.objectContaining({ Family: 'DEVICE', Key: '2w/dial', Val: 'PJSIP/2w' })]);
+  });
+
   test('every ContactStatus event reaches the listener, including Removed', async () => {
     const listener = jest.fn();
     sipPush.setContactStatusListener(listener);
@@ -309,6 +346,7 @@ describe('gateway over a fake AMI', () => {
   test('without an AMI client the live state is unknown', async () => {
     await sipPush.stop();
     expect(await sipPush.liveEndpointDetail('100')).toBeNull();
+    expect(await sipPush.amiAction('DBGet', { Family: 'DEVICE', Key: '2w/dial' })).toBeNull();
   });
 });
 

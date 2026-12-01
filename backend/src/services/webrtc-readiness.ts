@@ -14,6 +14,9 @@
  *   * Automatic provisioning runs only for an extension whose registered contacts are all
  *     WebSocket contacts (or that has none): `media_encryption=dtls` would break a desk phone
  *     or mobile app sharing the number.
+ *   * An extension that is also registered from a desk phone or a mobile app gets the browser
+ *     sidecar instead (services/webrtc-sidecar): a companion endpoint next to the shared one,
+ *     which is never written, on the same number.
  *   * Provisioning is a strict verified write (db-manager writeExtensionWebrtc), one apply
  *     (dialplan reloadAsteriskSipDetail) and a live re-check. Nothing is reported as success
  *     that was not observed.
@@ -33,6 +36,7 @@ import * as dbm from '../db/db-manager';
 import { reloadAsteriskSipDetail } from './dialplan';
 import { endpointContacts, liveEndpointDetail } from './sip-push';
 import type { EndpointContact } from './sip-push';
+import { listSidecars, pjsipReload, provisionSidecar, sidecarName } from './webrtc-sidecar';
 
 const log = getLogger('services.webrtc_readiness');
 
@@ -50,8 +54,8 @@ const log = getLogger('services.webrtc_readiness');
  *   failed          a write or the apply failed
  *   disabled        automatic provisioning is switched off
  *   unknown         readiness or the registered devices could not be determined
- *   pending_sidecar also registered from a desk phone or mobile app; browser access for
- *                   shared extensions is delivered by the browser sidecar (plan 05-03)
+ *   sidecar         the browser uses the companion endpoint of an extension that is shared with
+ *                   a desk phone or a mobile app (services/webrtc-sidecar)
  */
 export type WebrtcProvisioning =
   | 'none'
@@ -62,7 +66,7 @@ export type WebrtcProvisioning =
   | 'failed'
   | 'disabled'
   | 'unknown'
-  | 'pending_sidecar';
+  | 'sidecar';
 
 /** Where the readiness answer came from: Asterisk's live endpoint, the PBX database, or nothing. */
 export type ReadinessSource = 'live' | 'database' | 'none';
@@ -99,11 +103,19 @@ export interface EnsureInput {
   actor?: { actorExt: string | null; actorUserId: number | null } | null;
 }
 
+/** The companion endpoint the browser registers as, with its secret (set on the sidecar outcome only). */
+export interface SidecarCredentials {
+  extension: string;
+  secret: string;
+}
+
 export interface EnsureResult {
   webrtc_ready: boolean;
   provisioning: WebrtcProvisioning;
   notice: WebrtcNotice | null;
   source: ReadinessSource;
+  /** The sidecar's name and secret on the `sidecar` outcome; null on every other outcome. */
+  sidecar: SidecarCredentials | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -118,7 +130,6 @@ export const NOTICE = {
   shadow: 'webrtc.shadow',
   provisionFailed: 'webrtc.provisionFailed',
   pendingApply: 'webrtc.pendingApply',
-  sidecarPending: 'webrtc.sidecarPending',
 } as const;
 
 /** Audio codecs a browser can offer; an endpoint needs at least one of them. */
@@ -352,14 +363,75 @@ export function resetProvisioningState(): void {
 }
 
 function ready(source: ReadinessSource): EnsureResult {
-  return { webrtc_ready: true, provisioning: 'ready', notice: null, source };
+  return { webrtc_ready: true, provisioning: 'ready', notice: null, source, sidecar: null };
 }
 
 function notReady(provisioning: WebrtcProvisioning, n: WebrtcNotice | null, source: ReadinessSource): EnsureResult {
-  return { webrtc_ready: false, provisioning, notice: n, source };
+  return { webrtc_ready: false, provisioning, notice: n, source, sidecar: null };
 }
 
-/** One provisioning attempt: the write, the apply, the live re-check, the log line and the audit row. */
+/**
+ * Close one attempt of either tier: a failed or not-yet-live outcome is remembered for the retry
+ * window, one info line is written, and so is the attempt's own audit row (GET requests are never
+ * recorded by the audit middleware, core/audit.ts). The audit write is best-effort: an audit
+ * problem must not undo a provisioning that worked.
+ */
+async function recordAttempt(ext: string, result: EnsureResult, source: ReadinessSource, actor: EnsureInput['actor']): Promise<EnsureResult> {
+  if (result.provisioning === 'failed' || result.provisioning === 'pending_apply') {
+    remembered.set(ext, { provisioning: result.provisioning, notice: result.notice, at: monotonic() });
+  } else {
+    remembered.delete(ext);
+  }
+
+  log.info('WebRTC auto-provision for extension %s: %s (source=%s)', ext, result.provisioning, source);
+
+  // Built from an explicit field list: the sidecar secret is not among them.
+  const detail = auditDetailText(
+    redactAuditDetail({
+      trigger: 'webrtc-config',
+      extension: ext,
+      provisioning: result.provisioning,
+      source: result.source,
+      notice: result.notice ? result.notice.code : null,
+      error: result.notice && result.notice.detail ? result.notice.detail : null,
+    }),
+  );
+  try {
+    await dbm.insertAuditLog('update', 'extension', {
+      actorExt: actor?.actorExt ?? null,
+      actorUserId: actor?.actorUserId ?? null,
+      entityId: ext,
+      summary: `auto-provision WebRTC: ${result.provisioning}`,
+      detail,
+    });
+  } catch (e) {
+    log.error('audit log write failed: %s (audit record lost)', e);
+  }
+  return result;
+}
+
+/**
+ * Run one attempt of either tier under the retry memory and the one-run rule: the last failed or
+ * not-yet-live attempt of the extension is answered again while it is fresh (the Issabel apply
+ * regenerates the whole PBX configuration and must not run on every page load), and a concurrent
+ * request awaits the run in progress instead of starting a second.
+ */
+async function runAttempt(ext: string, source: ReadinessSource, actor: EnsureInput['actor'], attempt: () => Promise<EnsureResult>): Promise<EnsureResult> {
+  const memo = remembered.get(ext);
+  if (memo && monotonic() - memo.at < PROVISION_RETRY_SECONDS) {
+    return { webrtc_ready: false, provisioning: memo.provisioning, notice: memo.notice, source, sidecar: null };
+  }
+  const running = inflight.get(ext);
+  if (running) return running;
+
+  const run: Promise<EnsureResult> = attempt().finally(() => {
+    if (inflight.get(ext) === run) inflight.delete(ext);
+  });
+  inflight.set(ext, run);
+  return run;
+}
+
+/** Tier 1: one strict write, the Desk flag, one apply, the live re-check. */
 async function provision(
   ext: string,
   pbx: string | null,
@@ -393,7 +465,7 @@ async function provision(
     const nowSource: ReadinessSource = after ? 'live' : source;
     result =
       now && isWebRTCReady(now)
-        ? { webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live' }
+        ? { webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live', sidecar: null }
         : notReady(
             'pending_apply',
             notice(
@@ -403,39 +475,61 @@ async function provision(
             nowSource,
           );
   }
+  return recordAttempt(ext, result, source, actor);
+}
 
-  if (result.provisioning === 'failed' || result.provisioning === 'pending_apply') {
-    remembered.set(ext, { provisioning: result.provisioning, notice: result.notice, at: monotonic() });
-  } else {
-    remembered.delete(ext);
+/** What a failed sidecar step means to an administrator. */
+const SIDECAR_FAILURES: Record<'write' | 'reload' | 'astdb', string> = {
+  write: 'The browser sidecar could not be written into the PBX configuration.',
+  reload: 'The browser sidecar was written, but Asterisk did not load it.',
+  astdb: 'The browser sidecar was written, but incoming calls could not be routed to it.',
+};
+
+/**
+ * Tier 2, the browser sidecar (services/webrtc-sidecar): the companion endpoint of an extension
+ * shared with a desk phone or a mobile app. The main endpoint is never written here. The live
+ * state of the sidecar decides the answer, never the write alone.
+ */
+async function provisionSidecarTier(ext: string, source: ReadinessSource, actor: EnsureInput['actor']): Promise<EnsureResult> {
+  // The companion endpoint copies the dial plan context and the mailboxes of the main endpoint,
+  // and shows the Desk user's display name (else the number) as its caller id name.
+  const dial = (await dbm.getExtensionDialContext(ext)) ?? { context: null, mailboxes: null };
+  const users = await dbm.getExtensionsWithWebrtcFromUsers();
+  const displayName = (users.find((u) => String(u.extension) === ext)?.name ?? '').trim() || ext;
+
+  const outcome = await provisionSidecar(ext, { displayName, context: dial.context, mailboxes: dial.mailboxes });
+  if (!outcome.ok) {
+    // The sidecar module wrote its own error line; the failure is reported, never a success.
+    return recordAttempt(
+      ext,
+      notReady('failed', notice(NOTICE.provisionFailed, SIDECAR_FAILURES[outcome.stage], sanitizeError(outcome.error)), source),
+      source,
+      actor,
+    );
   }
 
-  log.info('WebRTC auto-provision for extension %s: %s (source=%s)', ext, result.provisioning, source);
-
-  // GET requests are never recorded by the audit middleware (core/audit.ts), so the attempt
-  // writes its own row. Best-effort: an audit problem must not undo a provisioning that worked.
-  const detail = auditDetailText(
-    redactAuditDetail({
-      trigger: 'webrtc-config',
-      extension: ext,
-      provisioning: result.provisioning,
-      source: result.source,
-      notice: result.notice ? result.notice.code : null,
-      error: result.notice && result.notice.detail ? result.notice.detail : null,
-    }),
-  );
-  try {
-    await dbm.insertAuditLog('update', 'extension', {
-      actorExt: actor?.actorExt ?? null,
-      actorUserId: actor?.actorUserId ?? null,
-      entityId: ext,
-      summary: `auto-provision WebRTC: ${result.provisioning}`,
-      detail,
-    });
-  } catch (e) {
-    log.error('audit log write failed: %s (audit record lost)', e);
+  // The Desk's flag follows the sidecar that now exists (written in this request or already there).
+  await dbm.setUsersWebrtcFlag(ext, 'sidecar');
+  const target = sidecarName(ext);
+  const sidecar: SidecarCredentials = { extension: target, secret: outcome.secret };
+  const liveReady = async (): Promise<boolean> => {
+    const live = await liveEndpointDetail(target);
+    return live !== null && isWebRTCReady(readinessFromLiveDetail(live));
+  };
+  // The live state decides. Nothing was written, so nothing was reloaded: when Asterisk does not
+  // have the endpoint (a reload the Desk never saw), reload once and read again. A steady state
+  // costs one read and never reloads.
+  let ready = await liveReady();
+  if (!ready && !outcome.written) {
+    const reload = await pjsipReload();
+    if (reload.ok) log.info('PJSIP reloaded for sidecar %s', target);
+    else log.error('PJSIP was not reloaded for sidecar %s: %s', target, reload.error);
+    ready = await liveReady();
   }
-  return result;
+  const result: EnsureResult = ready
+    ? { webrtc_ready: true, provisioning: 'sidecar', notice: null, source: 'live', sidecar }
+    : notReady('failed', notice(NOTICE.provisionFailed, 'The browser sidecar was saved, but Asterisk has not loaded it yet.'), source);
+  return recordAttempt(ext, result, source, actor);
 }
 
 /**
@@ -448,7 +542,10 @@ async function provision(
  *  5. Automatic provisioning switched off.
  *  6. No SIP account in the PBX: writing keyword rows would create a broken partial endpoint.
  *  7. Registered devices unknown -> unknown.
- *  8. A desk phone or mobile app is registered -> pending_sidecar, nothing written.
+ *  8. Which tier. An extension that already has a sidecar keeps it, whatever is registered now (a
+ *     desk phone that is switched off does not move it back); a desk phone or mobile app that is
+ *     registered gets the browser sidecar and its own endpoint is never written; anything else
+ *     is converted itself (tier 1).
  *  9./10./11. Retry memory, one run per extension, then the write, the apply and the re-check.
  */
 export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureResult> {
@@ -512,35 +609,11 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
       source,
     );
   }
-  // 8.
-  if (classifyContacts(contacts) === 'mixed') {
-    // TODO(05-03): browser sidecar. The companion endpoint, its block in the custom config
-    // file, the AMI `pjsip reload` and the dial-string change are delivered by plan 05-03.
-    // Until then this branch only reports the pending state: `media_encryption=dtls` on the
-    // shared endpoint would break the desk phone or mobile app registered on it.
-    return notReady(
-      'pending_sidecar',
-      notice(
-        NOTICE.sidecarPending,
-        'This extension is also registered from a desk phone or mobile app. Browser access for shared extensions is provided by the browser sidecar (plan 05-03).',
-      ),
-      source,
-    );
-  }
-  // 9. The last attempt of this extension failed or is not live yet, and is still fresh:
-  // answer it again rather than applying the whole PBX configuration once more.
-  const memo = remembered.get(ext);
-  if (memo && monotonic() - memo.at < PROVISION_RETRY_SECONDS) {
-    return { webrtc_ready: false, provisioning: memo.provisioning, notice: memo.notice, source };
-  }
-  // 10. One run per extension; a concurrent request awaits the same one.
-  const running = inflight.get(ext);
-  if (running) return running;
-
-  // 11.
-  const run: Promise<EnsureResult> = provision(ext, pbx, source, liveCodecs, profile, input.actor).finally(() => {
-    if (inflight.get(ext) === run) inflight.delete(ext);
-  });
-  inflight.set(ext, run);
-  return run;
+  // 8. Which tier (see the list above). The sidecars are read from the Desk's own block: the
+  // database does not say which extensions have one.
+  const sidecars = await listSidecars();
+  const wantsSidecar = sidecars.some((g) => g.extension === ext) || classifyContacts(contacts) === 'mixed';
+  return runAttempt(ext, source, input.actor, () =>
+    wantsSidecar ? provisionSidecarTier(ext, source, input.actor) : provision(ext, pbx, source, liveCodecs, profile, input.actor),
+  );
 }

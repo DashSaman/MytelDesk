@@ -812,9 +812,11 @@ export async function deskHasExtension(extension: string): Promise<boolean> {
 
 /**
  * Set the Desk's own WebRTC flag (app database `users.webrtc`) -- its only writer. Called
- * after a WebRTC write to the PBX succeeded, never before. False on a DB error.
+ * after a WebRTC write to the PBX succeeded, never before. `sidecar` marks an extension whose
+ * browser reaches the PBX through the companion endpoint `{ext}w` (services/webrtc-sidecar);
+ * `yes` and `no` stay the values of an endpoint converted itself. False on a DB error.
  */
-export async function setUsersWebrtcFlag(extension: string, flag: 'yes' | 'no'): Promise<boolean> {
+export async function setUsersWebrtcFlag(extension: string, flag: 'yes' | 'no' | 'sidecar'): Promise<boolean> {
   const ext = pyStr(extension ?? '').trim();
   if (!ext) return false;
   try {
@@ -823,5 +825,33 @@ export async function setUsersWebrtcFlag(extension: string, flag: 'yes' | 'no'):
   } catch (e) {
     log.warning('set_users_webrtc_flag (%s): %s', ext, e);
     return false;
+  }
+}
+
+/** The dial plan context and the mailboxes of an extension's main endpoint, as Issabel stores them. */
+export interface ExtensionDialContext {
+  context: string | null;
+  mailboxes: string | null;
+}
+
+/**
+ * The `context` and `mailboxes` rows of an extension's PJSIP keyword set in asterisk.sip --
+ * what its browser sidecar copies, so the companion rings and reaches the same dial plan
+ * (services/webrtc-sidecar). A missing row reads as null; null as a whole when the PBX
+ * database could not be read.
+ */
+export async function getExtensionDialContext(extension: string): Promise<ExtensionDialContext | null> {
+  try {
+    const rows = await query("SELECT keyword, data FROM sip WHERE id = ? AND keyword IN ('context', 'mailboxes')", [String(extension)], 'pbx');
+    const out: ExtensionDialContext = { context: null, mailboxes: null };
+    for (const r of rows) {
+      const value = r.data === null || r.data === undefined ? null : String(r.data);
+      if (r.keyword === 'context') out.context = value;
+      else if (r.keyword === 'mailboxes') out.mailboxes = value;
+    }
+    return out;
+  } catch (e) {
+    log.warning('⚠️  Database error getting the dial context (%s): %s', extension, e);
+    return null;
   }
 }

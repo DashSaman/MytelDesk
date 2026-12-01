@@ -34,6 +34,8 @@ jest.mock(
     writeExtensionWebrtc: jest.fn(async () => ({ ok: true })),
     setUsersWebrtcFlag: jest.fn(async () => true),
     insertAuditLog: jest.fn(async () => true),
+    getExtensionDialContext: jest.fn(async (ext: string) => ({ context: 'from-internal', mailboxes: `${ext}@device` })),
+    ISSABEL_DTLS_CERTIFICATE: '/etc/asterisk/keys/asterisk.pem',
   }));
 jest.mock('../src/core/security', () => ({ principalOf: (req: { principal?: unknown }) => req.principal ?? null }));
 jest.mock('../src/services/dialplan', () => ({
@@ -45,12 +47,16 @@ jest.mock('../src/services/sip-push', () => ({
   publicHost: jest.fn(async () => ''),
   liveEndpointDetail: jest.fn(),
   endpointContacts: jest.fn(async () => []),
+  amiAction: jest.fn(),
 }));
 jest.mock('../src/api/respond', () => ({ respond: (data: unknown) => ({ data }) }));
 
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as dbm from '../src/db/db-manager';
 import { getLogger } from '../src/core/logger';
-import { endpointContacts, liveEndpointDetail, publicHost } from '../src/services/sip-push';
+import { amiAction, endpointContacts, liveEndpointDetail, publicHost } from '../src/services/sip-push';
 import { reloadAsteriskSip, reloadAsteriskSipDetail } from '../src/services/dialplan';
 import { resetProvisioningState } from '../src/services/webrtc-readiness';
 import { AUTH_POLICY } from '../src/api/routing';
@@ -91,6 +97,36 @@ const WS_CONTACT = {
   expires: 600,
 };
 const DESK_PHONE = { id: 'p1', uri: 'sip:100@10.0.0.9:5060;transport=udp', user_agent: 'Yealink T42S 66.84.0.25', expires: 3600 };
+/** The companion endpoint of extension 2, as Asterisk answers it once the sidecar is loaded. */
+const SIDECAR_DETAIL: Record<string, string> = { ...READY_DETAIL, ObjectName: '2w' };
+const DESK_PHONE_OF_2 = { ...DESK_PHONE, uri: 'sip:2@10.0.0.9:5060;transport=udp' };
+
+// The astdb behind the AMI mock (the browser sidecar routes inbound calls through it): `${Family}/${Key}` -> Val.
+const astdb = new Map<string, string>();
+
+/** The AMI of Asterisk 20 for the four actions the sidecar uses. */
+function fakeAmi(name: string, params: Record<string, string>): { response: Record<string, string>; events: Array<Record<string, string>> } {
+  if (name === 'DBGet') {
+    const val = astdb.get(`${params.Family}/${params.Key}`);
+    if (val === undefined) return { response: { Response: 'Error', Message: 'Key not found' }, events: [] };
+    return {
+      response: { Response: 'Success', EventList: 'start', Message: 'Result will follow' },
+      events: [{ Event: 'DBGetResponse', Family: params.Family, Key: params.Key, Val: val }],
+    };
+  }
+  if (name === 'DBPut') {
+    astdb.set(`${params.Family}/${params.Key}`, params.Val);
+    return { response: { Response: 'Success', Message: 'Updated database successfully' }, events: [] };
+  }
+  if (name === 'DBDelTree') {
+    for (const key of [...astdb.keys()]) if (key.startsWith(`${params.Family}/${params.Key}`)) astdb.delete(key);
+    return { response: { Response: 'Success', Message: 'Key deleted' }, events: [] };
+  }
+  if (name === 'Command') {
+    return { response: { Response: 'Success', Message: 'Command output follows' }, events: [{ Event: 'CommandOutput', Output: params.Command }] };
+  }
+  return { response: { Response: 'Error', Message: 'Action not found' }, events: [] };
+}
 
 function req(over: Record<string, unknown> = {}, headers: Record<string, string> = { host: '10.0.0.5' }) {
   const lower = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
@@ -98,19 +134,40 @@ function req(over: Record<string, unknown> = {}, headers: Record<string, string>
 }
 
 const ENV_KEYS = ['OPDESK_DOMAIN', 'NGINX_HTTPS_PORT', 'WEBRTC_PBX_SERVER', 'OPDESK_BASE_PATH', 'WEBRTC_AUTO_PROVISION', 'OPDESK_SHADOW', 'PBX'];
+
+// The Desk's sidecar block lives in a file of a fresh temp directory: never the real path.
+let tmpDir = '';
+let confPath = '';
+
+beforeAll(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'opdesk-softphone-routes-'));
+  confPath = path.join(tmpDir, 'pjsip_custom.conf');
+  process.env.OPDESK_PJSIP_CUSTOM_CONF = confPath;
+});
+
+afterAll(() => {
+  delete process.env.OPDESK_PJSIP_CUSTOM_CONF;
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
 beforeEach(() => {
   jest.clearAllMocks();
   for (const k of Object.keys(settings)) delete settings[k];
   for (const k of ENV_KEYS) delete process.env[k];
+  // No sidecar block and an empty astdb: every test starts without one.
+  fs.rmSync(confPath, { force: true, recursive: true });
+  astdb.clear();
   mocked(dbm.getUserById).mockResolvedValue({ ...USER_ROW });
   mocked(dbm.getUserByUsername).mockResolvedValue({ ...USER_ROW });
   mocked(dbm.getUserByExtension).mockResolvedValue({ ...USER_ROW });
   mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE });
   mocked(publicHost).mockResolvedValue('');
-  // Readiness: a capable live endpoint, nothing to provision.
+  // Readiness: a capable live endpoint, nothing to provision. A name ending in `w` is the
+  // companion endpoint of the extension.
   resetProvisioningState();
-  mocked(liveEndpointDetail).mockResolvedValue({ ...READY_DETAIL });
+  mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext.endsWith('w') ? SIDECAR_DETAIL : READY_DETAIL) }));
   mocked(endpointContacts).mockResolvedValue([]);
+  mocked(amiAction).mockImplementation(fakeAmi);
   mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: true, error: null });
   mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: true });
   mocked(dbm.deskHasExtension).mockResolvedValue(true);
@@ -149,6 +206,7 @@ describe('/api/webrtc/config', () => {
       server: 'wss://10.0.0.5:8443/sip-ws',
       extension: '100',
       extension_secret: 's3cret',
+      display_extension: null,
       webrtc_ready: true,
       provisioning: 'ready',
       notice: null,
@@ -165,6 +223,7 @@ describe('/api/webrtc/config', () => {
       server: 'wss://pbx.example.com:8443/sip-ws',
       extension: null,
       extension_secret: null,
+      display_extension: null,
       webrtc_ready: false,
       provisioning: 'none',
       notice: null,
@@ -212,13 +271,44 @@ describe('/api/webrtc/config', () => {
     mocked(liveEndpointDetail).mockResolvedValue({ ...PLAIN_DETAIL });
   };
 
-  test('a desk phone registered on the extension: pending_sidecar, nothing written', async () => {
-    plain();
-    mocked(endpointContacts).mockResolvedValue([DESK_PHONE]);
+  test('a desk phone registered: the browser gets the sidecar', async () => {
+    mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: '2' });
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext.endsWith('w') ? SIDECAR_DETAIL : PLAIN_DETAIL) }));
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE_OF_2]);
     const out = await ctl.webrtcConfig(req());
-    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'pending_sidecar', notice: { code: 'webrtc.sidecarPending' } });
+    expect(out).toEqual({
+      server: 'wss://10.0.0.5/sip-ws',
+      extension: '2w',
+      extension_secret: expect.stringMatching(/^[A-Za-z0-9]{24}$/),
+      display_extension: '2',
+      webrtc_ready: true,
+      provisioning: 'sidecar',
+      notice: null,
+      ice_servers: DEFAULT_STUN_SERVERS,
+    });
+    // The shared endpoint itself is never written, and no full Apply Config runs.
     expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
     expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'sidecar');
+    expect(mocked(amiAction).mock.calls[0]).toEqual(['Command', { Command: 'pjsip reload' }, 15]);
+    expect(astdb.get('AMPUSER/2/device')).toBe('2&2w');
+  });
+
+  test('a sidecar reload failure is a failure', async () => {
+    mocked(dbm.getUserWebrtcCredentials).mockResolvedValue({ extension: '2' });
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext.endsWith('w') ? SIDECAR_DETAIL : PLAIN_DETAIL) }));
+    mocked(endpointContacts).mockResolvedValue([DESK_PHONE_OF_2]);
+    const refused = { response: { Response: 'Error', Message: 'Command failed' }, events: [] };
+    mocked(amiAction).mockImplementation(async (name: string, params: Record<string, string>) =>
+      name === 'Command' ? refused : fakeAmi(name, params),
+    );
+    const out = await ctl.webrtcConfig(req());
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'failed', notice: { code: 'webrtc.provisionFailed' } });
+    // A failed outcome carries no sidecar secret, so the browser is not handed one: the answer
+    // keeps the main extension and names no display extension.
+    expect(out).toMatchObject({ extension: '2', extension_secret: 's3cret', display_extension: null });
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
   });
 
   test('the registered devices are unknown: unknown, nothing written', async () => {

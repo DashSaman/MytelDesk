@@ -47,6 +47,20 @@ Manager interface, with one log line and one audit row per hung-up channel. The 
 lifespan (`backend/src/core/lifespan.ts`) starts and stops it. Covered by the new test
 `backend/test/webrtc-zombie-guard.spec.ts` and the extended gateway test.
 
+**2026-12-01:** the backend gained a browser sidecar for an extension that is also used by a
+desk phone or a mobile app (new module `backend/src/services/webrtc-sidecar.ts`). One PJSIP
+endpoint cannot carry both a desk phone's plain media and a browser's secure media, so
+`GET /api/webrtc/config` hands such an extension's browser a companion endpoint
+(`{extension}w`) instead of changing the shared one, which is never written. The Desk manages
+the companion endpoint inside one delimited block of `/etc/asterisk/pjsip_custom.conf`
+(marked `BEGIN`/`END MytellDesk browser sidecar`), replaced atomically with everything
+outside the two marker lines untouched; applies it with the Manager action `pjsip reload`;
+and routes inbound calls to the real number to it through Asterisk's own database
+(`AMPUSER/{extension}/device` and the `DEVICE/{extension}w` keys), which it re-asserts
+periodically. The RFC 8599 gateway's Manager client (`backend/src/services/sip-push.ts`)
+gained a general action helper for these actions. Covered by the new test
+`backend/test/webrtc-sidecar.spec.ts` and the extended gateway and route tests.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and

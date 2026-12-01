@@ -513,11 +513,16 @@ export function mayChangeExtension(currentUser: Principal, ext: string): boolean
  *   provisioning   what became of it (WebrtcProvisioning); 'none' without an extension
  *   notice         null, or {code, message, detail?} naming the reason when not ready
  *   ice_servers    the STUN/TURN list the browser should use
+ * On the sidecar outcome (an extension shared with a desk phone or a mobile app) the browser
+ * registers as the companion endpoint: `extension` and `extension_secret` are then the sidecar's
+ * name and secret, and `display_extension` carries the real number, which everything else on
+ * screen keeps showing. It is null in every other answer.
  */
 export interface WebrtcConfigOut {
   server: string;
   extension: string | null;
   extension_secret: string | null;
+  display_extension: string | null;
   webrtc_ready: boolean;
   provisioning: WebrtcProvisioning;
   notice: WebrtcNotice | null;
@@ -529,8 +534,9 @@ export class SoftphoneController {
   /**
    * The browser softphone's config: the PBX WebSocket URL, the caller's extension and its
    * SIP secret, plus the WebRTC readiness answer (services/webrtc-readiness.ts), which
-   * provisions a browser-only extension when that is safe. See /api/extension-config for the
-   * full, transport-aware version.
+   * provisions a browser-only extension when that is safe, and gives an extension shared with
+   * other devices its browser sidecar. See /api/extension-config for the full, transport-aware
+   * version.
    */
   @Get('/api/webrtc/config')
   @Auth('user')
@@ -540,12 +546,12 @@ export class SoftphoneController {
     const creds = await dbm.getUserWebrtcCredentials(currentUser.id as number);
     const ice_servers = await webrtcIceServers();
     if (!creds) {
-      return { server, extension: null, extension_secret: null, webrtc_ready: false, provisioning: 'none', notice: null, ice_servers };
+      return { server, extension: null, extension_secret: null, display_extension: null, webrtc_ready: false, provisioning: 'none', notice: null, ice_servers };
     }
     const ext = creds.extension ?? null;
     const secret = ext ? await dbm.getExtensionSecretFromDb(ext) : null;
     if (!ext) {
-      return { server, extension: ext, extension_secret: secret, webrtc_ready: false, provisioning: 'none', notice: null, ice_servers };
+      return { server, extension: ext, extension_secret: secret, display_extension: null, webrtc_ready: false, provisioning: 'none', notice: null, ice_servers };
     }
     let readiness: EnsureResult;
     try {
@@ -564,13 +570,17 @@ export class SoftphoneController {
         provisioning: 'unknown',
         notice: notice(NOTICE.unknown, 'The WebRTC state of this extension could not be read.'),
         source: 'none',
+        sidecar: null,
       };
     }
     setRedactedAuditDetail(req, { extension: ext, webrtc: 'auto', provisioning: readiness.provisioning });
+    // A sidecar outcome hands the browser the companion endpoint's name and secret; every
+    // other outcome the main endpoint's, as before. The secret never reaches a log or an audit row.
     return {
       server,
-      extension: ext,
-      extension_secret: secret,
+      extension: readiness.sidecar ? readiness.sidecar.extension : ext,
+      extension_secret: readiness.sidecar ? readiness.sidecar.secret : secret,
+      display_extension: readiness.sidecar ? ext : null,
       webrtc_ready: readiness.webrtc_ready,
       provisioning: readiness.provisioning,
       notice: readiness.notice,

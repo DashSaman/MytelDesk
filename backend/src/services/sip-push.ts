@@ -549,6 +549,19 @@ export async function liveEndpointDetail(extension: string, timeout = 2.0): Prom
   return out;
 }
 
+/**
+ * One action on the gateway's connection -- for the browser sidecar's `Command`, `DBGet`,
+ * `DBPut` and `DBDelTree` (services/webrtc-sidecar). Answers the AmiActionResult of that
+ * action ({response, events}; a list reply is complete when it resolves), or null when there
+ * is no client, when AMI is unreachable, or when the reply is late. In shadow mode the
+ * protocol layer already refuses what core/shadow.ts does not allow (AMIClient.action) and
+ * the answer is null.
+ */
+export async function amiAction(name: string, params: Record<string, string> = {}, timeout = 3.0): Promise<AmiActionResult | null> {
+  if (!ami) return null;
+  return ami.action(name, params, timeout);
+}
+
 function expirePending(): void {
   const now = monotonic();
   for (const [uid, p] of [...pending.entries()]) if (now - p.started > PENDING_TTL) pending.delete(uid);
