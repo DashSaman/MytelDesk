@@ -172,6 +172,21 @@ export function normalizeWebRtcConfig(data: unknown): WebRtcConfig {
   };
 }
 
+/** The registration a config means: at which server, under which SIP identity, with which
+ *  secret. Two configs with the same key register the same way whatever else they say (the
+ *  readiness wording, the provisioning, the ICE servers, the number shown to the user), so
+ *  a refreshed config is another registration only when its key differs. The empty string
+ *  when the config cannot register (no server, no extension or no secret), which is never
+ *  a key: that answer can drop a phone but never moves it. */
+export function registrationKey(cfg: WebRtcConfig | null | undefined): string {
+  if (!cfg) return '';
+  const server = cfg.server.trim();
+  const extension = cfg.extension?.trim() ?? '';
+  const secret = cfg.extension_secret?.trim() ?? '';
+  if (!server || !extension || !secret) return '';
+  return server + '\n' + extension + '\n' + secret;
+}
+
 /** A fresh `RTCConfiguration` for one peer connection: copies of the given ICE
  *  servers that carry a `urls` value, or copies of `PUBLIC_STUN_FALLBACK` when
  *  nothing usable was given (the public fallback is used only then). */

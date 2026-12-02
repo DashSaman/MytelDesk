@@ -427,6 +427,7 @@
     "lastCall": "Last call",
     "webrtc": {
       "autoDisabled": "Automatic setup of browser calls is switched off. Ask the administrator to enable WebRTC for this extension.",
+      "identityChanged": "The browser phone's registration identity changed; registering again with the new one.",
       "pendingApply": "This extension is set up for browser calls, but the PBX has not applied the change yet. Try again in a moment.",
       "provisionFailed": "Setting up browser calls for this extension failed. Try again; if it keeps failing, give the administrator the details below.",
       "readyNow": "Your extension is now ready for browser calls.",

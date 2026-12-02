@@ -1,10 +1,27 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WebPhone, type WebPhoneStatus, type WebPhoneCallbacks, type IncomingCallInfo } from '../lib/webPhone';
-import { normalizeWebRtcConfig, type WebRtcConfig } from '../lib/webrtcConfig';
+import { normalizeWebRtcConfig, registrationKey, type WebRtcConfig } from '../lib/webrtcConfig';
 import { bindPageUnload } from '../lib/pageUnload';
 import type { CallStats } from '../lib/callStats';
 import { fetchWithAuth } from '../auth';
+
+/** Milliseconds between two quiet refreshes of the WebRTC config (the registration identity can move). */
+const CONFIG_REFRESH_MS = 30000;
+
+/** A quiet refresh that has not answered by then is abandoned: below the refresh interval,
+ *  so one unanswered request never holds the timer past the next tick (a browser's own
+ *  timeout can take minutes). */
+const QUIET_REFRESH_TIMEOUT_MS = 20000;
+
+/** The refresh interval in use. The browser suite shortens it through
+ *  `window.__MYTELDESK_WEBRTC_REFRESH_MS__`, set before the page loads; anything but a
+ *  positive finite number keeps the product's interval. */
+function configRefreshMs(): number {
+  const override = (window as unknown as { __MYTELDESK_WEBRTC_REFRESH_MS__?: unknown })
+    .__MYTELDESK_WEBRTC_REFRESH_MS__;
+  return typeof override === 'number' && Number.isFinite(override) && override > 0 ? override : CONFIG_REFRESH_MS;
+}
 
 // Minimal valid silent WAV (8-bit mono 8 kHz, ~100 samples) — used to unlock audio
 // elements on mobile before any async operations break the user-gesture chain
@@ -44,34 +61,87 @@ export function useWebPhone() {
   // Tracks the current status synchronously so connect() can guard against
   // interrupting a SIP.js transport reconnect that's already in progress.
   const statusRef = useRef<WebPhoneStatus>('disconnected');
+  // The registration the phone in phoneRef registered with (registrationKey of its config).
+  // The server may move this browser to another one (the main endpoint to its companion),
+  // which a refreshed config reports as another key.
+  const registrationKeyRef = useRef('');
+  // The config in use, readable from the async fetch without it depending on the state.
+  const configRef = useRef<WebRtcConfig | null>(null);
+  // True while a quiet refresh is running: the timer must not start a second one.
+  const quietRefreshInFlightRef = useRef(false);
 
   const addLog = useCallback((message: string, type: 'info' | 'success' | 'warn' | 'error') => {
     setLogs((prev) => [...prev.slice(-99), { message, type, time: new Date().toLocaleTimeString() }]);
   }, []);
 
-  const fetchConfig = useCallback(async () => {
-    setConfigLoading(true);
-    setConfigError(null);
+  /** Reads `GET /api/webrtc/config`. The full refresh (the start-up fetch, the retry button)
+   *  raises the loading flag and shows a failure. The quiet refresh (`{ quiet: true }`, from
+   *  the timer below) disturbs nothing: no loading flag, and a failure is one warn line. */
+  const fetchConfig = useCallback(async (opts?: { quiet?: boolean }) => {
+    const quiet = opts?.quiet === true;
+    // A quiet refresh is abandoned when it has not answered in time, so it never holds the timer.
+    const controller = quiet ? new AbortController() : null;
+    let abandonTimer: ReturnType<typeof setTimeout> | undefined;
+    if (controller) {
+      quietRefreshInFlightRef.current = true;
+      abandonTimer = setTimeout(() => controller.abort(), QUIET_REFRESH_TIMEOUT_MS);
+    } else {
+      setConfigLoading(true);
+      setConfigError(null);
+    }
     try {
-      const res = await fetchWithAuth('/api/webrtc/config');
+      const res = await fetchWithAuth('/api/webrtc/config', controller ? { signal: controller.signal } : undefined);
       if (!res.ok) throw new Error('Failed to load WebRTC config');
       const next = normalizeWebRtcConfig(await res.json());
-      setConfig(next);
-      // One info line per fetch that reports a provisioning. The log is otherwise English;
-      // this line is what the agent reads, so it carries the localized text.
-      if (next.provisioning === 'provisioned') addLog(i18n.t('softphone.webrtc.readyNow'), 'info');
-      // A refresh that answers "not ready" never leaves a registered phone behind. A phone
-      // with a live call is never touched.
+      // An answer equal to the one in use changes nothing: the config keeps its identity,
+      // so the notice chip and App.tsx's auto-connect effect are not woken up for nothing.
+      const changed = JSON.stringify(configRef.current) !== JSON.stringify(next);
+      // A phone with a live call is never touched.
       const phone = phoneRef.current;
-      if (!next.webrtcReady && phone && !phone.hasActiveCall) {
-        phone.disconnect('webrtc-not-ready');
+      const idlePhone = phone && !phone.hasActiveCall ? phone : null;
+      // The server moved this idle phone to another registration (its key differs from the
+      // one it registered with). An answer that cannot register is never a move.
+      const key = registrationKey(next);
+      const moved = !!idlePhone && changed && next.webrtcReady && key !== '' && key !== registrationKeyRef.current;
+      if (changed) {
+        // Stored before any disconnect below: the disconnect reports `disconnected`, which
+        // wakes App.tsx's effect ("Auto-connect softphone when logged in and config is
+        // ready"), and that effect registers with the config the hook holds by then.
+        setConfig(next);
+        configRef.current = next;
+      }
+      // A refresh that answers "not ready" never leaves a registered phone behind.
+      if (!next.webrtcReady && idlePhone) {
+        idlePhone.disconnect('webrtc-not-ready');
         phoneRef.current = null;
       }
+      if (moved && idlePhone) {
+        idlePhone.disconnect('identity-changed');
+        phoneRef.current = null;
+        registrationKeyRef.current = '';
+        // The log is otherwise English; this line is what the agent reads.
+        addLog(i18n.t('softphone.webrtc.identityChanged'), 'info');
+      }
+      // One info line per fetch that reports a provisioning; a quiet refresh can only
+      // report a new one when its answer changed. The log is otherwise English; this line
+      // is what the agent reads, so it carries the localized text.
+      if (next.provisioning === 'provisioned' && (!quiet || changed)) {
+        addLog(i18n.t('softphone.webrtc.readyNow'), 'info');
+      }
     } catch (e) {
-      setConfigError(e instanceof Error ? e.message : 'Failed to load config');
+      const message = e instanceof Error ? e.message : 'Failed to load config';
+      if (quiet) {
+        // One warn line and nothing else: no error state, the config in use stays.
+        addLog(controller?.signal.aborted ? 'WebRTC config refresh timed out' : `WebRTC config refresh failed: ${message}`, 'warn');
+        return;
+      }
+      setConfigError(message);
       setConfig(null);
+      configRef.current = null;
     } finally {
-      setConfigLoading(false);
+      if (abandonTimer) clearTimeout(abandonTimer);
+      if (quiet) quietRefreshInFlightRef.current = false;
+      else setConfigLoading(false);
     }
   }, [addLog, i18n]);
 
@@ -206,6 +276,9 @@ export function useWebPhone() {
     statusRef.current = 'connecting';
     setRemoteStream(null);
     setLogs((prev) => [...prev, { message: 'Connecting...', type: 'info', time: new Date().toLocaleTimeString() }]);
+    // Remembered right before the REGISTER goes out: a refreshed config that names
+    // another registration (registrationKey) moves this phone to it.
+    registrationKeyRef.current = registrationKey(config);
     await phone.connect(config.server, config.extension, config.extension_secret, { iceServers: config.iceServers });
   }, [config, addLog]);
 
@@ -217,6 +290,7 @@ export function useWebPhone() {
       phoneRef.current.disconnect(reason);
       phoneRef.current = null;
     }
+    registrationKeyRef.current = '';
     setStatus('disconnected');
     setCallStatus('');
     setCallDuration('');
@@ -363,6 +437,7 @@ export function useWebPhone() {
     return () => {
       phoneRef.current?.disconnect('hook-unmount');
       phoneRef.current = null;
+      registrationKeyRef.current = '';
       dialingRef.current?.pause();
     };
   }, []);
@@ -392,6 +467,22 @@ export function useWebPhone() {
     !!incomingCall || (callStatus !== '' && callStatus !== 'Call error');
   const isCallAnswered =
     callStatus === 'In call' || callStatus.startsWith('In call with ');
+
+  // The server may move this browser to another registration without being asked: a desk
+  // phone registers on the number and the browser is given the companion endpoint. A quiet
+  // refresh of the config notices that without a page reload. Only while the phone can
+  // connect, only while the page is visible, never while a call is live or ringing, and
+  // never two at a time.
+  useEffect(() => {
+    if (!canConnect) return;
+    const id = setInterval(() => {
+      if (quietRefreshInFlightRef.current) return;
+      const idle = !phoneRef.current?.hasActiveCall && !incomingCall;
+      if (document.visibilityState !== 'visible' || !idle) return;
+      void fetchConfig({ quiet: true });
+    }, configRefreshMs());
+    return () => clearInterval(id);
+  }, [canConnect, incomingCall, fetchConfig]);
 
   // When call is answered, clear incoming call state so we show in-call view
   useEffect(() => {

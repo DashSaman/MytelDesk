@@ -133,6 +133,63 @@ test('display_extension is carried through and falls back to the SIP identity',(
  assert.equal(norm({}).displayExtension,null);
 });
 
+// ── registrationKey: which registration a config means (the identity can move) ──
+const keyOf=data=>webrtc().registrationKey(webrtc().normalizeWebRtcConfig(data));
+const main={server:'wss://pbx.example/ws',extension:'2',extension_secret:'fixture-secret'};
+const sidecar={...main,extension:'2w',extension_secret:'sidecar-secret',display_extension:'2'};
+test('registrationKey: equal configs give equal keys, and only server, SIP identity and secret take part',()=>{
+ assert.equal(typeof webrtc().registrationKey,'function');
+ assert.equal(keyOf(main),keyOf({...main}));
+ // The readiness wording, the ICE servers and the number shown to the user are not the registration.
+ assert.equal(keyOf(main),keyOf({...main,webrtc_ready:true,provisioning:'ready',display_extension:'2',notice:null,
+  ice_servers:[{urls:'stun:stun.example:3478',username:null,credential:null}]}));
+ assert.equal(keyOf(sidecar),keyOf({...sidecar,display_extension:'2',provisioning:'sidecar'}));
+});
+test('registrationKey: the key is the server, the SIP identity and the secret, joined by newlines',()=>{
+ assert.equal(keyOf(main),'wss://pbx.example/ws\n2\nfixture-secret');
+ assert.equal(keyOf({...main,server:'  wss://pbx.example/ws  ',extension:' 2 ',extension_secret:' fixture-secret '}),keyOf(main),'surrounding blanks are not part of the registration');
+ assert.notEqual(keyOf(main),'');
+});
+test('registrationKey: a companion endpoint, another server or another secret is another registration',()=>{
+ const key=keyOf(main);
+ assert.notEqual(key,keyOf(sidecar),'the main endpoint 2 and its companion 2w');
+ assert.notEqual(key,keyOf({...main,server:'wss://pbx2.example/ws'}));
+ assert.notEqual(key,keyOf({...main,extension_secret:'rotated-secret'}));
+ assert.equal(keyOf(sidecar),keyOf({...sidecar}),'the companion is stable from one refresh to the next');
+});
+test('registrationKey: a config without a server, an extension or a secret cannot register and gives the empty string',()=>{
+ for(const data of [{},null,undefined,{server:'wss://pbx.example/ws'},{extension:'2'},{extension_secret:'s'},
+  {server:'wss://pbx.example/ws',extension:'2'},{server:'wss://pbx.example/ws',extension_secret:'s'},{extension:'2',extension_secret:'s'},
+  {...main,server:'  '},{...main,extension:'  '},{...main,extension_secret:'  '},{...main,server:7},{...main,extension:2},null,undefined])
+  assert.equal(keyOf(data),'',JSON.stringify(data));
+});
+
+// ── Source guard: the hook follows a changed registration identity ─────────
+/** The source from one marker up to the next one, so a check names the function it is about. */
+const between=(text,from,to)=>text.slice(text.indexOf(from),text.indexOf(to,text.indexOf(from)));
+test('useWebPhone remembers the registration it connected with and forgets it when that phone goes away',()=>{
+ const hook=source('src/hooks/useWebPhone.ts');
+ assert.ok(hook.includes('registrationKey,'),'the hook takes registrationKey from webrtcConfig');
+ const connect=between(hook,'const connect = useCallback','// Auto-connect lives in App.tsx only');
+ assert.equal(occurrences(connect,'registrationKeyRef.current = registrationKey(config)'),1,'connect() records the key right before the phone registers');
+ assert.ok(connect.indexOf('registrationKeyRef.current = registrationKey(config)')<connect.indexOf('await phone.connect('),'the key is recorded before the REGISTER goes out');
+ const disconnect=between(hook,'const disconnect = useCallback','const makeCall = useCallback');
+ assert.equal(occurrences(disconnect,"registrationKeyRef.current = ''"),1,'the manual disconnect forgets it');
+ assert.equal(occurrences(hook,"registrationKeyRef.current = ''"),3,'the unmount cleanup and the identity change forget it too');
+});
+test('useWebPhone refreshes the config quietly, only while it can connect, and drops an idle phone whose identity moved',()=>{
+ const hook=source('src/hooks/useWebPhone.ts');
+ assert.ok(hook.includes("document.visibilityState !== 'visible'"),'a hidden page is left alone');
+ assert.ok(hook.includes('!phoneRef.current?.hasActiveCall'),'a phone with a live call is never refreshed into a disconnect');
+ assert.ok(hook.includes("'identity-changed'"),'the idle phone is dropped with the reason identity-changed');
+ assert.ok(hook.includes("i18n.t('softphone.webrtc.identityChanged')"),'one line in the user language says the registration moved');
+ assert.ok(hook.includes('fetchConfig({ quiet: true })'),'the timer refreshes quietly; the retry button passes nothing');
+ assert.ok(hook.includes('if (quietRefreshInFlightRef.current) return;')&&hook.includes('if (quiet) quietRefreshInFlightRef.current = false;'),'one quiet refresh at a time, and the flag is released however it ends');
+ assert.ok(hook.includes('controller.abort()'),'an unanswered quiet refresh is abandoned instead of holding the timer');
+ assert.ok(hook.includes('__MYTELDESK_WEBRTC_REFRESH_MS__'),'the browser suite can shorten the interval');
+ assert.equal(occurrences(hook,'visibilitychange'),0,'still no visibilitychange listener: a hidden tab never tears the call down');
+});
+
 // ── Source guard: WebPhone builds its peer connection configuration per instance ──
 test('webPhone has no module-level ICE list or peer connection constant and binds the per-instance one at every sip.js option site',()=>{
  const text=source('src/lib/webPhone.ts');
@@ -163,15 +220,25 @@ test('the softphone views never render the SIP identity (a sidecar id like 2w is
  }
 });
 
-// ── Locales: the nine softphone.webrtc texts in all six languages ──────────
-const WEBRTC_KEYS=['autoDisabled','pendingApply','provisionFailed','readyNow','retry','shadow','sharedExtension','title','unknown'];
+// ── Locales: the ten softphone.webrtc texts in all six languages ──────────
+const WEBRTC_KEYS=['autoDisabled','identityChanged','pendingApply','provisionFailed','readyNow','retry','shadow','sharedExtension','title','unknown'];
 const locale=lang=>JSON.parse(fs.readFileSync(path.join(frontend,'src/i18n/locales',lang,'translation.json'),'utf8')).softphone?.webrtc;
-test('all six locales carry the nine softphone.webrtc texts as non-empty strings',()=>{
+test('all six locales carry the ten softphone.webrtc texts as non-empty strings',()=>{
  for(const lang of ['ar','en','es','fa','pt','uk']){
   const webrtc=locale(lang);
   assert.ok(webrtc,`${lang} has softphone.webrtc`);
-  assert.deepEqual(Object.keys(webrtc),WEBRTC_KEYS,`${lang} has exactly the nine keys, alphabetical`);
+  assert.deepEqual(Object.keys(webrtc),WEBRTC_KEYS,`${lang} has exactly the ten keys, alphabetical`);
   for(const key of WEBRTC_KEYS)assert.ok(typeof webrtc[key]==='string'&&webrtc[key].trim()!=='',`${lang}.${key} is a non-empty string`);
+ }
+});
+test('the identity-changed line is word for word the canonical English and Persian one',()=>{
+ assert.equal(locale('en').identityChanged,"The browser phone's registration identity changed; registering again with the new one.");
+ assert.equal(locale('fa').identityChanged,'هویت ثبت\u200Cنام تلفن مرورگری تغییر کرد؛ با هویت تازه ثبت\u200Cنام می\u200Cشود.');
+ // The other four are translated, one sentence each: they end with a full stop and say "new".
+ for(const [lang,word] of [['ar','الجديدة'],['es','nueva'],['pt','nova'],['uk','новою']]){
+  const line=locale(lang).identityChanged;
+  assert.ok(line.includes(word),`${lang}.identityChanged speaks of the new identity`);
+  assert.match(line,/^[^\n]+\.$/u,`${lang}.identityChanged is one sentence ending with a full stop`);
  }
 });
 test('the English texts are the canonical ones',()=>{
@@ -188,8 +255,8 @@ test('the Persian texts are pure Persian: no Latin letter or digit, no dash, no 
 test('the Persian texts keep their ZWNJ',()=>{
  const fa=locale('fa');
  // One test per word, so a lost joiner names the key and the word.
- const words={autoDisabled:['راه\u200Cاندازی','وب\u200Cآر\u200Cتی\u200Cسی'],provisionFailed:['راه\u200Cاندازی'],
-  shadow:['فقط\u200Cخواندنی','وب\u200Cآر\u200Cتی\u200Cسی'],unknown:['می\u200Cکند']};
+ const words={autoDisabled:['راه\u200Cاندازی','وب\u200Cآر\u200Cتی\u200Cسی'],identityChanged:['ثبت\u200Cنام','می\u200Cشود'],
+  provisionFailed:['راه\u200Cاندازی'],shadow:['فقط\u200Cخواندنی','وب\u200Cآر\u200Cتی\u200Cسی'],unknown:['می\u200Cکند']};
  for(const [key,list] of Object.entries(words))for(const word of list)assert.ok(fa[key].includes(word),`fa.${key} lost a ZWNJ in "${word}"`);
  assert.ok(fa.autoDisabled.includes('\u200C')&&fa.shadow.includes('\u200C'));
  assert.ok(fa.unknown.includes('می\u200Cکند'));

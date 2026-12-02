@@ -413,6 +413,7 @@
     "lastCall": "Última llamada",
     "webrtc": {
       "autoDisabled": "La configuración automática de llamadas desde el navegador está desactivada. Pide al administrador que active WebRTC para esta extensión.",
+      "identityChanged": "La identidad de registro del teléfono del navegador ha cambiado; se registra de nuevo con la nueva.",
       "pendingApply": "La extensión ya está configurada para llamadas desde el navegador, pero la PBX aún no ha aplicado el cambio. Vuelve a intentarlo en un momento.",
       "provisionFailed": "La configuración de llamadas desde el navegador para esta extensión falló. Vuelve a intentarlo; si sigue fallando, entrega los detalles de abajo al administrador.",
       "readyNow": "Tu extensión ya está lista para llamadas desde el navegador.",

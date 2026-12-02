@@ -40,22 +40,30 @@ function responseFor(pathname,api){
  if(apiPath==='/api/analytics/overview')return{};
  return{};
 }
-async function withPage(run,{width=390,theme='light',api,lang='en'}={}){
+async function withPage(run,{width=390,theme='light',api,lang='en',refreshMs}={}){
  const context=await browser.newContext({viewport:{width,height:900},serviceWorkers:'block'});
  const requests=[],errors=[],sockets=[];
- await context.addInitScript(({user,theme,lang})=>{
+ /** What the page sent on the SIP sockets: `opens` lists them in order, by their 1-based position in `sockets`;
+    `frames` holds `{socket, text}` for every message. The REGISTER a socket carries names its SIP identity. */
+ const sip={opens:[],frames:[]};
+ await context.addInitScript(({user,theme,lang,refreshMs})=>{
   localStorage.setItem('opdesk_token','fixture-token');localStorage.setItem('opdesk_user',JSON.stringify(user));
   localStorage.setItem('opdesk:theme',theme);localStorage.setItem('opdesk-lang',lang);
   window.__workerRegistrations=[];
+  // The interval of the quiet WebRTC config refresh (30 s in the product), for the case that needs several.
+  if(refreshMs)window.__MYTELDESK_WEBRTC_REFRESH_MS__=refreshMs;
   if('serviceWorker' in navigator)Object.defineProperty(navigator.serviceWorker,'register',{value:async(url,options)=>{
    window.__workerRegistrations.push({url:String(url),scope:options?.scope||null});return{scope:new URL('./',new URL(url,location.href)).href};
   }});
- },{user,theme,lang});
+ },{user,theme,lang,refreshMs});
  await context.routeWebSocket('**/*',socket=>{
   const u=new URL(socket.url());sockets.push(u.href);
   // The SIP socket is held open and never answered: sip.js opens it and its REGISTER simply
   // stays pending (no error, no reconnect), which is all these cases need to observe.
-  if(u.pathname===sipPath&&u.origin.replace(/^ws/,'http')===origin)return;
+  if(u.pathname===sipPath&&u.origin.replace(/^ws/,'http')===origin){
+   sip.opens.push(sockets.length);socket.onMessage(message=>sip.frames.push({socket:sockets.length,text:String(message)}));
+   return;
+  }
   if(u.origin.replace(/^ws/,'http')!==origin||u.pathname!=='/MytellDesk/ws'){return socket.close();}
   socket.onMessage(message=>{let data;try{data=JSON.parse(String(message));}catch{}
    if(data&&Object.keys(data).length===1&&data.token==='fixture-token')socket.send(JSON.stringify({type:'initial_state',data:state}));
@@ -65,7 +73,12 @@ async function withPage(run,{width=390,theme='light',api,lang='en'}={}){
  await context.route('**/*',route=>{
   const request=route.request(),u=new URL(request.url());requests.push({path:u.pathname,type:request.resourceType(),method:request.method()});
   if(u.origin!==origin){result.blockedExternal.push(u.origin);return route.abort('blockedbyclient');}
-  if(/^\/(?:MytellDesk\/)?api\//.test(u.pathname))return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(responseFor(u.pathname,api))});
+  if(/^\/(?:MytellDesk\/)?api\//.test(u.pathname)){
+   // A per-page override may answer null: the request then fails, as it does when the server is unreachable.
+   const answer=responseFor(u.pathname,api);
+   if(answer===null)return route.abort('failed');
+   return route.fulfill({status:200,contentType:'application/json',body:JSON.stringify(answer)});
+  }
   if(!['GET','HEAD','OPTIONS'].includes(request.method()))throw new Error('Unexpected non-API fixture mutation');
   return route.continue();
  });
@@ -73,7 +86,7 @@ async function withPage(run,{width=390,theme='light',api,lang='en'}={}){
  try{
   await page.goto(origin+'/MytellDesk/extensions',{waitUntil:'networkidle',timeout:45000});
   await page.locator('.sidebar-nav').waitFor();await page.waitForTimeout(200);
-  await run(page,requests,sockets);assert.deepEqual(errors,[],'React runtime errors');
+  await run(page,requests,sockets,sip);assert.deepEqual(errors,[],'React runtime errors');
  }finally{result.errors.push(...errors);await context.close();}
 }
 async function hiddenTabStops(page,kind){
@@ -215,6 +228,51 @@ async function hiddenTabStops(page,kind){
   assert.equal(await page.locator('.softphone-webrtc-chip').count(),0);
   assert.equal(/(^|[^A-Za-z0-9])2w([^A-Za-z0-9]|$)/.test(await page.locator('body').innerText()),false,'the SIP identity 2w must not reach the screen');
  },{api:{...notReadyApi,'/api/auth/me':{...agentUser,extension:'2'},'/api/webrtc/config':()=>sidecarConfig()}}));
+ // ── The registration identity moves (08-02): the server hands the browser its companion endpoint ──
+ await check('a browser registered on 2 registers again under 2w when the server moves it, without a reload',()=>{
+  // The server answers the main endpoint once and its companion from the second call on.
+  let calls=0;const config=()=>++calls===1?{...webrtcConfig(true),extension:'2',display_extension:'2'}:sidecarConfig();
+  return withPage(async(page,requests,sockets,sip)=>{
+   await page.evaluate(()=>{window.__identityCase='alive';});
+   const configCalls=()=>requests.filter(r=>r.path==='/MytellDesk/api/webrtc/config').length;
+   // The start-up fetch, then four quiet refreshes 0.7 s apart: the first moves the identity, the other three answer the same.
+   // (The interval must stay well above 0.5 s: the page is opened on network idle, which a faster refresh never allows.)
+   for(let i=0;i<80&&configCalls()<5;i++)await page.waitForTimeout(100);
+   assert.ok(configCalls()>=5,`the page refreshed the config quietly (${configCalls()} calls)`);
+   await page.waitForTimeout(300);
+   const registersFor=(socket,user)=>sip.frames.filter(f=>f.socket===socket&&/^REGISTER /m.test(f.text)&&f.text.includes(`<sip:${user}@`));
+   assert.equal(sip.opens.length,2,'one registration on the main endpoint, one on its companion, and no more');
+   assert.equal(registersFor(sip.opens[0],'2').length,1,'the first socket registers 2');
+   assert.equal(registersFor(sip.opens[0],'2w').length,0);
+   assert.equal(registersFor(sip.opens[1],'2w').length,1,'the second socket registers 2w');
+   assert.equal(registersFor(sip.opens[1],'2').length,0);
+   assert.equal(await page.evaluate(()=>window.__identityCase),'alive','the page was not reloaded');
+   assert.equal(await page.locator('.softphone-webrtc-chip').count(),0,'both answers are ready, so no notice chip');
+   // One info line in the log says the registration moved.
+   await page.locator('.softphone-fab').click();await page.waitForTimeout(200);
+   await page.locator('.softphone-log-toggle').click();
+   const entries=page.locator('.softphone-log-content > div');
+   assert.equal(await entries.filter({hasText:'The browser phone\'s registration identity changed; registering again with the new one.'}).count(),1,'one info line');
+   assert.equal(await entries.filter({hasText:'Disconnecting (identity-changed)'}).count(),1,'the old phone was dropped for that reason, once');
+  },{api:{...notReadyApi,'/api/auth/me':{...agentUser,extension:'2'},'/api/webrtc/config':config},refreshMs:700});
+ });
+ await check('a quiet refresh that fails changes nothing: the phone stays registered and nothing registers again',()=>{
+  // Ready on the start-up fetch; the first quiet refresh gets no answer, the later ones answer the same config.
+  let calls=0;const config=()=>{calls++;return calls===2?null:{...webrtcConfig(true),extension:'2',display_extension:'2'};};
+  return withPage(async(page,requests,sockets,sip)=>{
+   const configCalls=()=>requests.filter(r=>r.path==='/MytellDesk/api/webrtc/config').length;
+   for(let i=0;i<80&&configCalls()<5;i++)await page.waitForTimeout(100);
+   assert.ok(configCalls()>=5,`the page went on refreshing after the failure (${configCalls()} calls)`);
+   await page.waitForTimeout(300);
+   assert.equal(sip.opens.length,1,'the registered phone was neither dropped nor replaced');
+   assert.equal(await page.locator('.softphone-webrtc-chip').count(),0,'a failed quiet refresh raises no error state');
+   await page.locator('.softphone-fab').click();await page.waitForTimeout(200);
+   await page.locator('.softphone-log-toggle').click();
+   const entries=page.locator('.softphone-log-content > div');
+   assert.equal(await entries.filter({hasText:'WebRTC config refresh failed'}).count(),1,'one warn line for the failed refresh');
+   assert.equal(await entries.filter({hasText:'identity-changed'}).count(),0,'nothing moved');
+  },{api:{...notReadyApi,'/api/auth/me':{...agentUser,extension:'2'},'/api/webrtc/config':config},refreshMs:700});
+ });
  if(result.blockedExternal.length)throw new Error('Fixture attempted an external request');
  console.log(JSON.stringify({pass:result.cases.filter(x=>x.pass).length,total:result.cases.length,output:out}));
  process.exitCode=result.cases.some(x=>!x.pass)?1:0;

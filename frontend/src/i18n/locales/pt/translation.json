@@ -413,6 +413,7 @@
     "lastCall": "Última chamada",
     "webrtc": {
       "autoDisabled": "A configuração automática de chamadas pelo navegador está desligada. Peça ao administrador para ativar o WebRTC neste ramal.",
+      "identityChanged": "A identidade de registro do telefone do navegador mudou; ele está registrando novamente com a nova.",
       "pendingApply": "O ramal já está configurado para chamadas pelo navegador, mas o PBX ainda não aplicou a alteração. Tente novamente em instantes.",
       "provisionFailed": "A configuração de chamadas pelo navegador para este ramal falhou. Tente novamente; se continuar falhando, envie os detalhes abaixo ao administrador.",
       "readyNow": "Seu ramal já está pronto para chamadas pelo navegador.",
