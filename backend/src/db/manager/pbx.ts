@@ -642,8 +642,16 @@ export async function setSipKeywordRow(
   return (await execute('UPDATE sip SET data = ? WHERE id = ? AND keyword = ?', [value, ext, keyword], conn)).affectedRows;
 }
 
-/** The stock plain Issabel profile: disable returns the endpoint to what Issabel created. */
+/**
+ * The stock plain Issabel profile: disable returns the endpoint to what Issabel created.
+ * `webrtc` comes first because the panel's own option keeps an endpoint on DTLS: measured on
+ * Issabel 5 with Asterisk 20.12.0 (2026-12-02), a `webrtc=yes` sip row loads the endpoint as
+ * WebRTC (dtls, ice, avpf, mux) even with every media row below set to no, while `webrtc=no`
+ * is neutral once those rows are off. The strict write inserts the row for an extension that
+ * never had one.
+ */
 export const ISSABEL_WEBRTC_OFF: [string, string][] = [
+  ['webrtc', 'no'],
   ['allow', ''],
   ['dtls_cert_file', ''],
   ['dtls_private_key', ''],
