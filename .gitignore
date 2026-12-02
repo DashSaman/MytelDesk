@@ -45,3 +45,7 @@ logs/
 *.p8
 credentials*
 installer-state*
+
+# Local planning state and security-scanner audit records (never published)
+.planning/
+.mimosa/
