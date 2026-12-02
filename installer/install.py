@@ -499,15 +499,41 @@ def check_ami_pjsip_reload(values):
         raise RuntimeError('AMI account {} lacks the command write class needed to reload PJSIP (write perm: {})'.format(name, ', '.join(classes) or 'none'))
 
 
+# The only hosts the installer downloads runtime files from: the private Node runtime and the
+# checksum-pinned Python wheels of the VAD environment.
+RUNTIME_DOWNLOAD_HOSTS = ('nodejs.org', 'files.pythonhosted.org')
+
+
+def runtime_download_host(url):
+    """Return the HTTPS host of a runtime download, or None for anything else."""
+    if not isinstance(url, str) or any(c.isspace() for c in url):
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    # Exact netloc: no user information, no port, no other spelling of the host.
+    if parts.scheme != 'https' or parts.netloc not in RUNTIME_DOWNLOAD_HOSTS or parts.query or parts.fragment:
+        return None
+    return parts.netloc
+
+
 def fetch_verified(url, path, expected):
-    if not url.startswith('https://') or not re.fullmatch('[0-9a-f]{64}', expected):
+    if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+        raise ValueError('Invalid runtime download')
+    host = runtime_download_host(url)
+    if host is None:
         raise ValueError('Invalid runtime download')
     h = hashlib.sha256()
-    with urlopen(url, timeout=60) as response, open(str(path), 'xb') as out:
-        while True:
-            block = response.read(1024 * 1024)
-            if not block: break
-            h.update(block); out.write(block)
+    with urlopen(url, timeout=60) as response:
+        # A redirect must not move the download to another host.
+        if runtime_download_host(response.geturl()) != host:
+            raise RuntimeError('Runtime download was redirected to another host')
+        with open(str(path), 'xb') as out:
+            while True:
+                block = response.read(1024 * 1024)
+                if not block: break
+                h.update(block); out.write(block)
     if h.hexdigest() != expected:
         path.unlink()
         raise RuntimeError('Runtime checksum mismatch')
