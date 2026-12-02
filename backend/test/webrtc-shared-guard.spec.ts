@@ -170,6 +170,26 @@ function sharedAgain(): void {
   asterisk.sidecars = [];
 }
 
+/**
+ * The PBX fake extension by extension, for tests with more than one shared endpoint: the set
+ * names the main endpoints Asterisk loads as plain, and an apply makes the extension being
+ * written plain, as it does on a real PBX.
+ */
+function plainEach(): Set<string> {
+  const plain = new Set<string>();
+  let written = '';
+  mocked(dbm.writeExtensionWebrtc).mockImplementation(async (ext: string) => {
+    written = ext;
+    return { ok: true };
+  });
+  mocked(reloadAsteriskSipDetail).mockImplementation(async () => {
+    plain.add(written);
+    return { ok: true, error: null };
+  });
+  mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext.endsWith('w') || !plain.has(ext) ? READY_DETAIL : PLAIN_DETAIL) }));
+  return plain;
+}
+
 /** Nothing was written to the PBX, nothing to the Desk's flag, no attempt was recorded. */
 function expectNothingWritten(): void {
   expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
@@ -456,15 +476,15 @@ describe('shared guard sweep', () => {
       { id: 2, username: 'agent5', extension: '5', is_active: 1 },
       { id: 3, username: 'agent7', extension: '7', is_active: 1 },
     ]);
-    asterisk.live = 'plain'; // 7 was repaired before: plain, its desk phone works
-    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({
-      ...(ext === '7' ? PLAIN_DETAIL : ext.endsWith('w') || asterisk.live === 'ready' ? READY_DETAIL : PLAIN_DETAIL),
-    }));
+    const plain = plainEach();
+    plain.add('7'); // repaired before: plain, its desk phone works
     guard.startSharedGuard();
-    // The first apply makes every main endpoint plain in this fake: only 2 is repaired, 5 reads plain afterwards.
-    expect(await guard.sweepShared()).toBe(1);
-    expect(mocked(dbm.writeExtensionWebrtc).mock.calls.map((call) => call[0])).toEqual(['2']);
-    expect(asterisk.sidecars).toEqual(['2']);
+    expect(await guard.sweepShared()).toBe(2); // 2 and 5 are shared and WebRTC; 7 is plain already
+    expect(mocked(dbm.writeExtensionWebrtc).mock.calls.map((call) => call[0])).toEqual(['2', '5']);
+    expect(asterisk.sidecars).toEqual(['2', '5']);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(2);
+    expect(await guard.sweepShared()).toBe(0); // nothing left to repair
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(2);
   });
 
   test('the sweep does not overlap', async () => {
@@ -509,6 +529,7 @@ describe('shared guard sweep', () => {
       return key in settings ? settings[key] : fallback;
     });
     const error = spyLog('services.webrtc_shared_guard', 'error');
+    plainEach();
     guard.startSharedGuard();
 
     expect(await guard.sweepShared()).toBe(1); // extension 5, although the check of extension 2 failed

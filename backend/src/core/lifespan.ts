@@ -9,7 +9,11 @@
  *   5. Call-recording dialplan (when enabled)
  *   6. AMI monitor -> state bridge, agent presence, background jobs (services/realtime.ts)
  *   7. WebRTC zombie guard (hangs up the calls of browser-only extensions that lost their contact)
+ *   8. WebRTC shared guard (gives a shared WebRTC-ready endpoint its plain profile back)
  * Shutdown runs the other way round and never throws.
+ *
+ * sip-push holds ONE ContactStatus listener: startup registers a dispatcher there that feeds
+ * both guards, and the zombie guard's stop removes it again.
  *
  * OPDESK_SHADOW=1 (core/shadow.ts) runs all of this against a copy of the app database
  * while refusing every PBX change, so it can sit beside the live instance.
@@ -27,6 +31,7 @@ import { enableMobileWake, enableQos, enableRecording, recordingHookConflicts } 
 import { startRealtime, stopRealtime } from '../services/realtime';
 import * as sipPush from '../services/sip-push';
 import { stopVadWorker } from '../services/vad-runner';
+import * as sharedGuard from '../services/webrtc-shared-guard';
 import * as zombieGuard from '../services/webrtc-zombie-guard';
 import { env } from './config';
 import { getLogger } from './logger';
@@ -153,6 +158,17 @@ export async function startup(): Promise<void> {
   // 7. After the realtime step, which it needs: the guard hangs up through runtime.monitor.
   await optional('WebRTC zombie guard', () => zombieGuard.startZombieGuard());
 
+  // 8. Right after it. The guard reads through the gateway's AMI client (step 4) and needs no
+  //    call monitor. sip-push holds ONE ContactStatus listener, so both guards share it: this
+  //    dispatcher takes the place of the one the zombie guard registered.
+  await optional('WebRTC shared guard', () => {
+    sharedGuard.startSharedGuard();
+    sipPush.setContactStatusListener((ev) => {
+      zombieGuard.onContactStatus(ev);
+      sharedGuard.onSharedContactStatus(ev);
+    });
+  });
+
   for (const [name, fn] of startupSteps) await optional(name, fn);
   log.info('Startup complete');
 }
@@ -168,7 +184,9 @@ export async function shutdown(): Promise<void> {
   };
   for (const [name, fn] of [...shutdownSteps].reverse()) await step(name, fn);
 
-  // Before the realtime step, so the guard stops before the monitor disconnects.
+  // Before the realtime step, so the guards stop before the monitor disconnects. The shared
+  // guard first: the zombie guard's stop removes the listener both share.
+  await step('WebRTC shared guard', () => sharedGuard.stopSharedGuard());
   await step('WebRTC zombie guard', () => zombieGuard.stopZombieGuard());
   await step('realtime', () => stopRealtime());
   // Close every open socket so clients reconnect to the next process.

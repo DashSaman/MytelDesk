@@ -26,10 +26,10 @@
  * the active Desk users (a sidecar is never an extension of a Desk user, and an extension that
  * has one is skipped anyway).
  *
- * A flapping desk phone can not make it write again and again (T-08-21): one check per
- * extension at a time, one timer per AOR, the retry memory of the readiness module, and a
- * repaired extension has a sidecar, which every later check skips. Every attempt writes one
- * log line and one audit row with the trigger `shared-guard` (T-08-23).
+ * A flapping desk phone can not make it write again and again: one check per extension at a
+ * time, one timer per AOR, the retry memory of the readiness module, and a repaired extension
+ * has a sidecar, which every later check skips. Every attempt writes one log line and one audit
+ * row with the trigger `shared-guard`, so a repair nobody asked for from a page is on record.
  *
  * The reads go through the gateway's AMI client (services/sip-push), which core/lifespan
  * starts before this guard; the guard needs no call monitor. Without that client every read
@@ -43,23 +43,170 @@
  * pure helper only; neither imports this module.
  */
 
+import { env } from '../core/config';
+import { getLogger } from '../core/logger';
+import { createTask } from '../core/py';
+import { shadowMode } from '../core/shadow';
+import * as dbm from '../db/db-manager';
 import type { AmiMessage } from './sip-push';
+import { reconcileSharedExtension } from './webrtc-readiness';
+import { activeDeskExtensions } from './webrtc-zombie-guard';
 
+const log = getLogger('services.webrtc_shared_guard');
+
+// ---------------------------------------------------------------------------
+// Constants and state
+// ---------------------------------------------------------------------------
+
+/**
+ * Seconds between a ContactStatus event and the check of its AOR. One registration is a burst
+ * of events (Created, Reachable, ...), so the burst collapses into one check; and a desk phone
+ * that reboots is unreachable for a moment. The live state read later decides, never the event.
+ */
 export const SHARED_GRACE_SECONDS = 10;
+
+/** Seconds between two sweeps over the extensions of the active Desk users. */
 export const SHARED_SWEEP_SECONDS = 300;
 
+/** AOR -> the timer that will check it. One per AOR: the earliest event wins. */
+const grace = new Map<string, ReturnType<typeof setTimeout>>();
+/** The extensions being checked right now: one check per extension at a time. */
+const checking = new Set<string>();
+/** The sweep interval while the guard runs. */
+let sweepTimer: ReturnType<typeof setInterval> | null = null;
+/** True while a sweep runs: one sweep at a time. */
+let sweeping = false;
+let running = false;
+
+/** A timer must never keep the process alive. unref() exists on Node, not under every fake timer. */
+function unrefTimer(timer: { unref?: () => void } | null | undefined): void {
+  if (timer && typeof timer.unref === 'function') timer.unref();
+}
+
+/**
+ * The PBX flavour the strict write needs: the PBX setting, else the environment -- the source
+ * the config route hands ensureExtensionWebrtc (softphone.controller pbxSetting). A service
+ * does not import a controller, so the rule is written out here.
+ */
+async function pbxFlavour(): Promise<string | null> {
+  return (await dbm.getSetting('PBX', env('PBX', ''))) || process.env.PBX || null;
+}
+
+// ---------------------------------------------------------------------------
+// The check
+// ---------------------------------------------------------------------------
+
+/**
+ * One check of one extension: the repair when the live state calls for it, else nothing.
+ * Answers true only when the browser was given the companion endpoint in this call -- false
+ * when the guard is not running, in shadow mode, while a check of this extension is already
+ * running, and when nothing was repaired. Never throws: a failed check must not take the
+ * server down, and the next trigger checks again.
+ */
 export async function checkSharedExtension(extension: string): Promise<boolean> {
-  return false;
+  const ext = String(extension ?? '').trim();
+  if (!ext || !running || shadowMode()) return false;
+  if (checking.has(ext)) return false;
+  checking.add(ext);
+  try {
+    const { repaired } = await reconcileSharedExtension(ext, await pbxFlavour());
+    return repaired;
+  } catch (e) {
+    log.error('shared guard: check of extension %s failed: %s', ext, e);
+    return false;
+  } finally {
+    checking.delete(ext);
+  }
 }
 
-export function onSharedContactStatus(ev: AmiMessage): void {}
+// ---------------------------------------------------------------------------
+// Triggers
+// ---------------------------------------------------------------------------
 
+/**
+ * A ContactStatus event of the gateway's AMI client: the AOR is checked once the grace period
+ * is over. One timer per AOR, so a burst of events (or a flapping contact) can not postpone
+ * the check forever. The event's content decides nothing -- the check reads the live state
+ * itself.
+ */
+export function onSharedContactStatus(ev: AmiMessage): void {
+  const aor = String(ev.AOR || ev.EndpointName || '').trim();
+  if (!aor || !running) return;
+  if (grace.has(aor)) return;
+  const timer = setTimeout(() => {
+    grace.delete(aor);
+    createTask(checkSharedExtension(aor));
+  }, SHARED_GRACE_SECONDS * 1000);
+  unrefTimer(timer);
+  grace.set(aor, timer);
+}
+
+// ---------------------------------------------------------------------------
+// The sweep (the safety net for an event that never reached the Desk)
+// ---------------------------------------------------------------------------
+
+/**
+ * The users' pass: check every extension of an active Desk user, one after the other, and
+ * answer how many were repaired. A sidecar (services/webrtc-sidecar) is never an extension of
+ * a Desk user, so there is no other pass. One sweep at a time: a second call while one runs
+ * answers 0 at once. A failed user read is logged and changes nothing.
+ */
 export async function sweepShared(): Promise<number> {
-  return 0;
+  if (!running || shadowMode()) return 0;
+  if (sweeping) return 0;
+  sweeping = true;
+  try {
+    const users = await dbm.getAllUsers();
+    let repaired = 0;
+    for (const extension of activeDeskExtensions(users)) {
+      if (await checkSharedExtension(extension)) repaired += 1;
+    }
+    return repaired;
+  } catch (e) {
+    log.error('shared guard: sweep failed: %s', e);
+    return 0;
+  } finally {
+    sweeping = false;
+  }
 }
 
-export function startSharedGuard(): void {}
+// ---------------------------------------------------------------------------
+// Start and stop
+// ---------------------------------------------------------------------------
 
-export function stopSharedGuard(): void {}
+/**
+ * Start the guard: it acts on the ContactStatus events from now on (through the dispatcher
+ * core/lifespan registers) and sweeps the active Desk users' extensions every
+ * SHARED_SWEEP_SECONDS. It needs no call monitor, only the gateway's AMI client, which
+ * core/lifespan starts before it.
+ */
+export function startSharedGuard(): void {
+  if (running) return;
+  running = true;
+  sweepTimer = setInterval(() => {
+    if (running) createTask(sweepShared());
+  }, SHARED_SWEEP_SECONDS * 1000);
+  unrefTimer(sweepTimer);
+  log.info('shared guard started (grace %ss, sweep every %ss)', SHARED_GRACE_SECONDS, SHARED_SWEEP_SECONDS);
+}
 
-export function resetSharedGuardForTests(): void {}
+/**
+ * Stop the guard: pending checks and the sweep interval are dropped, and no event is acted on
+ * any more. A check that is already reading Asterisk finishes on its own. Twice is harmless.
+ */
+export function stopSharedGuard(): void {
+  for (const timer of grace.values()) clearTimeout(timer);
+  grace.clear();
+  if (sweepTimer !== null) {
+    clearInterval(sweepTimer);
+    sweepTimer = null;
+  }
+  running = false;
+}
+
+/** The tests' reset: stopped, and no check and no sweep remembered as running. */
+export function resetSharedGuardForTests(): void {
+  stopSharedGuard();
+  checking.clear();
+  sweeping = false;
+}
