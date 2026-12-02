@@ -82,6 +82,21 @@ and refuse a redirect to another host. New tests: `tests/test_install_doctor.py`
 `tests/test_install_download_hosts.py`. The README gained a Persian upgrade guide (Section B), a
 description of the readiness behaviour of the browser phone and an English quick reference.
 
+**2026-12-03:** a live test on a deployed 1.2.0 showed that an extension made WebRTC-ready first and
+registered by a desk phone later was still answered `ready`, so the desk phone could not negotiate media.
+`GET /api/webrtc/config` now restores such an extension's plain media profile (the Issabel panel's WebRTC
+option is switched off as well, because Asterisk keeps an endpoint on DTLS while that option is on) before it
+hands the browser the companion endpoint, and an extension that has a companion endpoint always answers it
+when its main endpoint is WebRTC-ready. A new module, `backend/src/services/webrtc-shared-guard.ts`, runs the
+same repair without a browser: ten seconds after a contact status event of the extension and in a sweep every
+five minutes over the extensions of the active Desk users, both started and stopped by the application
+lifespan (`backend/src/core/lifespan.ts`) next to the zombie-call guard. The browser phone
+(`frontend/src/hooks/useWebPhone.ts`) refreshes its configuration every thirty seconds while it can connect,
+the page is visible and no call is active, and registers again when the server assigns another registration
+identity. Covered by the extended tests `backend/test/webrtc-readiness.spec.ts` and
+`backend/test/webrtc-zombie-guard.spec.ts`, the new test `backend/test/webrtc-shared-guard.spec.ts` and the
+extended node and browser tests of the frontend.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and
