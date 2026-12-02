@@ -8,6 +8,10 @@
  * profile, the sidecar step adds the companion to the Desk's block. No AMI, no database, no
  * host command, no file. The sidecar secret of the fixture is no password of any kind.
  *
+ * Issabel's SIP transports file is the one read that is mocked at fs (the readiness module
+ * reads it through fs.readFileSync, and gets its own copy of the fs namespace): that one path
+ * answers the text a test sets -- missing unless a test sets one -- and every other read is real.
+ *
  * Time is under the tests' control: it advances only through jest.advanceTimersByTimeAsync,
  * which also lets the promise chains of the mocks settle.
  *
@@ -20,6 +24,11 @@ const settings: Record<string, string> = {};
 const monitorFake = { sendActionWithEvents: jest.fn(), sendAsync: jest.fn() };
 const runtimeMock: { monitor: unknown } = { monitor: monitorFake };
 
+jest.mock('fs', () => {
+  const actual = jest.requireActual<typeof import('fs')>('fs');
+  const read = actual.readFileSync as unknown as (file: unknown, options?: unknown) => string | Buffer;
+  return { ...actual, readFileSync: jest.fn((file: unknown, options?: unknown) => read(file, options)) };
+});
 jest.mock('../src/db/db-manager', () => ({
   getSetting: jest.fn(),
   getAllUsers: jest.fn(),
@@ -72,17 +81,21 @@ jest.mock('../src/services/realtime', () => ({ startRealtime: jest.fn(), stopRea
 jest.mock('../src/services/vad-runner', () => ({ stopVadWorker: jest.fn() }));
 jest.mock('../src/core/system-logs', () => ({ sipTracer: { stop: jest.fn() } }));
 
+import * as fs from 'fs';
 import { getLogger, setLogLevel } from '../src/core/logger';
 import * as lifespan from '../src/core/lifespan';
 import * as dbm from '../src/db/db-manager';
 import { reloadAsteriskSipDetail } from '../src/services/dialplan';
 import * as sipPush from '../src/services/sip-push';
 import { endpointContacts, liveEndpointDetail, setContactStatusListener } from '../src/services/sip-push';
+import * as readiness from '../src/services/webrtc-readiness';
 import * as guard from '../src/services/webrtc-shared-guard';
 import { listSidecars, provisionSidecar } from '../src/services/webrtc-sidecar';
 import * as zombieGuard from '../src/services/webrtc-zombie-guard';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
+/** The real fs.readFileSync, for every file but the transports file. */
+const realReadFileSync: (...args: unknown[]) => unknown = jest.requireActual('fs').readFileSync;
 
 // ---------------------------------------------------------------------------
 // Fixtures: the values verified live on Asterisk 20.12.0 (Issabel 5)
@@ -111,6 +124,17 @@ const PLAIN_DETAIL: Record<string, string> = {
   Transport: 'transport-udp',
   Allow: '(ulaw|alaw|gsm)',
 };
+/**
+ * WebRTC media pinned to Issabel's UDP transport: what the live test of 2026-12-02 found on
+ * extension 6002. The browser registered over the WebSocket; Asterisk answered every inbound
+ * call with CONGESTION, since it cannot send to a WebSocket contact through a UDP transport.
+ */
+const PINNED_DETAIL: Record<string, string> = { ...READY_DETAIL, Transport: 'transport-udp' };
+/** Issabel's SIP transports file: the browser phone registers over the last two. */
+const ISSABEL_TRANSPORTS =
+  '[transport-udp]\ntype=transport\nprotocol=udp\nbind=0.0.0.0\n[transport-ws]\nprotocol=ws\nbind=0.0.0.0\n[transport-wss]\nprotocol=wss\nbind=0.0.0.0\n';
+/** Issabel's SIP transports file as a test sets it: its text, or missing (null). */
+let transportsFile: string | null = null;
 /** A desk phone registered on the extension, and a browser. */
 const DESK_CONTACT = { id: '2@10.0.0.9', uri: 'sip:2@10.0.0.9:5060;transport=udp', user_agent: 'Yealink T42S 66.84.0.25', expires: 600 };
 const WS_CONTACT = {
@@ -248,6 +272,17 @@ beforeEach(() => {
   });
   monitorFake.sendActionWithEvents.mockResolvedValue([]);
   monitorFake.sendAsync.mockResolvedValue(HANGUP_OK);
+  // No SIP transports file unless a test sets one: the endpoint's transport is not judged.
+  transportsFile = null;
+  mocked(fs.readFileSync).mockImplementation((file, options) => {
+    if (file === readiness.TRANSPORT_CONFIGURATION) {
+      if (transportsFile === null) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, open '${readiness.TRANSPORT_CONFIGURATION}'`), { code: 'ENOENT' });
+      }
+      return transportsFile;
+    }
+    return realReadFileSync(file, options);
+  });
 });
 
 afterEach(() => {
@@ -556,6 +591,80 @@ describe('shared guard sweep', () => {
     mocked(dbm.getAllUsers).mockResolvedValue([]);
     expect(await guard.sweepShared()).toBe(0);
     expect(dbm.getAllUsers).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A DTLS endpoint behind a non-WebSocket transport. The browser cannot use it, but it is the
+// DTLS media that breaks the desk phone: the guard repairs it like a usable one.
+// ---------------------------------------------------------------------------
+
+describe('shared guard: a DTLS endpoint behind a non-WebSocket transport', () => {
+  /** The main endpoint stays pinned while Asterisk loads it as WebRTC, and is plain once the apply landed; the companion is as ever. */
+  const pinned = () =>
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({
+      ...(ext.endsWith('w') || asterisk.live === 'ready' ? PINNED_DETAIL : PLAIN_DETAIL),
+    }));
+
+  test('a desk phone on it is repaired: the plain profile back, one apply, the companion, recorded under the guard', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    pinned();
+    guard.startSharedGuard();
+    expect(await guard.checkSharedExtension('2')).toBe(true);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('2', false, 'Issabel', { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(provisionSidecar).toHaveBeenCalledTimes(1);
+    expect(asterisk).toEqual({ live: 'plain', sidecars: ['2'] });
+    // The decision, the re-check after the apply, the companion.
+    expect(mocked(liveEndpointDetail).mock.calls.map((call) => call[0])).toEqual(['2', '2', '2w']);
+    const [, , opts] = mocked(dbm.insertAuditLog).mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(opts).toMatchObject({ actorExt: null, actorUserId: null, entityId: '2', summary: 'shared-extension repair: sidecar' });
+    expect(JSON.parse(opts.detail as string)).toMatchObject({ trigger: 'shared-guard', provisioning: 'sidecar' });
+    // Repaired: the companion stands, and the next check reads nothing.
+    expect(await guard.checkSharedExtension('2')).toBe(false);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+  });
+
+  const steadyCases: Array<[string, typeof DESK_CONTACT[] | null]> = [
+    ['browsers only', [WS_CONTACT]],
+    ['no contact', []],
+    ['unknown devices', null],
+  ];
+  test.each(steadyCases)('%s on it: nothing to repair, the endpoint is left as it is', async (_why, contacts) => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    pinned();
+    mocked(endpointContacts).mockResolvedValue(contacts);
+    guard.startSharedGuard();
+    expect(await guard.checkSharedExtension('2')).toBe(false);
+    expectNothingWritten();
+  });
+
+  test('a plain endpoint behind the same transport is not repaired: it has no DTLS media to give back', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    asterisk.live = 'plain';
+    pinned();
+    guard.startSharedGuard();
+    expect(await guard.checkSharedExtension('2')).toBe(false);
+    expectNothingWritten();
+  });
+
+  test('no transports file: the endpoint answers ready as before, and a desk phone on it is repaired on the media alone', async () => {
+    pinned();
+    guard.startSharedGuard();
+    expect(await guard.checkSharedExtension('2')).toBe(true);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('2', false, 'Issabel', { fixCodecs: false });
+  });
+
+  test('through the lifespan listener, on the ContactStatus event of the desk phone', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    pinned();
+    await lifespan.startup();
+    registeredListener()({ ...REGISTERED });
+    await jest.advanceTimersByTimeAsync(BOTH_GRACE);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('2', false, 'Issabel', { fixCodecs: false });
+    expect(asterisk).toEqual({ live: 'plain', sidecars: ['2'] });
+    // A device is registered: the zombie guard has nobody to hang up on.
+    expect(monitorFake.sendActionWithEvents).not.toHaveBeenCalled();
   });
 });
 

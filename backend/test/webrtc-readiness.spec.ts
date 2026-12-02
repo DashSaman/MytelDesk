@@ -4,7 +4,9 @@
  * dialplan and sip-push modules. No AMI, no database, no host command.
  *
  * The certificate the tests need is a file in a fresh temp directory: nothing here relies on
- * a path of the machine the suite runs on.
+ * a path of the machine the suite runs on. Issabel's SIP transports file is not a file at all:
+ * fs.readFileSync answers a text for that one path (missing, unless a test sets one) and reads
+ * everything else for real.
  */
 
 import * as fs from 'fs';
@@ -15,6 +17,14 @@ const settings: Record<string, string> = {};
 /** The service's monotonic clock, under the tests' control (the retry window). */
 let now = 1000;
 
+// fs.readFileSync is the service's one way to the SIP transports file. The service gets its own
+// copy of the fs namespace (esModuleInterop), so a spy on this file's copy would not reach it:
+// the module is mocked, and everything but that one file is read for real.
+jest.mock('fs', () => {
+  const actual = jest.requireActual<typeof import('fs')>('fs');
+  const read = actual.readFileSync as unknown as (file: unknown, options?: unknown) => string | Buffer;
+  return { ...actual, readFileSync: jest.fn((file: unknown, options?: unknown) => read(file, options)) };
+});
 jest.mock('../src/db/db-manager', () => ({
   getSetting: jest.fn(async (key: string, fallback: string | null = null) => (key in settings ? settings[key] : fallback)),
   getExtensionSipProfile: jest.fn(),
@@ -39,6 +49,8 @@ import { amiAction, endpointContacts, liveEndpointDetail } from '../src/services
 import * as readiness from '../src/services/webrtc-readiness';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
+/** The real fs.readFileSync, for every file but the transports file. */
+const realReadFileSync: (...args: unknown[]) => unknown = jest.requireActual('fs').readFileSync;
 const EXT = '100';
 const PEM = '/etc/asterisk/keys/asterisk.pem';
 /** The verified WebSocket contact of a SIP.js browser. */
@@ -117,6 +129,29 @@ const PROFILE_PLAIN: Record<string, string> = {
 };
 const contact = (uri: string, user_agent = '') => ({ id: uri, uri, user_agent, expires: 600 });
 
+/**
+ * Issabel's SIP transports file as the live test of 2026-12-02 found it on the owner's server:
+ * the file the installer's check_webrtc_transport reads first for the browser phone's
+ * WebSocket transport.
+ */
+const ISSABEL_TRANSPORTS = [
+  '[transport-udp]',
+  'type=transport',
+  'protocol=udp',
+  'bind=0.0.0.0',
+  '; the browser phone registers over these two',
+  '[transport-ws]',
+  'protocol=ws',
+  'bind=0.0.0.0',
+  '[transport-wss]',
+  'protocol=wss',
+  'bind=0.0.0.0',
+  '',
+].join('\n');
+const ISSABEL_PROTOCOLS = { 'transport-udp': 'udp', 'transport-ws': 'ws', 'transport-wss': 'wss' };
+/** Issabel's SIP transports file as a test sets it: its text, or missing (null). */
+let transportsFile: string | null = null;
+
 const ENV_KEYS = ['OPDESK_SHADOW', 'WEBRTC_AUTO_PROVISION'];
 const savedEnv: Record<string, string | undefined> = {};
 let tmpDir = '';
@@ -164,6 +199,17 @@ beforeEach(() => {
   mocked(dbm.insertAuditLog).mockResolvedValue(true);
   mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_PLAIN });
   mocked(dbm.getPbxDefaultCodecs).mockResolvedValue(['ulaw', 'alaw']);
+  // No SIP transports file unless a test sets one: the transport is not judged, as before it was.
+  transportsFile = null;
+  mocked(fs.readFileSync).mockImplementation((file, options) => {
+    if (file === readiness.TRANSPORT_CONFIGURATION) {
+      if (transportsFile === null) {
+        throw Object.assign(new Error(`ENOENT: no such file or directory, open '${readiness.TRANSPORT_CONFIGURATION}'`), { code: 'ENOENT' });
+      }
+      return transportsFile;
+    }
+    return realReadFileSync(file, options);
+  });
 });
 
 afterEach(() => jest.restoreAllMocks());
@@ -185,8 +231,12 @@ describe('readiness helpers', () => {
       rtcp_mux: true,
       certificate: true,
       codecs: ['ulaw', 'alaw', 'gsm', 'opus', 'g729'],
+      transport: '',
     });
     expect(readiness.isWebRTCReady(facts)).toBe(true);
+    // The endpoint's transport option: empty when it names none (Asterisk follows each contact's own).
+    expect(readiness.readinessFromLiveDetail({ ...LIVE_READY, Transport: ' transport-udp ' }).transport).toBe('transport-udp');
+    expect(readiness.readinessFromLiveDetail(null).transport).toBe('');
   });
 
   test('the certificate: a generated one needs no file, a configured one has to be readable', () => {
@@ -223,8 +273,100 @@ describe('readiness helpers', () => {
     ['without rtcp-mux', { rtcp_mux: false }],
     ['without a usable certificate', { certificate: false }],
   ])('an endpoint is not ready %s', (_why, over) => {
-    const facts = { media_encryption: 'dtls', ice: true, avpf: true, rtcp_mux: true, certificate: true, codecs: ['opus'], ...over };
+    const facts = { media_encryption: 'dtls', ice: true, avpf: true, rtcp_mux: true, certificate: true, codecs: ['opus'], transport: '', ...over };
     expect(readiness.isWebRTCReady(facts)).toBe(false);
+  });
+
+  test('the transport: WebRTC media behind a non-WebSocket transport is not ready once the protocol is known', () => {
+    const pinned = readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: certFile, Transport: 'transport-udp' });
+    expect(readiness.isWebRTCReady(pinned)).toBe(true); // no protocols read: the answer there was before
+    expect(readiness.isWebRTCReady(pinned, ISSABEL_PROTOCOLS)).toBe(false);
+    const withTransport = (transport: string) => readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: certFile, Transport: transport });
+    expect(readiness.isWebRTCReady(withTransport(''), ISSABEL_PROTOCOLS)).toBe(true);
+    expect(readiness.isWebRTCReady(withTransport('transport-wss'), ISSABEL_PROTOCOLS)).toBe(true);
+    expect(readiness.isWebRTCReady(withTransport('transport-xyz'), ISSABEL_PROTOCOLS)).toBe(true); // the file does not list it
+    // The database profile is judged by the same rule, on its transport row.
+    expect(readiness.isWebRTCReady(readiness.readinessFromProfile({ ...PROFILE_READY, transport: 'transport-udp' }), ISSABEL_PROTOCOLS)).toBe(false);
+    expect(readiness.isWebRTCReady(readiness.readinessFromProfile({ ...PROFILE_READY, transport: 'transport-ws' }), ISSABEL_PROTOCOLS)).toBe(true);
+  });
+
+  test('parseTransportProtocols: Issabel\'s transports file as "transport name -> protocol"', () => {
+    expect(readiness.parseTransportProtocols(ISSABEL_TRANSPORTS)).toEqual(ISSABEL_PROTOCOLS);
+  });
+
+  test('parseTransportProtocols: comments, blank lines, spaces and case; a section without a protocol is absent', () => {
+    const text = [
+      '; written by Issabel',
+      '   ; protocol=tcp',
+      'Protocol = ws',
+      '',
+      '  [ Transport-UDP ]  ',
+      'type = transport',
+      ' Protocol = UDP ; the desk phones',
+      'bind=0.0.0.0',
+      '',
+      '[transport-tcp]',
+      'type=transport',
+      '   ',
+      '[transport-wss]',
+      'PROTOCOL = WSS',
+      '#include other.conf',
+      '[transport-none]',
+      'type=transport',
+      'bind=0.0.0.0',
+      '[transport-empty]',
+      'protocol=',
+    ].join('\r\n');
+    expect(readiness.parseTransportProtocols(text)).toEqual({ 'transport-udp': 'udp', 'transport-wss': 'wss' });
+    expect(readiness.parseTransportProtocols('')).toEqual({});
+    expect(readiness.parseTransportProtocols('; nothing but a comment\n\n')).toEqual({});
+  });
+
+  test('transportUsable: no transport or a WebSocket one is usable, another known protocol is not, an unknown name changes nothing', () => {
+    const known = { ...ISSABEL_PROTOCOLS, 'transport-tcp': 'tcp', 'transport-tls': 'tls', 'transport-tcpd': 'tcpd', 'transport-udptl': 'udptl' };
+    expect(readiness.transportUsable('', known)).toBe(true);
+    expect(readiness.transportUsable('   ', known)).toBe(true);
+    for (const name of ['transport-ws', 'transport-wss', ' Transport-WSS ']) expect(readiness.transportUsable(name, known)).toBe(true);
+    for (const name of ['transport-udp', 'transport-tcp', 'transport-tls', 'transport-tcpd', 'transport-udptl']) {
+      expect(readiness.transportUsable(name, known)).toBe(false);
+    }
+    expect(readiness.transportUsable('transport-xyz', known)).toBe(true);
+    expect(readiness.transportUsable('transport-udp', {})).toBe(true); // nothing was read that could judge it
+  });
+
+  test('loadTransportProtocols: read again on every call; a missing or unreadable file is an empty map and ONE debug line', () => {
+    expect(readiness.TRANSPORT_CONFIGURATION).toBe('/etc/asterisk/pjsip_transport_additional.conf');
+    const file = path.join(tmpDir, 'pjsip_transport_additional.conf');
+    const debug = jest.spyOn(getLogger('services.webrtc_readiness'), 'debug');
+    // Missing (twice: one line for the process), and a path that is not a file at all.
+    expect(readiness.loadTransportProtocols(file)).toEqual({});
+    expect(readiness.loadTransportProtocols(file)).toEqual({});
+    expect(readiness.loadTransportProtocols(tmpDir)).toEqual({});
+    expect(debug).toHaveBeenCalledTimes(1);
+    // An empty file is no error: there is simply nothing named.
+    fs.writeFileSync(file, '');
+    expect(readiness.loadTransportProtocols(file)).toEqual({});
+    expect(debug).toHaveBeenCalledTimes(1);
+    // Nothing is cached: what the administrator changed is seen at once.
+    fs.writeFileSync(file, ISSABEL_TRANSPORTS);
+    expect(readiness.loadTransportProtocols(file)).toEqual(ISSABEL_PROTOCOLS);
+    fs.writeFileSync(file, '[transport-ws]\nprotocol=ws\n');
+    expect(readiness.loadTransportProtocols(file)).toEqual({ 'transport-ws': 'ws' });
+    expect(debug).toHaveBeenCalledTimes(1);
+    // Without a path it is Issabel's file the service reads the protocols from.
+    transportsFile = ISSABEL_TRANSPORTS;
+    expect(readiness.loadTransportProtocols()).toEqual(ISSABEL_PROTOCOLS);
+    transportsFile = null;
+    expect(readiness.loadTransportProtocols()).toEqual({});
+  });
+
+  test('dtlsMedia: null without facts, else whether the endpoint requires DTLS media', () => {
+    expect(readiness.dtlsMedia(null)).toBeNull();
+    expect(readiness.dtlsMedia(undefined)).toBeNull();
+    expect(readiness.dtlsMedia(readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: certFile }))).toBe(true);
+    // The transport, the certificate and the rest decide nothing here: the media alone breaks a desk phone.
+    expect(readiness.dtlsMedia(readiness.readinessFromLiveDetail({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'No', Transport: 'transport-udp' }))).toBe(true);
+    expect(readiness.dtlsMedia(readiness.readinessFromLiveDetail(LIVE_PLAIN))).toBe(false);
   });
 
   test('readinessFromProfile reads the Issabel and the FreePBX spelling of the keywords', () => {
@@ -236,7 +378,9 @@ describe('readiness helpers', () => {
       rtcp_mux: true,
       certificate: true,
       codecs: ['opus', 'ulaw'],
+      transport: '',
     });
+    expect(readiness.readinessFromProfile(PROFILE_PLAIN).transport).toBe('transport-udp');
     const freepbx = readiness.readinessFromProfile({
       secret: 's3cret',
       media_encryption: 'dtls',
@@ -259,6 +403,7 @@ describe('readiness helpers', () => {
       rtcp_mux: false,
       certificate: false,
       codecs: [],
+      transport: '',
     });
   });
 
@@ -972,20 +1117,172 @@ describe('a WebRTC-ready endpoint a desk phone is registered on', () => {
   });
 
   const cases: Array<[boolean, string, Parameters<typeof readiness.needsSharedRepair>[0]]> = [
-    [true, 'a desk phone on a WebRTC-ready endpoint', { sidecar: false, liveReady: true, contacts: [contact(DESK_URI)] }],
-    [true, 'a browser and a desk phone', { sidecar: false, liveReady: true, contacts: [contact(WS_URI), contact(DESK_URI)] }],
-    [true, 'a mobile app (a pn-* URI over TCP)', { sidecar: false, liveReady: true, contacts: [contact(PN_URI, 'Medut/1.0 (android)')] }],
-    [true, 'a registration by IP, no transport named', { sidecar: false, liveReady: true, contacts: [contact('sip:100@10.0.0.9')] }],
-    [false, 'a sidecar exists', { sidecar: true, liveReady: true, contacts: [contact(DESK_URI)] }],
-    [false, 'the endpoint Asterisk loaded is plain', { sidecar: false, liveReady: false, contacts: [contact(DESK_URI)] }],
-    [false, 'the live state is unknown', { sidecar: false, liveReady: null, contacts: [contact(DESK_URI)] }],
-    [false, 'no contact', { sidecar: false, liveReady: true, contacts: [] }],
-    [false, 'browsers only', { sidecar: false, liveReady: true, contacts: [contact(WS_URI)] }],
-    [false, 'the devices are unknown', { sidecar: false, liveReady: true, contacts: null }],
-    [false, 'the devices were not read', { sidecar: false, liveReady: true, contacts: undefined }],
+    [true, 'a desk phone on a usable WebRTC endpoint', { sidecar: false, dtlsMedia: true, contacts: [contact(DESK_URI)] }],
+    [true, 'a browser and a desk phone', { sidecar: false, dtlsMedia: true, contacts: [contact(WS_URI), contact(DESK_URI)] }],
+    [true, 'a mobile app (a pn-* URI over TCP)', { sidecar: false, dtlsMedia: true, contacts: [contact(PN_URI, 'Medut/1.0 (android)')] }],
+    [true, 'a registration by IP, no transport named', { sidecar: false, dtlsMedia: true, contacts: [contact('sip:100@10.0.0.9')] }],
+    [false, 'a sidecar exists', { sidecar: true, dtlsMedia: true, contacts: [contact(DESK_URI)] }],
+    [false, 'the endpoint Asterisk loaded is plain', { sidecar: false, dtlsMedia: false, contacts: [contact(DESK_URI)] }],
+    [false, 'the live state is unknown', { sidecar: false, dtlsMedia: null, contacts: [contact(DESK_URI)] }],
+    [false, 'no contact', { sidecar: false, dtlsMedia: true, contacts: [] }],
+    [false, 'browsers only', { sidecar: false, dtlsMedia: true, contacts: [contact(WS_URI)] }],
+    [false, 'the devices are unknown', { sidecar: false, dtlsMedia: true, contacts: null }],
+    [false, 'the devices were not read', { sidecar: false, dtlsMedia: true, contacts: undefined }],
   ];
   test.each(cases)('needsSharedRepair is %s: %s', (expected, _why, input) => {
     expect(readiness.needsSharedRepair(input)).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// An endpoint with WebRTC media whose transport names one of Issabel's non-WebSocket transports
+// (the panel's own `transport=transport-udp`). The live test of 2026-12-02 on the final 1.2.0
+// build: answered `ready`, the browser registered over the WebSocket, and every inbound call
+// failed with CONGESTION at once -- Asterisk cannot send to a WebSocket contact through a UDP
+// transport. The outbound direction worked, so nothing told the user.
+// ---------------------------------------------------------------------------
+
+describe('an endpoint with WebRTC media behind a non-WebSocket transport', () => {
+  const ensure = (over: Partial<readiness.EnsureInput> = {}) => readiness.ensureExtensionWebrtc({ extension: EXT, pbx: 'Issabel', ...over });
+  const manual = (enabled: boolean) => readiness.setExtensionWebrtcManual(EXT, enabled, 'Issabel');
+  /** WebRTC media pinned to Issabel's UDP transport: what Asterisk loaded for extension 6002. */
+  const PINNED = (): Record<string, string> => ({ ...LIVE_READY, DtlsCertFile: certFile, Transport: 'transport-udp' });
+  /** The same media on a usable endpoint: what the tier-1 write leaves behind (it blanks the transport). */
+  const USABLE = (): Record<string, string> => ({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' });
+  const SIDECAR_LIVE = (): Record<string, string> => ({ ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile });
+  const DESK = [contact(DESK_URI, 'Yealink T42S 66.84.0.25')];
+  const SIDECAR = { extension: '100w', secret: expect.stringMatching(/^[A-Za-z0-9]{24}$/) };
+  const REPAIRED: readiness.EnsureResult = { webrtc_ready: true, provisioning: 'sidecar', notice: null, source: 'live', sidecar: SIDECAR };
+  const READY: readiness.EnsureResult = { webrtc_ready: true, provisioning: 'ready', notice: null, source: 'live', sidecar: null };
+  const auditRow = () => (mocked(dbm.insertAuditLog).mock.calls[0] as [string, string, Record<string, unknown>])[2];
+  /** The live state as the repair finds it and leaves it: pinned, plain once the apply landed, then the companion. */
+  const repairable = () =>
+    mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(PINNED()).mockResolvedValueOnce({ ...LIVE_PLAIN }).mockResolvedValue(SIDECAR_LIVE());
+  const noWrites = () => {
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(fs.existsSync(confPath)).toBe(false);
+  };
+  // A queued live answer a test did not consume must not leak into the next test (clearAllMocks keeps the queue).
+  afterEach(() => mocked(liveEndpointDetail).mockReset());
+
+  test('no desk phone: provisioned -- the tier-1 write blanks the transport, and the live re-check judges it', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(PINNED()).mockResolvedValue(USABLE());
+    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live', sidecar: null });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false }); // the live Allow list has opus
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'yes');
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(mocked(liveEndpointDetail).mock.calls.map((c) => c[0])).toEqual([EXT, EXT]);
+    expect(fs.existsSync(confPath)).toBe(false);
+  });
+
+  test('no desk phone, and Asterisk still shows the transport after the write: pending_apply, never provisioned', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    mocked(liveEndpointDetail).mockResolvedValue(PINNED());
+    const out = await ensure();
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'pending_apply', notice: { code: 'webrtc.pendingApply' } });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
+    expect(fs.existsSync(confPath)).toBe(false);
+  });
+
+  test('a desk phone: the repair -- the plain profile back, applied, and the sidecar once Asterisk shows it plain', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    const errors = errorLines();
+    const out = await ensure({ actor: { actorExt: EXT, actorUserId: 7 } });
+    expect(out).toEqual(REPAIRED);
+    // What keeps the browser from using the endpoint is no reason to leave the desk phone on DTLS:
+    // the main endpoint is written back, ONE apply, the live re-check only after it.
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(mocked(liveEndpointDetail).mock.calls.map((c) => c[0])).toEqual([EXT, EXT, '100w']);
+    expect(mocked(dbm.setUsersWebrtcFlag).mock.calls).toEqual([[EXT, 'no'], [EXT, 'sidecar']]);
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 100w\n[100w]\n');
+    expect(astdb.get('AMPUSER/100/device')).toBe('100&100w');
+    // One attempt, one audit row, with the trigger of the request; the secret never reaches it.
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({ actorExt: EXT, actorUserId: 7, entityId: EXT, summary: 'auto-provision WebRTC: sidecar' });
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'webrtc-config', provisioning: 'sidecar' });
+    expect(String(auditRow().detail)).not.toContain(out.sidecar?.secret);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  test('a desk phone, and Asterisk still shows the DTLS endpoint after the write (its transport included): pending_apply, no sidecar', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    // Still not usable -- but still DTLS, which is what breaks the desk phone: the endpoint is
+    // not proven plain, so the companion is not given.
+    mocked(liveEndpointDetail).mockResolvedValue(PINNED());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'pending_apply', notice: { code: 'webrtc.pendingApply' } });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(mocked(dbm.setUsersWebrtcFlag).mock.calls).toEqual([[EXT, 'no']]);
+    expect(fs.existsSync(confPath)).toBe(false);
+    expect(amiAction).not.toHaveBeenCalled();
+  });
+
+  test('the shared-extension guard\'s own decision reads the protocols too: repaired without any browser', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await readiness.reconcileSharedExtension(EXT, 'Issabel')).toEqual({ repaired: true, result: REPAIRED });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'shared-guard', provisioning: 'sidecar' });
+  });
+
+  test('the manual toggle on repairs it too when a desk phone is registered: never the sidecar on a DTLS endpoint', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await manual(true)).toEqual(REPAIRED);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'webrtc-toggle', provisioning: 'sidecar' });
+  });
+
+  test('the manual toggle on without a desk phone: the endpoint itself is converted, provisioned once the transport is gone', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(PINNED()).mockResolvedValue(USABLE());
+    expect(await manual(true)).toEqual({ webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live', sidecar: null });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
+    expect(fs.existsSync(confPath)).toBe(false);
+  });
+
+  test('a WebSocket transport the file knows (Issabel\'s transport-wss): ready, and nothing is written', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_READY, DtlsCertFile: certFile, Transport: 'transport-wss' });
+    expect(await ensure()).toEqual(READY);
+    noWrites();
+  });
+
+  test('a transport the file does not list: ready, and nothing is written', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_READY, DtlsCertFile: certFile, Transport: 'transport-xyz' });
+    expect(await ensure()).toEqual(READY);
+    noWrites();
+  });
+
+  test('no transports file (another PBX flavour, a Desk that cannot read it): the answer is what it was before', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(PINNED());
+    expect(await ensure()).toEqual(READY);
+    noWrites();
+    // A desk phone is repaired then as before, on the media alone.
+    mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(PINNED()).mockResolvedValueOnce({ ...LIVE_PLAIN }).mockResolvedValue(SIDECAR_LIVE());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await ensure()).toEqual(REPAIRED);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+  });
+
+  test('AMI silent: a ready profile pinned to the UDP transport is not ready either, and the tier-1 write runs', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_READY, transport: 'transport-udp' });
+    expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'pending_apply', source: 'database' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
   });
 });
 
