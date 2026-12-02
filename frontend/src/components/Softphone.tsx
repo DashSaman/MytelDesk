@@ -504,7 +504,7 @@ export function Softphone() {
       {/* Why the browser phone cannot be used (WEBRTC-07): the full reason, with retry. */}
       {notice && (
         <Alert
-          className="softphone-alert"
+          className="softphone-alert softphone-webrtc-alert"
           tone="warning"
           action={
             <button
