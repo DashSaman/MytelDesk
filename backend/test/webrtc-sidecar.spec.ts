@@ -91,8 +91,8 @@ function refusing(action: string, instead: AmiResult | null = REFUSED) {
 const FOREIGN_BEFORE = '# maintained by hand\n[foreign-endpoint]\ntype=endpoint\n\n';
 const FOREIGN_AFTER = '\n[another-endpoint]\ntype=endpoint\n';
 
-const ANN: sidecar.SidecarGroup = { extension: '2', secret: 'fixture-secret-of-ext-2', calleridName: 'Ann', context: 'from-internal', mailboxes: '2@device' };
-const BOB: sidecar.SidecarGroup = { extension: '6002', secret: 'fixture-secret-of-6002', calleridName: 'Bob', context: 'from-internal', mailboxes: '6002@device' };
+const ANN: sidecar.SidecarGroup = { extension: '2', secret: 'fixture-ann', calleridName: 'Ann', context: 'from-internal', mailboxes: '2@device' };
+const BOB: sidecar.SidecarGroup = { extension: '6002', secret: 'fixture-bob', calleridName: 'Bob', context: 'from-internal', mailboxes: '6002@device' };
 const OPTS = { displayName: 'Ann', context: 'from-internal', mailboxes: '2@device' };
 
 /** A file with foreign lines around a block that holds exactly these rendered groups. */
@@ -203,7 +203,7 @@ describe('sidecar config block', () => {
         'type=auth',
         'auth_type=userpass',
         'username=2w',
-        'password=fixture-secret-of-ext-2',
+        `password=${ANN.secret}`,
         '',
         '[2w]',
         'type=aor',
