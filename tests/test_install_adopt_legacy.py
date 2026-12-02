@@ -1,4 +1,5 @@
 """Legacy (1.1.0-era) adoption against an isolated filesystem and fake commands."""
+import contextlib
 import importlib.util
 import io
 import json
@@ -646,18 +647,98 @@ class AdoptLegacyTests(unittest.TestCase):
                           'sip_ws_upgrade', 'dtls_certificate', 'pjsip_custom_writable', 'ami_pjsip_reload', 'db_grants'])
         self.assertNotIn('legacy-database-secret', output.getvalue())
 
-    def test_rollback_refuses_on_an_adopted_installation_without_changing_anything(self):
-        # The journal of an adoption never held the 1.1.0-era unit file or Apache file:
-        # restoring that journal alone would leave the host without any Desk.
+    # ---- Plan 07-04 Task 1: myteldesk rollback after an adoption ----
+
+    def rollback(self):
+        # restore_current() unlinks a symlink. The Windows fixture has none: its pointer is a plain
+        # file, which answers is_symlink() for the length of this call only.
+        output = io.StringIO()
+        patches = [mock.patch('sys.stdout', output)]
+        if os.name == 'nt': patches.append(mock.patch.object(Path, 'is_symlink', lambda path: path.name == 'current'))
+        with contextlib.ExitStack() as stack:
+            for patch in patches: stack.enter_context(patch)
+            mod.rollback()
+        return output.getvalue()
+
+    def test_rollback_returns_to_the_previous_unit_after_an_adoption(self):
+        self.adopt()
+        journal = Path(self.state()['last_journal']).parent
+        self.calls.clear()
+        output = self.rollback()
+        # The 1.1.0-era installation is back byte for byte, and nothing of the installer remains.
+        self.assert_legacy_untouched()
+        for path in (self.env, self.unit, self.proxy, self.wrapper, self.ami, self.state_file, self.root / 'current'):
+            self.assertFalse(path.exists(), str(path))
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        self.assertEqual(self.custom.read_bytes(), LEGACY_MANAGER_TEXT.encode('utf-8'))
+        self.assertEqual(self.legacy_node.read_bytes(), b'legacy-node')
+        for argv in (['systemctl', 'stop', 'myteldesk'], ['systemctl', 'disable', 'myteldesk'],
+                     ['systemctl', 'enable', 'mytellpbx-opdesk'], ['systemctl', 'start', 'mytellpbx-opdesk']):
+            self.assertIn(argv, self.calls)
+        # The new unit is stopped before the previous one is enabled or started, and never started again.
+        self.assertLess(self.position(['systemctl', 'stop', 'myteldesk']), self.position(['systemctl', 'enable', 'mytellpbx-opdesk']))
+        self.assertNotIn(['systemctl', 'start', 'myteldesk'], self.calls)
+        self.assertNotIn('myteldesk', self.active); self.assertIn('mytellpbx-opdesk', self.active)
+        # The manager account of the adoption left Asterisk with its file.
+        self.assertEqual(self.calls.count(['asterisk', '-rx', 'manager reload']), 1)
+        self.assertEqual(mod.apply_native_recording.call_count, 2)  # the adoption and the rollback
+        self.recording.before_restore.assert_called_once_with(); self.recording.after_restore.assert_called_once_with()
+        self.assertIn('Previous Desk unit restored and healthy. Database data retained; adoption backups are in ' + str(journal), output)
+        # The record of the 1.1.0-era installation stays on disk, private, with its copies.
+        self.assertEqual(json.loads((journal / 'legacy.json').read_text())['unit'], str(self.legacy_unit))
+        self.assertEqual((journal / 'legacy-mytellpbx-opdesk.service').read_bytes(), LEGACY_UNIT_TEXT.encode('utf-8'))
+        self.assertEqual((journal / 'legacy-opdesk.env').read_bytes(), self.legacy_bytes[self.legacy_env])
+        for secret in ('legacy-database-secret', 'legacy-ami-secret'):
+            self.assertNotIn(secret, output)
+
+    def test_after_a_rollback_the_host_is_a_legacy_host_again(self):
+        # The installer no longer owns the host: the next install needs the flag again, and a new
+        # adoption with it works.
+        self.adopt()
+        self.rollback()
+        self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.install()
+        self.assert_legacy_untouched(); self.assert_no_service_change()
+        self.adopt()
+        self.assertEqual(self.state()['status'], 'ready')
+        self.assertEqual(self.state()['previous']['version'], '1.1.0')
+
+    def test_rollback_after_a_later_upgrade_does_not_return_to_the_legacy_unit(self):
+        self.adopt()
+        mod.verify_bundle.return_value = {'schema': 1, 'version': '1.2.1', 'source_tree': 'c' * 40}
+        self.install()  # a normal upgrade of the adopted installation
+        self.calls.clear()
+        state = self.state()
+        self.assertEqual(state['version'], '1.2.1'); self.assertNotIn('legacy', state['previous'])
+        self.rollback()
+        self.assertNotIn(['systemctl', 'start', 'mytellpbx-opdesk'], self.calls)
+        for argv in (['systemctl', 'disable', '--now', 'mytellpbx-opdesk'], ['systemctl', 'enable', 'mytellpbx-opdesk']):
+            self.assertNotIn(argv, self.calls)
+        self.assertIn(['systemctl', 'start', 'myteldesk'], self.calls)
+        self.assertEqual(self.state()['version'], '1.2.0')
+        self.assertTrue(self.unit.exists()); self.assertEqual(self.unit.read_bytes(), b'[Service]\nUser=asterisk\n')
+        # The 1.1.0-era installation stays where the adoption left it.
+        self.assertFalse(self.legacy_unit.exists())
+        self.assertEqual(self.legacy_env.read_bytes(), self.legacy_bytes[self.legacy_env])
+        self.assertEqual(self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted').read_bytes(), LEGACY_PROXY_TEXT.encode('utf-8'))
+        # One release back is all there is: the legacy unit is never the next step.
+        with self.assertRaisesRegex(RuntimeError, 'No previous installed release'):
+            mod.rollback()
+
+    def test_rollback_after_an_adoption_stops_before_any_change_when_a_file_was_edited(self):
+        # The journal entries are validated before the running service is stopped: an operator
+        # edit to any installer file keeps the adopted Desk exactly as it is.
         self.adopt()
         self.calls.clear()
-        before = {path: path.read_bytes() for path in (self.unit, self.proxy, self.ami, self.env, self.state_file)}
-        output = io.StringIO()
-        with mock.patch('sys.stdout', output):
-            with self.assertRaisesRegex(RuntimeError, '1.1.0-era'): mod.rollback()
+        self.proxy.write_bytes(b'operator edit\n')
+        before = {path: path.read_bytes() for path in (self.unit, self.proxy, self.ami, self.env, self.manager, self.state_file)}
+        with self.assertRaisesRegex(RuntimeError, 'Configuration edited since upgrade'):
+            self.rollback()
         self.assertEqual({path: path.read_bytes() for path in before}, before)
         self.assert_no_service_change()
-        self.assertNotIn('Previous code/config restored', output.getvalue())
+        self.assertFalse(self.legacy_unit.exists())
+        self.assertEqual(self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted').read_bytes(), LEGACY_PROXY_TEXT.encode('utf-8'))
 
     def test_fresh_install_recognises_the_try_include_spelling(self):
         # configure_ami() is shared by a fresh install and the adoption. Its include

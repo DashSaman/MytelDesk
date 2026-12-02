@@ -1010,7 +1010,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
             raise RuntimeError('Legacy adoption failed ({}); the automatic return to the previous unit failed too ({}); restore it from {}'.format(error, restore_error, transaction.directory))
         raise
     emit('Legacy Desk adopted. URL: ' + public_url)
-    emit('Previous release kept: ' + legacy['release'] + '. Backups: ' + str(transaction.directory))
+    emit('Previous release kept: ' + legacy['release'] + '; myteldesk rollback returns to the previous unit. Backups: ' + str(transaction.directory))
     emit('Database account {} keeps its name, password and schema and may now write PBX settings; the previous AMI account is untouched.'.format(user))
     print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
 
@@ -1300,16 +1300,13 @@ def rollback():
     state = read_state()
     if not state or state.get('status') != 'ready' or not state.get('previous') or not state.get('last_journal'):
         raise RuntimeError('No previous installed release is available')
-    if state['previous'].get('legacy'):
-        # The journal of an adoption never held the 1.1.0-era unit file or Apache file:
-        # restoring it alone would leave the host without any Desk.
-        raise RuntimeError('Returning to the 1.1.0-era unit of an adopted installation is not supported by this installer version; the previous unit file and Apache configuration are kept under ' + str(Path(state['last_journal']).parent) + '. Nothing changed.')
     entries = json.loads(Path(state['last_journal']).read_text())
     # Validate everything before stopping the running service.
     for item in entries:
         path = Path(item['path'])
         if path.is_symlink() or not path.is_file() or digest(path) != item['after']:
             raise RuntimeError('Configuration edited since upgrade; automatic rollback stopped')
+    if state['previous'].get('legacy'): return rollback_adoption(state, entries)
     recording = recording_for_restore(Path(state['release']),run,state['recording_module'],
                                        state['previous'].get('recording_module')) if state.get('recording_module') else None
     run(['systemctl', 'stop', 'myteldesk'])
@@ -1330,6 +1327,22 @@ def rollback():
     link.symlink_to(state['release']); os.replace(str(link), str(ROOT / 'current'))
     save_state(state)
     print('Previous code/config restored and healthy. Database data retained; private pre-upgrade SQL backup is available in /etc/myteldesk/backups.')
+
+
+def rollback_adoption(state, entries):
+    """`myteldesk rollback` of an adopted installation: back to the 1.1.0-era unit.
+
+    The journal of an adoption never held the previous unit file or Apache file, so it restores
+    only the installer's own files; the legacy record puts the previous unit, its Apache file and,
+    should it differ, its environment back and starts the unit. The host is then in its pre-adoption
+    layout again, so the ownership record goes with it: a later install needs --adopt-legacy again.
+    `rollback()` has validated every journal entry against its recorded hash before coming here.
+    """
+    # The 1.1.0-era installation had no installer-owned native module, so there is none to put back.
+    recording = recording_for_restore(Path(state['release']), run, state['recording_module'], None) if state.get('recording_module') else None
+    return_to_legacy(state['previous']['legacy'], entries, recording, None)
+    STATE.unlink()
+    print('Previous Desk unit restored and healthy. Database data retained; adoption backups are in ' + str(Path(state['last_journal']).parent))
 
 
 def main():
