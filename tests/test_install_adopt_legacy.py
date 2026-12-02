@@ -41,6 +41,14 @@ LEGACY_REDIRECT = 'RedirectMatch 301 "^/opdesk(/.*)?$" "/MytellDesk$1"'
 SERVICE_CHANGES = (['systemctl', 'disable'], ['systemctl', 'enable'], ['systemctl', 'restart'], ['systemctl', 'start'], ['systemctl', 'stop'])
 
 
+def fake_pointer_is_symlink(path):
+    """The Windows fixture has no symlinks: its fake release pointer is a plain file named current.
+
+    It answers is_symlink() like the symlink it stands for, for the length of one installer call.
+    """
+    return path.name == 'current' and path.exists()
+
+
 class AdoptLegacyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='myteldesk-adopt-')
@@ -650,11 +658,10 @@ class AdoptLegacyTests(unittest.TestCase):
     # ---- Plan 07-04 Task 1: myteldesk rollback after an adoption ----
 
     def rollback(self):
-        # restore_current() unlinks a symlink. The Windows fixture has none: its pointer is a plain
-        # file, which answers is_symlink() for the length of this call only.
+        # restore_current() unlinks a symlink; on Windows the fake pointer answers like one.
         output = io.StringIO()
         patches = [mock.patch('sys.stdout', output)]
-        if os.name == 'nt': patches.append(mock.patch.object(Path, 'is_symlink', lambda path: path.name == 'current'))
+        if os.name == 'nt': patches.append(mock.patch.object(Path, 'is_symlink', fake_pointer_is_symlink))
         with contextlib.ExitStack() as stack:
             for patch in patches: stack.enter_context(patch)
             mod.rollback()
@@ -739,6 +746,195 @@ class AdoptLegacyTests(unittest.TestCase):
         self.assert_no_service_change()
         self.assertFalse(self.legacy_unit.exists())
         self.assertEqual(self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted').read_bytes(), LEGACY_PROXY_TEXT.encode('utf-8'))
+
+    # ---- Plan 07-04 Task 2: an interrupted adoption is recovered by the next run ----
+
+    def interrupted(self, writes=True):
+        """The state of an adoption that was killed: its recovery record and what it had written.
+
+        With writes it was killed after the environment was written, the previous unit file removed
+        and its Apache file renamed, which the adoption does after it stopped and disabled the
+        previous unit. Without writes it was killed before its first write.
+        """
+        legacy, old, url = mod.legacy_evidence('https://pbx.example')
+        transaction = mod.Transaction()
+        legacy = mod.legacy_backups(transaction, legacy)
+        if writes:
+            transaction.write(self.env, 'DB_PASSWORD=half-written\n')
+            self.legacy_unit.unlink()
+            os.rename(self.legacy_proxy, legacy['renamed'][str(self.legacy_proxy)])
+            self.active.difference_update(['mytellpbx-opdesk']); self.enabled.difference_update(['mytellpbx-opdesk'])
+        self.recording.started = writes
+        self.recording.intent['started'] = writes
+        state = dict(owner='MytelDesk', schema=1, status='preparing', public_url=url, platform={},
+                     pending_journal=str(transaction.directory / 'journal.json'), pending_current=None,
+                     pending_recording=self.recording.intent, pending_legacy=legacy)
+        self.state_file.write_text(json.dumps(state))
+        # From here on self.calls holds the recovering run alone.
+        self.calls.clear(); self.sql.clear(); self.grant_sql.clear()
+        return legacy, transaction
+
+    def recover(self, adopt=False):
+        # The next installer run, started the way the operator starts it: without the flag.
+        # Its output is kept in self.output even when the run stops with an error.
+        output = io.StringIO()
+        patches = [mock.patch('sys.stdout', output)]
+        if os.name == 'nt': patches.append(mock.patch.object(Path, 'is_symlink', fake_pointer_is_symlink))
+        try:
+            with contextlib.ExitStack() as stack:
+                for patch in patches: stack.enter_context(patch)
+                mod.install(self.bundle, 'https://pbx.example', adopt=adopt)
+        finally:
+            self.output = output.getvalue()
+        return self.output
+
+    def test_interrupted_adoption_is_recovered_on_the_next_run(self):
+        legacy, transaction = self.interrupted()
+        self.assertIs(json.loads(self.state_file.read_text())['pending_recording']['started'], True)
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.recover()
+        output = self.output
+        # The 1.1.0-era installation is back and runs; nothing of the installer remains.
+        self.assert_legacy_untouched()
+        for path in (self.env, self.unit, self.proxy, self.wrapper, self.ami, self.state_file, self.root / 'current'):
+            self.assertFalse(path.exists(), str(path))
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        for argv in (['systemctl', 'stop', 'myteldesk'], ['systemctl', 'disable', 'myteldesk'],
+                     ['systemctl', 'enable', 'mytellpbx-opdesk'], ['systemctl', 'start', 'mytellpbx-opdesk']):
+            self.assertIn(argv, self.calls)
+        self.assertIn('mytellpbx-opdesk', self.active); self.assertNotIn('myteldesk', self.active | self.enabled)
+        # No AMI account had been written, so the manager was not reloaded; no database was touched.
+        self.assertNotIn(['asterisk', '-rx', 'manager reload'], self.calls)
+        self.assertEqual((self.sql, self.grant_sql), ([], []))
+        self.recording.before_restore.assert_called_once_with(); self.recording.after_restore.assert_called_once_with()
+        self.recording.untouched.assert_not_called()
+        self.assertIn('Recovered the interrupted legacy adoption; the previous Desk unit is running again. Database data retained; backups in '
+                      + str(transaction.directory), output)
+        for secret in ('legacy-database-secret', 'legacy-ami-secret', 'half-written'):
+            self.assertNotIn(secret, output)
+
+    def test_interrupted_adoption_before_its_first_write_only_drops_the_record(self):
+        legacy, transaction = self.interrupted(writes=False)
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.recover()
+        output = self.output
+        self.recording.untouched.assert_called_once_with()
+        self.recording.before_restore.assert_not_called(); self.recording.after_restore.assert_not_called()
+        mod.apply_native_recording.assert_not_called()
+        # The previous unit was never stopped, so no service is touched at all.
+        self.assert_no_service_change()
+        self.assertIn('mytellpbx-opdesk', self.active)
+        self.assert_legacy_untouched()
+        for path in (self.env, self.unit, self.proxy, self.ami, self.state_file): self.assertFalse(path.exists(), str(path))
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        self.assertIn('Recovered the untouched legacy adoption preflight; the previous Desk unit was never stopped.', output)
+
+    def test_the_next_run_with_the_flag_adopts_afresh_after_the_recovery(self):
+        # With the record repaired and gone, the flagged run is simply a new adoption.
+        self.interrupted()
+        output = self.recover(adopt=True)
+        self.assertIn('Recovered the interrupted legacy adoption', output)
+        self.assertIn('Legacy Desk adopted. URL: https://pbx.example/MytellDesk/', output)
+        state = self.state()
+        self.assertEqual(state['status'], 'ready'); self.assertEqual(state['version'], '1.2.0')
+        self.assertTrue(state['previous']['legacy']['enabled'])
+        self.assertNotIn('pending_legacy', state)
+        self.assertEqual(self.unit.read_bytes(), b'[Service]\nUser=asterisk\n')
+        self.assertEqual(self.legacy_env.read_bytes(), self.legacy_bytes[self.legacy_env])
+
+    def test_interrupted_adoption_that_had_written_the_ami_account_reloads_the_manager_once(self):
+        legacy, transaction = self.interrupted()
+        transaction.write(self.ami, '[myteldesk]\nsecret=new-ami-secret\n')
+        transaction.write(self.manager, MANAGER_TEXT + '#include manager_myteldesk.conf\n')
+        self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.recover()
+        output = self.output
+        self.assertFalse(self.ami.exists())
+        self.assertEqual(self.manager.read_bytes(), MANAGER_TEXT.encode('utf-8'))
+        self.assertEqual(self.custom.read_bytes(), LEGACY_MANAGER_TEXT.encode('utf-8'))
+        # The account file is gone from disk, so the manager drops the account too.
+        self.assertEqual(self.calls.count(['asterisk', '-rx', 'manager reload']), 1)
+        self.assertLess(self.position(['asterisk', '-rx', 'manager reload']), self.position(['systemctl', 'start', 'mytellpbx-opdesk']))
+        self.assertIn(['systemctl', 'start', 'mytellpbx-opdesk'], self.calls)
+        self.assertNotIn('new-ami-secret', output)
+        self.assertFalse(self.state_file.exists())
+
+    def test_interrupted_adoption_after_its_pointer_was_activated_also_returns(self):
+        # Killed between the last change (the current pointer) and the final state file.
+        legacy, transaction = self.interrupted()
+        for path in (self.unit, self.proxy, self.wrapper, self.ami): transaction.write(path, 'half-written\n')
+        release = self.root / 'releases' / ('1.2.0-' + 'b' * 12); release.mkdir(parents=True)
+        mod.activate_current(release)
+        self.assertTrue((self.root / 'current').exists())
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.recover()
+        output = self.output
+        self.assertFalse((self.root / 'current').exists())
+        for path in (self.env, self.unit, self.proxy, self.wrapper, self.ami, self.state_file): self.assertFalse(path.exists(), str(path))
+        self.assert_legacy_untouched()
+        self.assertIn('Recovered the interrupted legacy adoption', output)
+
+    def test_failed_adoption_leaves_no_pending_record(self):
+        mod.wait_health.side_effect = [RuntimeError('Backend/AMI did not become ready'), {'status': 'ok', 'ami_connected': True}]
+        with self.assertRaisesRegex(RuntimeError, 'Backend/AMI did not become ready'):
+            self.adopt()
+        self.assertFalse(self.state_file.exists())
+        self.assert_legacy_untouched()
+        self.assertNotIn('Recovered', self.output)
+
+    def test_failed_return_keeps_the_record_for_the_next_run(self):
+        # The new unit is unhealthy and the previous one does not reach health either: the Desk is
+        # down, so the record must survive for the next run.
+        unhealthy = RuntimeError('Backend/AMI did not become ready')
+        mod.wait_health.side_effect = [unhealthy, unhealthy]
+        with self.assertRaisesRegex(RuntimeError, 'automatic return to the previous unit failed too'):
+            self.adopt()
+        state = self.state()
+        self.assertEqual(state['status'], 'preparing')
+        self.assertEqual(state['pending_legacy']['unit'], str(self.legacy_unit))
+        self.assertIs(state['pending_recording']['started'], True)
+        for secret in ('legacy-database-secret', 'legacy-ami-secret'): self.assertNotIn(secret, self.output)
+        mod.wait_health.side_effect = None; self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.recover()
+        output = self.output
+        self.assertIn('Recovered the interrupted legacy adoption; the previous Desk unit is running again', output)
+        self.assert_legacy_untouched()
+        self.assertIn('mytellpbx-opdesk', self.active); self.assertNotIn('myteldesk', self.active | self.enabled)
+        self.assertFalse(self.state_file.exists())
+
+    def test_the_pending_record_precedes_the_first_write_and_says_when_writes_began(self):
+        # The real module plan carries `started` from its read-only preflight on.
+        self.recording.intent['started'] = False
+        seen = {}
+
+        def killed(transaction, on_begin=None):
+            seen['before'] = self.state_file.read_text()
+            self.recording.started = True; self.recording.intent['started'] = True
+            on_begin()
+            seen['begun'] = self.state_file.read_text()
+            transaction.write(self.env, 'DB_PASSWORD=half-written\n')
+            raise KeyboardInterrupt('killed after the first write')
+        self.recording.activate.side_effect = killed
+        with self.assertRaises(KeyboardInterrupt):
+            self.adopt()
+        first, begun = json.loads(seen['before']), json.loads(seen['begun'])
+        self.assertEqual((first['owner'], first['schema'], first['status']), ('MytelDesk', 1, 'preparing'))
+        self.assertEqual(first['public_url'], 'https://pbx.example/MytellDesk/')
+        self.assertEqual(first['platform'], mod.detect_platform('ID=rocky\nVERSION_ID=8.10\n', 'Asterisk 20.12.0', 'x86_64'))
+        self.assertEqual((first['pending_journal'], first['pending_current']), (begun['pending_journal'], None))
+        self.assertEqual(Path(first['pending_journal']).name, 'journal.json')
+        self.assertEqual(first['pending_legacy']['unit'], str(self.legacy_unit))
+        self.assertTrue(Path(first['pending_legacy']['unit_backup']).is_file())
+        # The record on disk says that writes began before the first one does.
+        self.assertIs(first['pending_recording']['started'], False)
+        self.assertIs(begun['pending_recording']['started'], True)
+        for secret in ('legacy-database-secret', 'legacy-ami-secret'):
+            self.assertNotIn(secret, seen['before'] + seen['begun'])
+        # KeyboardInterrupt reaches the return, and the returned adoption drops its record.
+        self.assert_legacy_untouched()
+        for path in (self.env, self.unit, self.proxy, self.ami, self.state_file): self.assertFalse(path.exists(), str(path))
 
     def test_fresh_install_recognises_the_try_include_spelling(self):
         # configure_ami() is shared by a fresh install and the adoption. Its include

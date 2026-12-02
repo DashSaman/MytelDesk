@@ -265,22 +265,44 @@ def restore_current(target):
 def recover_pending(state):
     directory = Path(state['pending_journal']).parent
     journal = directory / 'journal.json'
-    previous = json.loads((directory / 'previous-state.json').read_text())
+    # A pending legacy adoption returns to the 1.1.0-era unit from its own record; it has no
+    # previous installer-owned state to put back.
+    legacy = state.get('pending_legacy')
+    previous = None if legacy else json.loads((directory / 'previous-state.json').read_text())
     recording = recording_from_intent(state['pending_recording'], run) if state.get('pending_recording') else None
     if recording and not recording.started:
         if journal.exists() and json.loads(journal.read_text()):
             raise RuntimeError('Untouched recording intent unexpectedly contains configuration writes; inspect private journal')
         recording.untouched()
+        if legacy:
+            # Nothing of the running Desk was touched: the record is all that has to go.
+            STATE.unlink()
+            print('Recovered the untouched legacy adoption preflight; the previous Desk unit was never stopped.')
+            return None
         save_state(previous)
         print('Recovered untouched module preflight; existing PBX pending changes were not applied.')
         return previous
     run(['systemctl', 'stop', 'myteldesk'], check=False)
+    # The new unit must not come back after a reboot beside the previous one.
+    if legacy: run(['systemctl', 'disable', 'myteldesk'], check=False)
     if recording: recording.before_restore()
-    restore_entries(json.loads(journal.read_text()) if journal.exists() else [])
+    entries = json.loads(journal.read_text()) if journal.exists() else []
+    restore_entries(entries)
+    # The manager is reloaded only when the adoption wrote its AMI account: the account then
+    # disappears from Asterisk together with its file.
+    if legacy and any(entry['path'] == str(AMI) for entry in entries):
+        run(['asterisk', '-rx', 'manager reload'], check=False)
     if recording:
         recording.after_restore()
         apply_native_recording(recording.release, run)
     restore_current(state.get('pending_current'))
+    if legacy:
+        restore_legacy(legacy)
+        # The 1.1.0-era unit serves again and nothing of the installer remains: the host is a
+        # legacy host again, so the next install needs --adopt-legacy as before the adoption.
+        STATE.unlink()
+        print('Recovered the interrupted legacy adoption; the previous Desk unit is running again. Database data retained; backups in ' + str(directory))
+        return None
     save_state(previous)
     run(['systemctl', 'daemon-reload'])
     run(['asterisk', '-rx', 'manager reload'], check=False)
@@ -976,8 +998,20 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
     # a failure here leaves only backups, the new release and the grants on the host.
     check_db_grants(values)
     previous_current = os.readlink(str(ROOT / 'current')) if (ROOT / 'current').is_symlink() else None
+    # The crash-recovery record, before the first change. install() runs recover_pending() before
+    # anything else when it finds a pending journal, so the next run, with or without the flag,
+    # repairs the host.
+    pending = dict(owner='MytelDesk', schema=1, status='preparing', public_url=public_url, platform=platform,
+                   pending_journal=str(transaction.directory / 'journal.json'), pending_current=previous_current,
+                   pending_recording=recording.intent, pending_legacy=legacy)
+    save_state(pending)
     try:
-        recording.activate(transaction)
+        def recording_started():
+            # The record must say that writes began before the first one does, or a crash right
+            # after it would read as an untouched preflight over written files.
+            pending['pending_recording'] = recording.intent
+            save_state(pending)
+        recording.activate(transaction, recording_started)
         transaction.write(ENV, render_env(values), 0o640, 0, group.gr_gid)
         progress(5, 'Writing the Desk environment, unit and Apache proxy', total=7)
         transaction.write(Path('/usr/local/sbin/myteldesk'), command_wrapper(), 0o755)
@@ -1003,11 +1037,14 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
                      previous={'legacy': legacy, 'release': legacy['release'], 'node': legacy['node'], 'version': legacy['version']})
         state['uninstall_journal'] = state['last_journal']; save_state(state)
     except BaseException as error:
-        if not recording.started: raise
-        try:
-            return_to_legacy(legacy, transaction.entries, recording, previous_current)
-        except Exception as restore_error:
-            raise RuntimeError('Legacy adoption failed ({}); the automatic return to the previous unit failed too ({}); restore it from {}'.format(error, restore_error, transaction.directory))
+        if recording.started:
+            try:
+                return_to_legacy(legacy, transaction.entries, recording, previous_current)
+            except Exception as restore_error:
+                # The record stays: the next run recovers the host from it.
+                raise RuntimeError('Legacy adoption failed ({}); the automatic return to the previous unit failed too ({}); restore it from {}'.format(error, restore_error, transaction.directory))
+        # The host is as it was before this attempt: nothing is left to recover.
+        STATE.unlink()
         raise
     emit('Legacy Desk adopted. URL: ' + public_url)
     emit('Previous release kept: ' + legacy['release'] + '; myteldesk rollback returns to the previous unit. Backups: ' + str(transaction.directory))
