@@ -244,11 +244,20 @@ describe('writeExtensionWebrtc', () => {
     expect(data(table, 'dtls_cert_file')).toBe(PEM);
   });
 
-  it('disable returns the endpoint to the stock plain profile and never reloads by itself', async () => {
+  it("disable returns the endpoint to the stock plain profile, the panel's webrtc option included, and never reloads by itself", async () => {
     const reload = jest.fn();
     pbx.setSipReloader(reload);
-    const table = sipTable([...PLAIN_SEED, { id: '1001', keyword: 'rtcp_mux', data: 'yes', flags: 3 }]);
+    // The extension as the Issabel panel leaves it with its own WebRTC option switched on.
+    const table = sipTable([
+      ...PLAIN_SEED,
+      { id: '1001', keyword: 'webrtc', data: 'yes', flags: 3 },
+      { id: '1001', keyword: 'rtcp_mux', data: 'yes', flags: 3 },
+    ]);
     expect(await pbx.writeExtensionWebrtc('1001', false, 'Issabel', { certificate: true })).toEqual({ ok: true });
+    // The panel's option keeps an endpoint on DTLS even with every media row off, so it goes off first.
+    expect(pbx.ISSABEL_WEBRTC_OFF[0]).toEqual(['webrtc', 'no']);
+    expect(data(table, 'webrtc')).toBe('no');
+    expect(table.row('webrtc')?.flags).toBe(3);
     expect(data(table, 'media_encryption')).toBe('no');
     expect(data(table, 'ice_support')).toBe('no');
     expect(data(table, 'use_avpf')).toBe('no');
@@ -259,6 +268,12 @@ describe('writeExtensionWebrtc', () => {
     expect(data(table, 'dtls_private_key')).toBe('');
     expect(data(table, 'transport')).toBe('transport-udp');
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("disable switches the panel's webrtc option off for a stock extension too: the row is inserted", async () => {
+    const table = sipTable(PLAIN_SEED);
+    expect(await pbx.writeExtensionWebrtc('1001', false, 'Issabel')).toEqual({ ok: true });
+    expect(table.row('webrtc')).toEqual({ id: '1001', keyword: 'webrtc', data: 'no', flags: 0 });
   });
 
   it.each([
