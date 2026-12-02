@@ -1284,6 +1284,20 @@ describe('an endpoint with WebRTC media behind a non-WebSocket transport', () =>
     expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'pending_apply', source: 'database' });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
   });
+
+  test('the companion endpoint is judged by the same rule: one Asterisk shows behind a known non-WebSocket transport is not answered', async () => {
+    transportsFile = ISSABEL_TRANSPORTS;
+    // A plain main endpoint with a desk phone: the sidecar tier. The companion as Asterisk loaded it is pinned.
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({
+      ...(ext === '100w' ? { ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile, Transport: 'transport-udp' } : LIVE_PLAIN),
+    }));
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    const out = await ensure();
+    expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'failed', notice: { code: 'webrtc.provisionFailed' }, sidecar: null });
+    expect(out.notice?.message).toBe('The browser sidecar was saved, but Asterisk has not loaded it yet.');
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 100w\n[100w]\n'); // the companion was written; only the live state refused it
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
 });
 
 // ---------------------------------------------------------------------------

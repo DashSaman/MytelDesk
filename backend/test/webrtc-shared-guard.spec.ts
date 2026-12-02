@@ -600,10 +600,10 @@ describe('shared guard sweep', () => {
 // ---------------------------------------------------------------------------
 
 describe('shared guard: a DTLS endpoint behind a non-WebSocket transport', () => {
-  /** The main endpoint stays pinned while Asterisk loads it as WebRTC, and is plain once the apply landed; the companion is as ever. */
+  /** The main endpoint stays pinned while Asterisk loads it as WebRTC and is plain once the apply landed; the companion names no transport, as ever. */
   const pinned = () =>
     mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({
-      ...(ext.endsWith('w') || asterisk.live === 'ready' ? PINNED_DETAIL : PLAIN_DETAIL),
+      ...(ext.endsWith('w') ? READY_DETAIL : asterisk.live === 'ready' ? PINNED_DETAIL : PLAIN_DETAIL),
     }));
 
   test('a desk phone on it is repaired: the plain profile back, one apply, the companion, recorded under the guard', async () => {

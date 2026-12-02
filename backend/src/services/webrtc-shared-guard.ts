@@ -14,8 +14,10 @@
  * content of an event decides nothing:
  *   1. nothing in shadow mode or with automatic provisioning switched off (WEBRTC_AUTO_PROVISION),
  *   2. nothing for an extension that has a sidecar (the browser is on the companion already),
- *   3. nothing for an endpoint Asterisk does not load as WebRTC, or whose devices are unknown
- *      or browsers only,
+ *   3. nothing for an endpoint Asterisk does not load with DTLS media, or whose devices are
+ *      unknown or browsers only. Whether the browser can use the endpoint decides nothing
+ *      here: a desk phone is broken by the DTLS media alone, so an endpoint behind a
+ *      non-WebSocket transport is repaired like a usable one,
  *   4. otherwise the plain profile is written back, and the browser gets the sidecar once
  *      Asterisk shows the endpoint plain.
  *

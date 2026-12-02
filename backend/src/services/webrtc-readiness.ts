@@ -11,13 +11,21 @@
  *   * Readiness comes from Asterisk's LIVE endpoint (AMI PJSIPShowEndpoint); the PBX database
  *     profile is only the fallback when AMI cannot answer. Rows show intent, AMI shows what
  *     Asterisk loaded.
+ *   * Ready means an endpoint a browser can actually use, so the endpoint's transport is
+ *     judged next to its media (transportUsable). The browser registers over a WebSocket: an
+ *     endpoint pinned to one of Issabel's other transports (transport-udp, -tcp, -tls) keeps
+ *     that registration but cannot be sent a single request, so every inbound call fails with
+ *     CONGESTION while the outbound direction works (measured on Issabel 5 / Asterisk 20.12.0,
+ *     2026-12-02). The protocols come from Issabel's transports file; a transport nobody read
+ *     a protocol for is not judged, and an instance that cannot read the file answers as before.
  *   * Automatic provisioning runs only for an extension whose registered contacts are all
  *     WebSocket contacts (or that has none): `media_encryption=dtls` would break a desk phone
  *     or mobile app sharing the number. The same rule repairs an endpoint that was made
  *     WebRTC-ready first (a tier-1 run, or the Issabel panel's own WebRTC option) and is
- *     shared afterwards: its plain profile is written back, and the browser is given the
- *     sidecar -- on a config request, and without any browser through the shared-extension
- *     guard (services/webrtc-shared-guard).
+ *     shared afterwards, whatever else keeps the browser from using it (its transport, say):
+ *     what breaks the desk phone is the DTLS media. Its plain profile is written back, and
+ *     the browser is given the sidecar -- on a config request, and without any browser through
+ *     the shared-extension guard (services/webrtc-shared-guard).
  *   * An extension that is also registered from a desk phone or a mobile app gets the browser
  *     sidecar instead (services/webrtc-sidecar): a companion endpoint next to the shared one,
  *     which is never written, on the same number.
@@ -92,6 +100,11 @@ export interface EndpointFacts {
   rtcp_mux: boolean;
   certificate: boolean;
   codecs: string[];
+  /**
+   * The endpoint's `transport` option, trimmed: empty when it names none, and Asterisk then
+   * follows each contact's own transport.
+   */
+  transport: string;
 }
 
 /** What is registered on the extension: browsers only, mixed with other devices, or unknown. */
@@ -141,6 +154,13 @@ export const BROWSER_AUDIO_CODECS: readonly string[] = ['opus', 'ulaw', 'alaw', 
 
 /** How long a failed or not-yet-live attempt is answered again instead of repeated. */
 export const PROVISION_RETRY_SECONDS = 30;
+
+/**
+ * Where Issabel writes its SIP transports ([transport-udp], [transport-ws], [transport-wss],
+ * ...): the file the installer's check_webrtc_transport reads first for the browser phone's
+ * WebSocket transport.
+ */
+export const TRANSPORT_CONFIGURATION = '/etc/asterisk/pjsip_transport_additional.conf';
 
 // ---------------------------------------------------------------------------
 // Pure helpers (no network, no database)
@@ -203,6 +223,7 @@ export function readinessFromLiveDetail(detail: Readonly<Record<string, unknown>
     rtcp_mux: isTrueValue(pick(detail, 'RtcpMux')),
     certificate: certificateUsable(pick(detail, 'DtlsCertFile'), pick(detail, 'DtlsAutoGenerateCert')),
     codecs: parseCodecList(pick(detail, 'Allow')),
+    transport: pick(detail, 'Transport').trim(),
   };
 }
 
@@ -216,12 +237,93 @@ export function readinessFromProfile(profile: Record<string, string> | null | un
     rtcp_mux: isTrueValue(row('rtcp_mux')),
     certificate: certificateUsable(row('dtls_cert_file'), row('dtls_auto_generate_cert')),
     codecs: parseCodecList(row('allow')),
+    transport: row('transport').trim(),
   };
 }
 
-/** Ready exactly when the endpoint can carry DTLS-SRTP over ICE with rtcp-mux and a certificate. */
-export function isWebRTCReady(facts: EndpointFacts): boolean {
-  return facts.media_encryption === 'dtls' && facts.ice && facts.avpf && facts.rtcp_mux && facts.certificate;
+/**
+ * The SIP transports of a configuration file as "transport name -> protocol", both lowercased
+ * and trimmed. Comments (`;` and `#`) and blank lines are ignored, a `[section]` header may
+ * carry spaces, and a section without a protocol line is absent: nothing names a protocol for
+ * it, so nothing can be judged about it. Pure.
+ */
+export function parseTransportProtocols(text: string): Record<string, string> {
+  const protocols: Record<string, string> = {};
+  let section: string | null = null;
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const line = raw.split(/[;#]/)[0].trim();
+    if (!line) continue;
+    if (line.startsWith('[')) {
+      const close = line.indexOf(']');
+      section = close === -1 ? null : line.slice(1, close).trim().toLowerCase() || null;
+      continue;
+    }
+    const eq = line.indexOf('=');
+    if (eq === -1 || section === null || line.slice(0, eq).trim().toLowerCase() !== 'protocol') continue;
+    const protocol = line.slice(eq + 1).trim().toLowerCase();
+    if (protocol) protocols[section] = protocol;
+  }
+  return protocols;
+}
+
+/**
+ * Can Asterisk send a request to the browser registered on the endpoint? The browser registers
+ * over a WebSocket. An endpoint whose `transport` names a transport of another protocol keeps
+ * that registration but cannot be reached through it: measured on Issabel 5 / Asterisk 20.12.0
+ * (2026-12-02), an endpoint with WebRTC media and `transport=transport-udp` answered every
+ * inbound call with CONGESTION at once, while the outbound direction worked. So an endpoint
+ * without a transport is usable (Asterisk follows each contact's own transport), so is one of
+ * protocol ws or wss, and any other known protocol is not. A transport the protocols do not
+ * name is usable: nothing was read that could judge it (no file, an unreadable one), and the
+ * answer stays what it was before the transport was judged at all.
+ */
+export function transportUsable(transport: string, protocols: Readonly<Record<string, string>>): boolean {
+  const name = String(transport ?? '').trim().toLowerCase();
+  // An own property only: a transport called `constructor` or `toString` is not in the file.
+  const protocol = Object.prototype.hasOwnProperty.call(protocols, name) ? protocols[name] : undefined;
+  return protocol === undefined || protocol === 'ws' || protocol === 'wss';
+}
+
+/**
+ * Ready exactly when the endpoint can carry DTLS-SRTP over ICE with rtcp-mux and a certificate,
+ * AND Asterisk can send the browser on it a request (transportUsable): WebRTC media behind a
+ * non-WebSocket transport answered `ready` once, and every inbound call failed with CONGESTION
+ * (Issabel 5, Asterisk 20.12.0, 2026-12-02). `protocols` is the transports file as
+ * loadTransportProtocols reads it; without it the transport is not judged.
+ */
+export function isWebRTCReady(facts: EndpointFacts, protocols: Readonly<Record<string, string>> = {}): boolean {
+  return (
+    facts.media_encryption === 'dtls' &&
+    facts.ice &&
+    facts.avpf &&
+    facts.rtcp_mux &&
+    facts.certificate &&
+    transportUsable(facts.transport, protocols)
+  );
+}
+
+/** True once the transports file could not be read in this process: one debug line, never one per request. */
+let transportsUnreadable = false;
+
+/**
+ * The SIP transports of the PBX by name, from Issabel's transports file (parseTransportProtocols).
+ * An empty map when the file does not exist or cannot be read -- another PBX flavour, a test
+ * machine, a Desk that may not read it: no transport is judged then, and readiness answers as
+ * it did before the transport was judged at all. The file is read again on every call and never
+ * cached (it is about a kilobyte), so a transport the administrator changed is seen at once.
+ */
+export function loadTransportProtocols(path: string = TRANSPORT_CONFIGURATION): Record<string, string> {
+  try {
+    return parseTransportProtocols(fs.readFileSync(path, 'utf8'));
+  } catch (e) {
+    // Debug, and once per process: the readiness route runs on every page load, and on a
+    // machine without the file that would be a line per request, at a level nobody filters.
+    if (!transportsUnreadable) {
+      transportsUnreadable = true;
+      log.debug('The SIP transports could not be read from %s, so the transport of an endpoint is not judged: %s', path, e);
+    }
+    return {};
+  }
 }
 
 /** True when at least one of the codecs is one a browser can offer. */
@@ -360,10 +462,11 @@ const inflight = new Map<string, Promise<EnsureResult>>();
 /** extension -> the last failed or not-yet-live outcome, answered again inside the retry window. */
 const remembered = new Map<string, Remembered>();
 
-/** Forget the in-flight runs and the remembered outcomes (the tests call it). */
+/** Forget the in-flight runs, the remembered outcomes and the one-time transports-file notice (the tests call it). */
 export function resetProvisioningState(): void {
   inflight.clear();
   remembered.clear();
+  transportsUnreadable = false;
 }
 
 function ready(source: ReadinessSource): EnsureResult {
@@ -491,12 +594,14 @@ async function provision(
           : 'The WebRTC settings were saved, but the PBX did not apply them.';
     result = notReady('failed', notice(NOTICE.provisionFailed, message, sanitizeError(outcome.error)), source);
   } else {
-    // The live re-check decides: Asterisk shows the new profile, or it does not yet.
+    // The live re-check decides: Asterisk shows the new profile -- usable, transport included,
+    // since the write blanks the transport and a profile that still names a non-WebSocket one
+    // is not live yet -- or it does not yet.
     const after = await liveEndpointDetail(ext);
     const now = after ? readinessFromLiveDetail(after) : null;
     const nowSource: ReadinessSource = after ? 'live' : source;
     result =
-      now && isWebRTCReady(now)
+      now && isWebRTCReady(now, loadTransportProtocols())
         ? { webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live', sidecar: null }
         : notReady(
             'pending_apply',
@@ -559,7 +664,7 @@ async function provisionSidecarTier(
   const sidecar: SidecarCredentials = { extension: target, secret: outcome.secret };
   const liveReady = async (): Promise<boolean> => {
     const live = await liveEndpointDetail(target);
-    return live !== null && isWebRTCReady(readinessFromLiveDetail(live));
+    return live !== null && isWebRTCReady(readinessFromLiveDetail(live), loadTransportProtocols());
   };
   // The live state decides. Nothing was written, so nothing was reloaded: when Asterisk does not
   // have the endpoint (a reload the Desk never saw), reload once and read again. A steady state
@@ -586,19 +691,29 @@ const SHARED_RESTORE_FAILURE =
 const SHARED_RESTORE_PENDING = 'The plain media profile was saved, but Asterisk has not loaded it yet.';
 
 /**
+ * Whether the endpoint requires DTLS media: null without facts. This, not readiness, is what a
+ * desk phone breaks on, and what the shared-extension repair is decided on.
+ */
+export function dtlsMedia(facts: EndpointFacts | null | undefined): boolean | null {
+  return facts ? facts.media_encryption === 'dtls' : null;
+}
+
+/**
  * True for the state the live test of 2026-12-02 found: no sidecar, an endpoint Asterisk
- * loads as WebRTC, and a desk phone or a mobile app registered on it. The invariant: an
+ * loads with DTLS media, and a desk phone or a mobile app registered on it. The invariant: an
  * endpoint with a registered non-browser contact must not require DTLS -- Asterisk offers
- * DTLS-SRTP to a plain phone, which cannot negotiate media then. A sidecar settles the
- * question (the browser is on the companion), an endpoint that is not WebRTC-ready has nothing
- * to give back, and unknown devices are not mixed: nothing is repaired on a guess.
+ * DTLS-SRTP to a plain phone, which cannot negotiate media then. What breaks the desk phone is
+ * the DTLS media alone, so the endpoint is repaired whatever else keeps the browser from using
+ * it (a non-WebSocket transport, say): a sidecar settles the question (the browser is on the
+ * companion), an endpoint without DTLS media has nothing to give back, and unknown devices are
+ * not mixed: nothing is repaired on a guess.
  */
 export function needsSharedRepair(input: {
   sidecar: boolean;
-  liveReady: boolean | null;
+  dtlsMedia: boolean | null;
   contacts: readonly EndpointContact[] | null | undefined;
 }): boolean {
-  return !input.sidecar && input.liveReady === true && classifyContacts(input.contacts) === 'mixed';
+  return !input.sidecar && input.dtlsMedia === true && classifyContacts(input.contacts) === 'mixed';
 }
 
 /** What reconcileSharedExtension came to. `result` is absent when nothing was attempted. */
@@ -615,12 +730,14 @@ export interface SharedReconcile {
 /**
  * The repair of an extension that became shared after it was made WebRTC-ready: the plain
  * profile is written back (one strict write, the Desk flag, one apply) and the live re-check
- * decides what the browser gets. Only an endpoint Asterisk no longer loads as WebRTC is
+ * decides what the browser gets. Only an endpoint Asterisk no longer loads with DTLS media is
  * proven safe for the desk phone, and only then is the browser given the companion endpoint:
- * given it earlier, the browser would register on the main endpoint (which still answers
- * WebRTC) and have to be moved later. An endpoint Asterisk will not show is not proven plain,
- * so it waits like an apply that has not landed. Every exit is recorded like any other
- * attempt: one log line, one audit row, the retry memory.
+ * given it earlier, the browser would register on the main endpoint (which still requires
+ * DTLS) and have to be moved later. The re-check judges the media, not whether the browser can
+ * use the endpoint: one still behind a non-WebSocket transport is not usable, but as long as
+ * it is DTLS the desk phone is still broken, and the companion waits. An endpoint Asterisk
+ * will not show is not proven plain, so it waits like an apply that has not landed. Every
+ * exit is recorded like any other attempt: one log line, one audit row, the retry memory.
  */
 export async function restoreSharedExtension(
   ext: string,
@@ -636,7 +753,7 @@ export async function restoreSharedExtension(
   }
   const after = await liveEndpointDetail(ext);
   const now = after ? readinessFromLiveDetail(after) : null;
-  if (!now || isWebRTCReady(now)) {
+  if (!now || dtlsMedia(now) === true) {
     const nowSource: ReadinessSource = after ? 'live' : source;
     return recordAttempt(ext, notReady('pending_apply', notice(NOTICE.pendingApply, SHARED_RESTORE_PENDING), nowSource), nowSource, actor, trigger);
   }
@@ -655,7 +772,7 @@ async function sharedRepairNeeded(ext: string): Promise<boolean> {
     if ((await listSidecars()).some((g) => g.extension === ext)) return false;
     const detail = await liveEndpointDetail(ext);
     const contacts = await endpointContacts(ext);
-    return needsSharedRepair({ sidecar: false, liveReady: detail ? isWebRTCReady(readinessFromLiveDetail(detail)) : null, contacts });
+    return needsSharedRepair({ sidecar: false, dtlsMedia: dtlsMedia(detail ? readinessFromLiveDetail(detail) : null), contacts });
   } catch (e) {
     log.error('WebRTC shared-extension repair for extension %s could not be decided: %s', ext, e);
     return false;
@@ -709,7 +826,9 @@ export async function reconcileSharedExtension(
  *   on   an extension that has a sidecar keeps it; an endpoint that is already ready answers
  *       ready without a write -- unless a desk phone or mobile app is registered on it: then
  *       its plain profile is written back and the browser gets the sidecar (the same repair as
- *       the automatic path); unknown or mixed contacts get the sidecar (creating one never
+ *       the automatic path). A DTLS endpoint that is not ready for another reason (its
+ *       transport) gets that repair first as well: the desk phone is broken by the media.
+ *       Unknown or mixed contacts on any other endpoint get the sidecar (creating one never
  *       touches the main endpoint); no or WebSocket-only contacts the tier-1 conversion.
  */
 export async function setExtensionWebrtcManual(extension: string, enabled: boolean, pbx: string | null): Promise<EnsureResult> {
@@ -757,10 +876,17 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
   const detail = await liveEndpointDetail(ext);
   const facts = detail ? readinessFromLiveDetail(detail) : null;
   const contacts = await endpointContacts(ext);
-  if (facts && isWebRTCReady(facts)) {
-    return needsSharedRepair({ sidecar: false, liveReady: true, contacts })
+  const protocols = loadTransportProtocols();
+  if (facts && isWebRTCReady(facts, protocols)) {
+    return needsSharedRepair({ sidecar: false, dtlsMedia: true, contacts })
       ? restoreSharedExtension(ext, pbx, 'live', undefined, 'webrtc-toggle')
       : ready('live');
+  }
+  // Not ready, but DTLS with a desk phone on it (behind a non-WebSocket transport, say): the
+  // same repair goes first. The sidecar tier alone never writes the main endpoint, so the desk
+  // phone would stay on media it cannot negotiate.
+  if (needsSharedRepair({ sidecar: false, dtlsMedia: dtlsMedia(facts), contacts })) {
+    return restoreSharedExtension(ext, pbx, 'live', undefined, 'webrtc-toggle');
   }
   // The tier of the automatic path, except that unknown devices may have the sidecar: creating
   // one never touches the main endpoint, so nothing can break.
@@ -789,44 +915,53 @@ async function readyEndpoint(ext: string, pbx: string | null, actor: EnsureInput
     return runAttempt(ext, 'live', actor, () => provisionSidecarTier(ext, 'live', actor));
   }
   const contacts = await endpointContacts(ext);
-  if (!needsSharedRepair({ sidecar: false, liveReady: true, contacts })) return ready('live');
+  // Step 1 found the endpoint ready, so it is DTLS: whether a desk phone sits on it decides here.
+  if (!needsSharedRepair({ sidecar: false, dtlsMedia: true, contacts })) return ready('live');
   return runAttempt(ext, 'live', actor, () => restoreSharedExtension(ext, pbx, 'live', actor, 'webrtc-config'));
 }
 
 /**
  * The readiness answer for one extension, provisioning it when that is allowed:
  *
- *  1. Live endpoint (AMI). Not ready -> step 4. Ready -> step 1b.
+ *  1. Live endpoint (AMI), media and transport: the browser registers over a WebSocket, and
+ *     an endpoint pinned to a non-WebSocket transport cannot be sent a single request. Not
+ *     ready -> step 4. Ready -> step 1b.
  *  1b. Ready, unless the extension is shared: an extension that already has a sidecar answers
  *      the sidecar whatever is registered now; a desk phone or mobile app registered on the
  *      endpoint gets its plain profile written back first (restoreSharedExtension) and the
  *      sidecar once Asterisk shows it plain. Shadow mode and WEBRTC_AUTO_PROVISION=false are
  *      ready without a read of either (see readyEndpoint).
- *  2. (AMI silent) Database profile. Unreadable -> unknown.
+ *  2. (AMI silent) Database profile, judged by the same rules. Unreadable -> unknown.
  *  3. Ready profile -> done.
  *  4. Shadow mode never changes the PBX.
  *  5. Automatic provisioning switched off.
  *  6. No SIP account in the PBX: writing keyword rows would create a broken partial endpoint.
  *  7. Registered devices unknown -> unknown.
  *  8. Which tier. An extension that already has a sidecar keeps it, whatever is registered now (a
- *     desk phone that is switched off does not move it back); a desk phone or mobile app that is
- *     registered gets the browser sidecar and its own endpoint is never written; anything else
- *     is converted itself (tier 1).
- *  9./10./11. Retry memory, one run per extension, then the write, the apply and the re-check.
+ *     desk phone that is switched off does not move it back). A DTLS endpoint with a desk phone
+ *     or mobile app on it gets its plain profile written back first, whatever else made it
+ *     unusable (its transport, say: the sidecar tier alone would never write the main endpoint,
+ *     and the DTLS media is what breaks the phone), and the sidecar once Asterisk shows it
+ *     plain. Any other desk phone or mobile app that is registered gets the browser sidecar,
+ *     and its own endpoint is never written; anything else is converted itself (tier 1).
+ *  9./10./11. Retry memory, one run per extension, then the write, the apply and the re-check
+ *     (which judges the transport too: `provisioned` only once Asterisk shows it usable).
  */
 export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureResult> {
   const ext = String(input.extension ?? '').trim();
   const pbx = input.pbx ?? null;
 
-  // 1. What Asterisk loaded.
+  // 1. What Asterisk loaded, with the transports it names: the file is read once per request.
+  const protocols = loadTransportProtocols();
   const detail = await liveEndpointDetail(ext);
   let source: ReadinessSource;
   let liveCodecs: string[] = [];
   let profile: Record<string, string> | null | undefined;
+  let liveFacts: EndpointFacts | null = null;
   if (detail) {
-    const facts = readinessFromLiveDetail(detail);
-    if (isWebRTCReady(facts)) return readyEndpoint(ext, pbx, input.actor);
-    liveCodecs = facts.codecs;
+    liveFacts = readinessFromLiveDetail(detail);
+    if (isWebRTCReady(liveFacts, protocols)) return readyEndpoint(ext, pbx, input.actor);
+    liveCodecs = liveFacts.codecs;
     source = 'live';
   } else {
     // 2. AMI could not answer: the database profile, which shows intent only.
@@ -840,7 +975,7 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
     }
     source = 'database';
     // 3.
-    if (isWebRTCReady(readinessFromProfile(profile))) return ready('database');
+    if (isWebRTCReady(readinessFromProfile(profile), protocols)) return ready('database');
   }
 
   // 4.
@@ -878,8 +1013,17 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   // 8. Which tier (see the list above). The sidecars are read from the Desk's own block: the
   // database does not say which extensions have one.
   const sidecars = await listSidecars();
-  const wantsSidecar = sidecars.some((g) => g.extension === ext) || classifyContacts(contacts) === 'mixed';
+  const hasSidecar = sidecars.some((g) => g.extension === ext);
+  // A DTLS endpoint with a desk phone on it, unusable for another reason (its transport, say):
+  // the sidecar tier alone would never write the main endpoint, and the desk phone would stay
+  // on media it cannot negotiate. The plain profile goes back first, as in step 1b. On the
+  // database fallback path there are no live facts, so nothing is repaired on a guess.
+  if (needsSharedRepair({ sidecar: hasSidecar, dtlsMedia: dtlsMedia(liveFacts), contacts })) {
+    return runAttempt(ext, source, input.actor, () => restoreSharedExtension(ext, pbx, source, input.actor, 'webrtc-config'));
+  }
   return runAttempt(ext, source, input.actor, () =>
-    wantsSidecar ? provisionSidecarTier(ext, source, input.actor) : provision(ext, pbx, source, liveCodecs, profile, input.actor),
+    hasSidecar || classifyContacts(contacts) === 'mixed'
+      ? provisionSidecarTier(ext, source, input.actor)
+      : provision(ext, pbx, source, liveCodecs, profile, input.actor),
   );
 }
