@@ -13,7 +13,11 @@
  *     Asterisk loaded.
  *   * Automatic provisioning runs only for an extension whose registered contacts are all
  *     WebSocket contacts (or that has none): `media_encryption=dtls` would break a desk phone
- *     or mobile app sharing the number.
+ *     or mobile app sharing the number. The same rule repairs an endpoint that was made
+ *     WebRTC-ready first (a tier-1 run, or the Issabel panel's own WebRTC option) and is
+ *     shared afterwards: its plain profile is written back, and the browser is given the
+ *     sidecar -- on a config request, and without any browser through the shared-extension
+ *     guard (services/webrtc-shared-guard).
  *   * An extension that is also registered from a desk phone or a mobile app gets the browser
  *     sidecar instead (services/webrtc-sidecar): a companion endpoint next to the shared one,
  *     which is never written, on the same number.
@@ -370,8 +374,11 @@ function notReady(provisioning: WebrtcProvisioning, n: WebrtcNotice | null, sour
   return { webrtc_ready: false, provisioning, notice: n, source, sidecar: null };
 }
 
-/** Which entry point asked for a provisioning attempt: the config route, or the manual toggle. */
-type Trigger = 'webrtc-config' | 'webrtc-toggle';
+/**
+ * Which entry point asked for a provisioning attempt: the config route, the manual toggle, or
+ * the shared-extension guard (a repair nobody asked for from a page).
+ */
+type Trigger = 'webrtc-config' | 'webrtc-toggle' | 'shared-guard';
 
 /**
  * Close one attempt of either tier: a failed or not-yet-live outcome is remembered for the retry
@@ -392,9 +399,11 @@ async function recordAttempt(
     remembered.delete(ext);
   }
 
-  if (trigger === 'webrtc-config') log.info('WebRTC auto-provision for extension %s: %s (source=%s)', ext, result.provisioning, source);
+  if (trigger === 'shared-guard') log.info('WebRTC shared-extension repair for extension %s: %s', ext, result.provisioning);
+  else if (trigger === 'webrtc-config') log.info('WebRTC auto-provision for extension %s: %s (source=%s)', ext, result.provisioning, source);
   else log.info('WebRTC manual toggle for extension %s: %s (source=%s)', ext, result.provisioning, source);
-  const label = trigger === 'webrtc-config' ? 'auto-provision WebRTC' : 'manual WebRTC toggle';
+  const label =
+    trigger === 'webrtc-config' ? 'auto-provision WebRTC' : trigger === 'webrtc-toggle' ? 'manual WebRTC toggle' : 'shared-extension repair';
 
   // Built from an explicit field list: the sidecar secret is not among them.
   const detail = auditDetailText(
@@ -572,20 +581,44 @@ async function provisionSidecarTier(
 // An extension that became shared after it was made WebRTC-ready
 // ---------------------------------------------------------------------------
 
-/** What reconcileSharedExtension came to. */
-export interface SharedReconcile {
-  repaired: boolean;
-  result?: EnsureResult;
-}
+const SHARED_RESTORE_FAILURE =
+  'The extension is shared with a desk phone or a mobile app, and its plain media profile could not be restored.';
+const SHARED_RESTORE_PENDING = 'The plain media profile was saved, but Asterisk has not loaded it yet.';
 
+/**
+ * True for the state the live test of 2026-12-02 found: no sidecar, an endpoint Asterisk
+ * loads as WebRTC, and a desk phone or a mobile app registered on it. The invariant: an
+ * endpoint with a registered non-browser contact must not require DTLS -- Asterisk offers
+ * DTLS-SRTP to a plain phone, which cannot negotiate media then. A sidecar settles the
+ * question (the browser is on the companion), an endpoint that is not WebRTC-ready has nothing
+ * to give back, and unknown devices are not mixed: nothing is repaired on a guess.
+ */
 export function needsSharedRepair(input: {
   sidecar: boolean;
   liveReady: boolean | null;
   contacts: readonly EndpointContact[] | null | undefined;
 }): boolean {
-  return false;
+  return !input.sidecar && input.liveReady === true && classifyContacts(input.contacts) === 'mixed';
 }
 
+/** What reconcileSharedExtension came to. `result` is absent when nothing was attempted. */
+export interface SharedReconcile {
+  /** True only when the browser was given the companion endpoint in this call. */
+  repaired: boolean;
+  /** The attempt's answer: absent when the extension needed no repair, this instance may not repair, or the decision itself could not be read. */
+  result?: EnsureResult;
+}
+
+/**
+ * The repair of an extension that became shared after it was made WebRTC-ready: the plain
+ * profile is written back (one strict write, the Desk flag, one apply) and the live re-check
+ * decides what the browser gets. Only an endpoint Asterisk no longer loads as WebRTC is
+ * proven safe for the desk phone, and only then is the browser given the companion endpoint:
+ * while the main endpoint still answers WebRTC the browser would be registered there, and
+ * moved to the companion later. An endpoint Asterisk will not show is not proven plain, so it
+ * waits like an apply that has not landed. Every exit is recorded like any other attempt: one
+ * log line, one audit row, the retry memory.
+ */
 export async function restoreSharedExtension(
   ext: string,
   pbx: string | null,
@@ -593,11 +626,66 @@ export async function restoreSharedExtension(
   actor: EnsureInput['actor'],
   trigger: Trigger,
 ): Promise<EnsureResult> {
-  return ready(source);
+  const outcome = await provisionExtensionWebrtc(ext, false, pbx, { fixCodecs: false });
+  if (!outcome.ok) {
+    const failed = notReady('failed', notice(NOTICE.provisionFailed, SHARED_RESTORE_FAILURE, sanitizeError(outcome.error)), source);
+    return recordAttempt(ext, failed, source, actor, trigger);
+  }
+  const after = await liveEndpointDetail(ext);
+  const now = after ? readinessFromLiveDetail(after) : null;
+  if (!now || isWebRTCReady(now)) {
+    const nowSource: ReadinessSource = after ? 'live' : source;
+    return recordAttempt(ext, notReady('pending_apply', notice(NOTICE.pendingApply, SHARED_RESTORE_PENDING), nowSource), nowSource, actor, trigger);
+  }
+  return provisionSidecarTier(ext, 'live', actor, trigger);
 }
 
-export async function reconcileSharedExtension(ext: string, pbx: string | null, actor?: EnsureInput['actor']): Promise<SharedReconcile> {
-  return { repaired: false };
+/**
+ * Whether the extension is in the state restoreSharedExtension repairs, read from the least
+ * that decides: nothing in shadow mode or with automatic provisioning switched off, and only
+ * the Desk's sidecar block for an extension that has one. Never throws: a read that fails is
+ * logged and answers false -- the next trigger checks again.
+ */
+async function sharedRepairNeeded(ext: string): Promise<boolean> {
+  try {
+    if (shadowMode() || (await autoProvisionDisabled())) return false;
+    if ((await listSidecars()).some((g) => g.extension === ext)) return false;
+    const detail = await liveEndpointDetail(ext);
+    const contacts = await endpointContacts(ext);
+    return needsSharedRepair({ sidecar: false, liveReady: detail ? isWebRTCReady(readinessFromLiveDetail(detail)) : null, contacts });
+  } catch (e) {
+    log.error('WebRTC shared-extension repair for extension %s could not be decided: %s', ext, e);
+    return false;
+  }
+}
+
+/**
+ * The repair for a caller that has no browser answer to give (the shared-extension guard):
+ * the decision of step 1b read again from the live state, then -- under the retry memory and
+ * the one-run rule -- the same steps, recorded with the trigger `shared-guard`. Answers
+ * `repaired: true` only when the browser was given the companion endpoint in this call, and
+ * `{ repaired: false }` alone when nothing was attempted. Never throws: an error of the
+ * attempt is logged and recorded like any failed attempt, so the retry memory keeps a
+ * flapping desk phone from making the guard write again and again.
+ */
+export async function reconcileSharedExtension(
+  ext: string,
+  pbx: string | null,
+  actor?: EnsureInput['actor'],
+): Promise<SharedReconcile> {
+  if (!(await sharedRepairNeeded(ext))) return { repaired: false };
+  try {
+    const result = await runAttempt(ext, 'live', actor, () => restoreSharedExtension(ext, pbx, 'live', actor, 'shared-guard'));
+    return { repaired: result.provisioning === 'sidecar', result };
+  } catch (e) {
+    log.error('WebRTC shared-extension repair for extension %s failed: %s', ext, e);
+    const failed = notReady(
+      'failed',
+      notice(NOTICE.provisionFailed, SHARED_RESTORE_FAILURE, sanitizeError(e instanceof Error ? e.message : String(e))),
+      'live',
+    );
+    return { repaired: false, result: await recordAttempt(ext, failed, 'live', actor, 'shared-guard') };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +704,9 @@ export async function reconcileSharedExtension(ext: string, pbx: string | null, 
  *       list, the Desk's flag back to no); any other endpoint gets its WebRTC profile written
  *       off (tier 1).
  *   on   an extension that has a sidecar keeps it; an endpoint that is already ready answers
- *       ready without a write; unknown or mixed contacts get the sidecar (creating one never
+ *       ready without a write -- unless a desk phone or mobile app is registered on it: then
+ *       its plain profile is written back and the browser gets the sidecar (the same repair as
+ *       the automatic path); unknown or mixed contacts get the sidecar (creating one never
  *       touches the main endpoint); no or WebSocket-only contacts the tier-1 conversion.
  */
 export async function setExtensionWebrtcManual(extension: string, enabled: boolean, pbx: string | null): Promise<EnsureResult> {
@@ -659,21 +749,56 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
   }
 
   if (hasSidecar) return provisionSidecarTier(ext, 'live', undefined, 'webrtc-toggle');
-  // Already capable: nothing to write.
+  // Already capable -- unless the extension is shared: a desk phone or mobile app registered
+  // on a WebRTC-ready endpoint cannot negotiate media, so the plain profile goes back first.
   const detail = await liveEndpointDetail(ext);
   const facts = detail ? readinessFromLiveDetail(detail) : null;
-  if (facts && isWebRTCReady(facts)) return ready('live');
+  const contacts = await endpointContacts(ext);
+  if (facts && isWebRTCReady(facts)) {
+    return needsSharedRepair({ sidecar: false, liveReady: true, contacts })
+      ? restoreSharedExtension(ext, pbx, 'live', undefined, 'webrtc-toggle')
+      : ready('live');
+  }
   // The tier of the automatic path, except that unknown devices may have the sidecar: creating
   // one never touches the main endpoint, so nothing can break.
-  const contacts = await endpointContacts(ext);
   if (contacts === null || classifyContacts(contacts) === 'mixed') return provisionSidecarTier(ext, 'live', undefined, 'webrtc-toggle');
   return provision(ext, pbx, detail ? 'live' : 'database', facts ? facts.codecs : [], undefined, undefined, 'webrtc-toggle');
 }
 
 /**
+ * Step 1b of ensureExtensionWebrtc: an endpoint Asterisk loads as WebRTC. Ready was the whole
+ * answer once; it still is unless the extension is shared with a desk phone or a mobile app
+ * (an endpoint that became shared after it was made WebRTC-ready):
+ *   * an extension that already has a sidecar answers the sidecar, whatever is registered now:
+ *     the browser's identity must not move between the main endpoint and the companion as a
+ *     desk phone comes and goes;
+ *   * a desk phone or mobile app registered on it gets its plain profile written back first
+ *     (restoreSharedExtension), and the sidecar once Asterisk shows it plain;
+ *   * anything else is ready.
+ * Shadow mode and WEBRTC_AUTO_PROVISION=false answer ready without a read of either and
+ * without a write: by the administrator's choice this instance changes nothing (the sidecar
+ * tier asserts astdb keys, which is a write too).
+ */
+async function readyEndpoint(ext: string, pbx: string | null, actor: EnsureInput['actor']): Promise<EnsureResult> {
+  if (shadowMode() || (await autoProvisionDisabled())) return ready('live');
+  // The sidecars are read from the Desk's own block: the database does not say which extensions have one.
+  if ((await listSidecars()).some((g) => g.extension === ext)) {
+    return runAttempt(ext, 'live', actor, () => provisionSidecarTier(ext, 'live', actor));
+  }
+  const contacts = await endpointContacts(ext);
+  if (!needsSharedRepair({ sidecar: false, liveReady: true, contacts })) return ready('live');
+  return runAttempt(ext, 'live', actor, () => restoreSharedExtension(ext, pbx, 'live', actor, 'webrtc-config'));
+}
+
+/**
  * The readiness answer for one extension, provisioning it when that is allowed:
  *
- *  1. Live endpoint (AMI). Ready -> done. Not ready -> step 4.
+ *  1. Live endpoint (AMI). Not ready -> step 4. Ready -> step 1b.
+ *  1b. Ready, unless the extension is shared: an extension that already has a sidecar answers
+ *      the sidecar whatever is registered now; a desk phone or mobile app registered on the
+ *      endpoint gets its plain profile written back first (restoreSharedExtension) and the
+ *      sidecar once Asterisk shows it plain. Shadow mode and WEBRTC_AUTO_PROVISION=false are
+ *      ready without a read of either (see readyEndpoint).
  *  2. (AMI silent) Database profile. Unreadable -> unknown.
  *  3. Ready profile -> done.
  *  4. Shadow mode never changes the PBX.
@@ -697,7 +822,7 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   let profile: Record<string, string> | null | undefined;
   if (detail) {
     const facts = readinessFromLiveDetail(detail);
-    if (isWebRTCReady(facts)) return ready('live');
+    if (isWebRTCReady(facts)) return readyEndpoint(ext, pbx, input.actor);
     liveCodecs = facts.codecs;
     source = 'live';
   } else {
