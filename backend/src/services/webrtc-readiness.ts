@@ -605,7 +605,10 @@ export function needsSharedRepair(input: {
 export interface SharedReconcile {
   /** True only when the browser was given the companion endpoint in this call. */
   repaired: boolean;
-  /** The attempt's answer: absent when the extension needed no repair, this instance may not repair, or the decision itself could not be read. */
+  /**
+   * The attempt's answer. Absent when the extension needed no repair, this instance may not
+   * repair, or the decision itself could not be read.
+   */
   result?: EnsureResult;
 }
 
@@ -614,10 +617,10 @@ export interface SharedReconcile {
  * profile is written back (one strict write, the Desk flag, one apply) and the live re-check
  * decides what the browser gets. Only an endpoint Asterisk no longer loads as WebRTC is
  * proven safe for the desk phone, and only then is the browser given the companion endpoint:
- * while the main endpoint still answers WebRTC the browser would be registered there, and
- * moved to the companion later. An endpoint Asterisk will not show is not proven plain, so it
- * waits like an apply that has not landed. Every exit is recorded like any other attempt: one
- * log line, one audit row, the retry memory.
+ * given it earlier, the browser would register on the main endpoint (which still answers
+ * WebRTC) and have to be moved later. An endpoint Asterisk will not show is not proven plain,
+ * so it waits like an apply that has not landed. Every exit is recorded like any other
+ * attempt: one log line, one audit row, the retry memory.
  */
 export async function restoreSharedExtension(
   ext: string,
@@ -776,8 +779,8 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
  *     (restoreSharedExtension), and the sidecar once Asterisk shows it plain;
  *   * anything else is ready.
  * Shadow mode and WEBRTC_AUTO_PROVISION=false answer ready without a read of either and
- * without a write: by the administrator's choice this instance changes nothing (the sidecar
- * tier asserts astdb keys, which is a write too).
+ * without a write: by the administrator's choice this instance changes nothing -- and the
+ * sidecar tier does write (it asserts the astdb keys), which a shadow instance refuses.
  */
 async function readyEndpoint(ext: string, pbx: string | null, actor: EnsureInput['actor']): Promise<EnsureResult> {
   if (shadowMode() || (await autoProvisionDisabled())) return ready('live');
