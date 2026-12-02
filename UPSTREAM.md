@@ -97,6 +97,18 @@ identity. Covered by the extended tests `backend/test/webrtc-readiness.spec.ts` 
 `backend/test/webrtc-zombie-guard.spec.ts`, the new test `backend/test/webrtc-shared-guard.spec.ts` and the
 extended node and browser tests of the frontend.
 
+**2026-12-03:** readiness also judges the endpoint's transport (`transportUsable` in
+`backend/src/services/webrtc-readiness.ts`). A live test on the deployed build showed an endpoint with WebRTC
+media and `transport=transport-udp` answered `ready`: the browser registered over the WebSocket, but Asterisk
+cannot send a request to a WebSocket contact through a UDP transport, so every inbound call failed with
+CONGESTION while outbound calls worked. The transport's protocol is read from Issabel's
+`/etc/asterisk/pjsip_transport_additional.conf` (`loadTransportProtocols`): no transport or a WebSocket
+transport is usable, any other known protocol is not, and a transport the file does not list leaves the answer
+unchanged. An unusable endpoint without a desk phone is provisioned (the write blanks the transport); the
+repair of a shared extension (`needsSharedRepair` with `dtlsMedia`) now covers every DTLS endpoint a desk
+phone is registered on, whatever else made it unusable. Covered by the extended tests of the readiness module
+and of the shared-extension guard.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and
