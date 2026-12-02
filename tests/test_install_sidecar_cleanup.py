@@ -142,6 +142,15 @@ class SidecarRuleTests(unittest.TestCase):
         self.assertEqual(mod.asterisk_db_value('Unable to get AMPUSER/1/device\n'), None)
         self.assertEqual(mod.asterisk_db_value(''), None)
 
+    def test_releases_that_own_the_sidecar_endpoints(self):
+        # 1.2.0 introduced the sidecar endpoints; going back to anything earlier removes them.
+        has = mod.release_has_sidecars
+        for version in ('1.2.0', '1.2.1', '1.10.0', '2.0.0', '1.2.0-rc1'):
+            with self.subTest(version=version): self.assertTrue(has(version))
+        # An unknown version removes them: the cleanup is a no-op without the block.
+        for version in ('1.1.0', '1.1.4', '1.1.99', '0.9.9', None, '', 'latest', 'v1.2.0'):
+            with self.subTest(version=version): self.assertFalse(has(version))
+
 
 class SidecarHostTests(unittest.TestCase):
     """The file and the Asterisk CLI, against a temporary /etc/asterisk and a fake asterisk."""

@@ -1020,6 +1020,76 @@ class AdoptLegacyTests(unittest.TestCase):
         self.assertNotIn('WARN: ', output); self.assertNotIn('sidecar', output)
         self.assert_desk_uninstalled()
 
+    # ---- Addition B: a rollback to a release without sidecars removes them ----
+
+    def assert_sidecars_removed_before(self, later):
+        # After the Desk is stopped, and before `later` (the previous unit starting).
+        self.assertLess(self.position(['systemctl', 'stop', 'myteldesk']), self.position(['asterisk', '-rx', 'pjsip reload']))
+        self.assertLess(self.position(['asterisk', '-rx', 'database put AMPUSER 1/device 1']), self.position(later))
+
+    def test_rollback_after_an_adoption_removes_the_browser_sidecars_before_the_previous_unit_starts(self):
+        self.adopt()
+        conf = self.sidecar_file('1')
+        self.asterisk_db = {'AMPUSER 1/device': 'Value: 1&1w\n'}
+        self.calls.clear()
+        output = self.rollback()
+        self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + FOREIGN_TAIL)
+        self.assert_sidecars_removed_before(['systemctl', 'start', 'mytellpbx-opdesk'])
+        self.assertIn('Removed the browser sidecar endpoints of 1w from /etc/asterisk/pjsip_custom.conf.', output)
+        self.assertIn('Previous Desk unit restored and healthy.', output)
+        self.assertNotIn('WARN: ', output)
+        self.assert_legacy_untouched(); self.assertFalse(self.state_file.exists())
+
+    def test_rollback_to_a_release_that_knows_the_sidecars_leaves_them(self):
+        # 1.2.1 back to 1.2.0: that release owns the sidecar endpoints, so PJSIP is not reloaded.
+        self.adopt()
+        mod.verify_bundle.return_value = {'schema': 1, 'version': '1.2.1', 'source_tree': 'c' * 40}
+        self.install()
+        conf = self.sidecar_file('1')
+        self.asterisk_db = {'AMPUSER 1/device': 'Value: 1&1w\n'}
+        self.calls.clear()
+        output = self.rollback()
+        self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + b'\n' + sidecar_block('1') + FOREIGN_TAIL)
+        self.assertEqual([argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']], [])
+        self.assertNotIn('sidecar', output)
+        self.assertEqual(self.state()['version'], '1.2.0')
+
+    def test_the_automatic_return_of_a_failed_adoption_removes_the_browser_sidecars(self):
+        # The new Desk provisioned a sidecar before it failed its health check.
+        conf = self.sidecar_file('1')
+        self.asterisk_db = {'AMPUSER 1/device': 'Value: 1&1w\n'}
+        mod.wait_health.side_effect = [RuntimeError('Backend/AMI did not become ready'), {'status': 'ok', 'ami_connected': True}]
+        with self.assertRaisesRegex(RuntimeError, 'Backend/AMI did not become ready'):
+            self.adopt()
+        self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + FOREIGN_TAIL)
+        self.assert_sidecars_removed_before(['systemctl', 'start', 'mytellpbx-opdesk'])
+        self.assertIn('Removed the browser sidecar endpoints of 1w', self.output)
+        self.assert_legacy_untouched()
+
+    def test_the_recovery_of_an_interrupted_adoption_removes_the_browser_sidecars(self):
+        self.interrupted()
+        conf = self.sidecar_file('1')
+        self.asterisk_db = {'AMPUSER 1/device': 'Value: 1&1w\n'}
+        self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.recover()
+        self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + FOREIGN_TAIL)
+        self.assert_sidecars_removed_before(['systemctl', 'start', 'mytellpbx-opdesk'])
+        self.assertIn('Removed the browser sidecar endpoints of 1w', self.output)
+        self.assertIn('Recovered the interrupted legacy adoption', self.output)
+
+    def test_a_failed_sidecar_cleanup_does_not_stop_the_rollback(self):
+        # Getting the previous Desk back matters more than its leftovers.
+        self.adopt()
+        conf = self.sidecar_file('1')
+        self.asterisk_fail = {'pjsip reload'}
+        self.calls.clear()
+        output = self.rollback()
+        self.assertIn('WARN: browser sidecar cleanup incomplete: PJSIP was not reloaded', output)
+        self.assertIn('Previous Desk unit restored and healthy.', output)
+        self.assert_legacy_untouched(); self.assertFalse(self.state_file.exists())
+        self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + FOREIGN_TAIL)
+
     def test_fresh_install_recognises_the_try_include_spelling(self):
         # configure_ami() is shared by a fresh install and the adoption. Its include
         # detection is has_include(), so the optional-include spelling is recognised too.

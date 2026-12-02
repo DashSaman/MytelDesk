@@ -62,7 +62,7 @@ class VadInstallLifecycle(unittest.TestCase):
         self.provision=provision_patch.start();self.addCleanup(provision_patch.stop)
         doctor_patch=mock.patch.object(mod,'doctor_vad',return_value={'status':'ok','engine':'silero'},create=True)
         self.doctor=doctor_patch.start();self.addCleanup(doctor_patch.stop)
-        self.recording = SimpleNamespace(record={'schema':1,'fixture':'owned-module'},intent={'fixture':'module-intent'},
+        self.recording = SimpleNamespace(record={'schema':1,'fixture':'owned-module'},intent={'fixture':'module-intent'},release='<fixture-release>',
             started=False,activate=mock.Mock(),doctor=mock.Mock(),before_restore=mock.Mock(),after_restore=mock.Mock(),remove=mock.Mock(),untouched=mock.Mock())
         def activate(_transaction, on_begin=None):
             self.recording.started=True
@@ -422,6 +422,28 @@ class VadInstallLifecycle(unittest.TestCase):
         # The separator is the em dash U+2014, exactly as the phase context specifies.
         self.assertIn('FAIL: db_grants \u2014 ' + self.GRANT_FAILURE,output.getvalue().splitlines())
         self.recording.doctor.assert_called_once()
+
+    def test_rollback_to_a_release_without_sidecars_removes_them(self):
+        # A normal installation (no adoption) upgraded from 1.0.0 and rolled back: the release it
+        # returns to knows no browser sidecar endpoints, so they go before it starts.
+        self.existing('1.0.0')
+        conf=self.path('/etc/asterisk/pjsip_custom.conf'); conf.parent.mkdir(parents=True,exist_ok=True)
+        foreign=b'# operator notes\n[101]\ntype=endpoint\n'; tail=b'[102]\ntype=endpoint\n'
+        block=(b'\n; BEGIN MytellDesk browser sidecar (do not edit inside this block)\n; 1w\n[1w]\ntype=endpoint\n'
+               b'; END MytellDesk browser sidecar\n')
+        conf.write_bytes(foreign+block+tail)
+        with mock.patch('sys.stdout',io.StringIO()):mod.install(self.bundle,'https://pbx.example')
+        self.assertEqual(json.loads(self.state_file.read_text())['version'],'1.1.0')
+        self.calls.clear()
+        with mock.patch('sys.stdout',io.StringIO()) as output:mod.rollback()
+        # Only the block and its blank line left the file.
+        self.assertEqual(conf.read_bytes(),foreign+tail)
+        at=lambda argv:next(i for i,a in enumerate(self.calls) if a==argv)
+        self.assertLess(at(['systemctl','stop','myteldesk']),at(['asterisk','-rx','pjsip reload']))
+        self.assertLess(at(['asterisk','-rx','pjsip reload']),at(['systemctl','start','myteldesk']))
+        self.assertEqual([a[2] for a in self.calls if a[:2]==['asterisk','-rx']],['pjsip reload','database deltree DEVICE 1w','database get AMPUSER 1/device'])
+        self.assertIn('Previous code/config restored and healthy.',output.getvalue())
+        self.assertEqual(json.loads(self.state_file.read_text())['version'],'1.0.0')
 
 
 if __name__=='__main__':unittest.main()

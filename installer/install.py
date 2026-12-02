@@ -290,6 +290,9 @@ def recover_pending(state):
     run(['systemctl', 'stop', 'myteldesk'], check=False)
     # The new unit must not come back after a reboot beside the previous one.
     if legacy: run(['systemctl', 'disable', 'myteldesk'], check=False)
+    # The Desk is stopped. A 1.1.0-era Desk knows no browser sidecar endpoints: they go before it
+    # serves again, and a failure of that never stops the recovery.
+    if legacy and not release_has_sidecars(legacy.get('version')): remove_browser_sidecars()
     if recording: recording.before_restore()
     entries = json.loads(journal.read_text()) if journal.exists() else []
     restore_entries(entries)
@@ -949,6 +952,9 @@ def return_to_legacy(legacy, entries, recording, previous_current):
     # serves again. Mirrors the rollback of a failed install.
     run(['systemctl', 'stop', 'myteldesk'], check=False)
     run(['systemctl', 'disable', 'myteldesk'], check=False)
+    # The Desk is stopped. A 1.1.0-era Desk knows no browser sidecar endpoints: they go before it
+    # serves again, and a failure of that never stops the return.
+    if not release_has_sidecars(legacy.get('version')): remove_browser_sidecars()
     recording.before_restore()
     restore_entries(entries)
     # The manager is reloaded only when the adoption wrote its AMI account: the account
@@ -1311,6 +1317,13 @@ def doctor():
     emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate, PJSIP sidecar access and database grants. ' + state['public_url'])
 
 
+def release_has_sidecars(version):
+    """True for a release that owns the browser sidecar endpoints (1.2.0 and later)."""
+    found = re.match(r'^([0-9]+)\.([0-9]+)\.([0-9]+)', str(version or ''))
+    # An unknown version answers False: removing sidecars is a no-op where there are none.
+    return bool(found) and tuple(int(part) for part in found.groups()) >= (1, 2, 0)
+
+
 def without_sidecar_block(data):
     """The file without the Desk's sidecar block, and the extensions the block named.
 
@@ -1483,6 +1496,9 @@ def rollback():
     recording = recording_for_restore(Path(state['release']),run,state['recording_module'],
                                        state['previous'].get('recording_module')) if state.get('recording_module') else None
     run(['systemctl', 'stop', 'myteldesk'])
+    # The Desk is stopped. A release before 1.2.0 knows no browser sidecar endpoints: they go
+    # before it starts, and a failure of that never stops the rollback.
+    if not release_has_sidecars(state['previous'].get('version')): remove_browser_sidecars()
     if recording: recording.before_restore()
     restore_entries(entries)
     if recording:
