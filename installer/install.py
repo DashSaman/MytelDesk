@@ -48,6 +48,11 @@ LEGACY_UNIT = Path('/etc/systemd/system/mytellpbx-opdesk.service')
 LEGACY_ENV = Path('/etc/mytellpbx/opdesk.env')
 HTTPD_CONF = Path('/etc/httpd/conf.d')
 LEGACY_KEEP = ('JWT_SECRET', 'OPDESK_BRIDGE_PW', 'PORT', 'OPDESK_BIND_HOST', 'ASTERISK_RECORDING_ROOT_DIR', 'CORS_ALLOWED_ORIGINS', 'SETTINGS_ENCRYPTION_KEY_FILE')
+# The two marker lines of the Desk's block in /etc/asterisk/pjsip_custom.conf, and the comment
+# line in front of every sidecar group of that block.
+SIDECAR_BEGIN = b'; BEGIN MytellDesk browser sidecar (do not edit inside this block)'
+SIDECAR_END = b'; END MytellDesk browser sidecar'
+SIDECAR_HEADING = re.compile(rb'^; ([0-9]{1,16})w$')
 
 
 def digest(path):
@@ -1306,6 +1311,134 @@ def doctor():
     emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate, PJSIP sidecar access and database grants. ' + state['public_url'])
 
 
+def without_sidecar_block(data):
+    """The file without the Desk's sidecar block, and the extensions the block named.
+
+    A block runs from a BEGIN line to the first END line after it. A BEGIN without an END is no
+    block and stays, and so does an END without a BEGIN. The BEGIN line through the END line go,
+    with the newline after it and one blank line directly in front of the BEGIN line when there is
+    one. Everything outside the block is returned byte for byte.
+    """
+    parts = data.split(b'\n')
+    lines = [part + b'\n' for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    kept, extensions, begin = [], [], None
+    for line in lines:
+        body = line.rstrip(b'\r\n')
+        if body == SIDECAR_BEGIN:
+            begin = len(kept)
+        elif body == SIDECAR_END and begin is not None:
+            for item in kept[begin:]:
+                heading = SIDECAR_HEADING.match(item.rstrip(b'\r\n'))
+                if heading and heading.group(1).decode('ascii') not in extensions:
+                    extensions.append(heading.group(1).decode('ascii'))
+            del kept[begin:]
+            if kept and not kept[-1].rstrip(b'\r\n'): del kept[-1]
+            begin = None
+            continue
+        kept.append(line)
+    return b''.join(kept), extensions
+
+
+def remove_sidecar_block():
+    """Take the Desk's block out of /etc/asterisk/pjsip_custom.conf.
+
+    Returns (removed, extensions). Nothing is written when the file has no block. Only the block
+    goes: the file is replaced atomically as asterisk:asterisk 0640, the identity the Desk writes
+    it with, and stays as it was when that fails.
+    """
+    # The path is the literal one, so the operator sees it in the message and in the command.
+    path = Path('/etc/asterisk/pjsip_custom.conf')
+    if path.is_symlink():
+        raise RuntimeError('/etc/asterisk/pjsip_custom.conf is a symlink and was not replaced')
+    if not path.is_file(): return False, []
+    original = path.read_bytes()
+    cleaned, extensions = without_sidecar_block(original)
+    if cleaned == original: return False, []
+    import pwd, grp
+    account = pwd.getpwnam('asterisk'); group = grp.getgrnam('asterisk')
+    atomic(path, cleaned, 0o640, account.pw_uid, group.gr_gid)
+    return True, extensions
+
+
+def asterisk_cli(command):
+    """One Asterisk CLI command as root; raises when Asterisk did not carry it out."""
+    result = run(['asterisk', '-rx', command], check=False)
+    if result.returncode:
+        raise RuntimeError('"asterisk -rx \'{}\'" failed (exit {})'.format(command, result.returncode))
+    return result.stdout
+
+
+def asterisk_db_value(output):
+    """The value `asterisk -rx "database get ..."` printed, or None when it printed none."""
+    for line in output.splitlines():
+        if line.startswith('Value:'): return line[len('Value:'):].strip()
+    return None
+
+
+def device_list_without_sidecar(value, extension):
+    """The `&`-separated device list without the Desk's `{extension}w`; None when it has none.
+
+    An empty result answers the extension itself, so the extension's own device is never lost.
+    """
+    items = [item.strip() for item in value.split('&')]
+    items = [item for item in items if item]
+    if extension + 'w' not in items: return None
+    return '&'.join(item for item in items if item != extension + 'w') or extension
+
+
+def release_sidecar_keys(extension):
+    """The Asterisk database half of the backend's removeSidecar, for one extension."""
+    asterisk_cli('database deltree DEVICE ' + extension + 'w')
+    wanted = asterisk_db_value(asterisk_cli('database get AMPUSER ' + extension + '/device'))
+    restored = device_list_without_sidecar(wanted, extension) if wanted is not None else None
+    if restored is None: return
+    # The CLI takes the value as one word: a list it would cut short is reported, never rewritten.
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+(?:&[A-Za-z0-9_.-]+)*', restored):
+        raise RuntimeError('the device list of extension {} in the Asterisk database needs a manual look and was not rewritten'.format(extension))
+    asterisk_cli('database put AMPUSER ' + extension + '/device ' + restored)
+
+
+def cleanup_browser_sidecars():
+    """Remove the browser sidecar endpoints the Desk left in the PBX; what became of it.
+
+    The steps of the backend's removeSidecar, run as root: the Desk's block leaves
+    /etc/asterisk/pjsip_custom.conf, PJSIP is reloaded only when something was removed, and every
+    extension the block named has its Asterisk database keys released. Nothing in Issabel's tables
+    is read or written. Returns (removed, extensions, problems): one failed step never stops the
+    others, and `problems` names each of them. Run it with the Desk stopped, so that nothing
+    writes the block while it is removed.
+    """
+    try:
+        removed, extensions = remove_sidecar_block()
+    except Exception as error:
+        return False, [], ['the browser sidecar block in /etc/asterisk/pjsip_custom.conf was not removed (' + str(error) + ')']
+    problems = []
+    if removed:
+        try:
+            asterisk_cli('pjsip reload')
+        except Exception as error:
+            problems.append('PJSIP was not reloaded (' + str(error) + ')')
+    for extension in extensions:
+        try:
+            release_sidecar_keys(extension)
+        except Exception as error:
+            problems.append('the Asterisk database keys of extension ' + extension + 'w were not released (' + str(error) + ')')
+    return removed, extensions, problems
+
+
+def remove_browser_sidecars():
+    """cleanup_browser_sidecars() for a path that must go on: each problem is one WARN line."""
+    removed, extensions, problems = cleanup_browser_sidecars()
+    if removed:
+        if extensions:
+            emit('Removed the browser sidecar endpoints of ' + ', '.join(extension + 'w' for extension in extensions) + ' from /etc/asterisk/pjsip_custom.conf.')
+        else:
+            emit('Removed the browser sidecar block from /etc/asterisk/pjsip_custom.conf; it named no extension.')
+    for problem in problems:
+        emit('WARN: browser sidecar cleanup incomplete: ' + problem + '. Check /etc/asterisk/pjsip_custom.conf and the Asterisk database by hand.')
+    return not problems
+
+
 def uninstall():
     state = read_state()
     if not state: raise RuntimeError('No installer ownership record found')
@@ -1322,6 +1455,9 @@ def uninstall():
         entry['after'] = digest(path)
     recording = prepare_recording_module(Path(state['release']),run,state['recording_module']) if state.get('recording_module') else None
     run(['systemctl', 'stop', 'myteldesk'], check=False)
+    # With the Desk stopped nothing writes its sidecar block while it is removed. A failure here
+    # is reported and does not stop the removal of the Desk itself.
+    remove_browser_sidecars()
     if recording: recording.remove()
     restore_entries(entries)
     if recording: apply_native_recording(recording.release,run)

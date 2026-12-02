@@ -38,6 +38,18 @@ LEGACY_MANAGER_TEXT = (
     'permit=127.0.0.1/255.255.255.255\nread=system,call,agent,reporting,cdr,dialplan\n'
     'write=system,call,agent,originate,command\n')
 LEGACY_REDIRECT = 'RedirectMatch 301 "^/opdesk(/.*)?$" "/MytellDesk$1"'
+# The browser sidecar block of a 1.2.x Desk in /etc/asterisk/pjsip_custom.conf, with foreign text around it.
+FOREIGN_HEAD = b'# written by hand\n[101]\ntype=endpoint\ncontext=from-internal\n'
+FOREIGN_TAIL = b'[operator-endpoint]\ntype=endpoint\n'
+
+
+def sidecar_block(*extensions):
+    out = b'; BEGIN MytellDesk browser sidecar (do not edit inside this block)\n'
+    for extension in extensions:
+        name = extension.encode('ascii')
+        out += b'; ' + name + b'w\n[' + name + b'w]\ntype=endpoint\nauth=' + name + b'w\naors=' + name + b'w\n\n'
+        out += b'[' + name + b'w](auth)\ntype=auth\npassword=not-a-real-secret\n\n[' + name + b'w](aor)\ntype=aor\n'
+    return out + b'; END MytellDesk browser sidecar\n'
 SERVICE_CHANGES = (['systemctl', 'disable'], ['systemctl', 'enable'], ['systemctl', 'restart'], ['systemctl', 'start'], ['systemctl', 'stop'])
 
 
@@ -97,7 +109,10 @@ class AdoptLegacyTests(unittest.TestCase):
             text, code = '', 0
             if argv[:2] == ['asterisk', '-V']: text = 'Asterisk 20.12.0'
             elif argv[:2] == ['httpd', '-M']: text = 'proxy_module\nproxy_http_module\nproxy_wstunnel_module'
-            elif argv[:2] == ['asterisk', '-rx']: text = 'Manager (AMI): Yes'
+            elif argv[:2] == ['asterisk', '-rx']:
+                text = 'Manager (AMI): Yes'
+                if argv[2].startswith('database get '): text = self.asterisk_db.get(argv[2][len('database get '):], 'Database entry not found.\n')
+                if argv[2] in self.asterisk_fail: code = 1
             elif '-e' in argv: text = '$2b$12$' + 'x' * 53
             elif argv[:2] == ['httpd', '-t']:
                 self.httpd_tests.append(argv)
@@ -113,6 +128,8 @@ class AdoptLegacyTests(unittest.TestCase):
             return SimpleNamespace(stdout=text, returncode=code, stderr='')
 
         self.sql = []; self.grant_sql = []; self.hosts = 'localhost\n'
+        # What the fake `asterisk -rx` answers for `database get`, and which of its commands fail.
+        self.asterisk_db = {}; self.asterisk_fail = set()
 
         def database(sql, password, name=None):
             self.sql.append(sql)
@@ -189,6 +206,7 @@ class AdoptLegacyTests(unittest.TestCase):
         for path in (self.unit, self.proxy, self.ami, self.wrapper, self.legacy_proxy.with_name('mytellpbx-opdesk.conf.adopted')):
             if path.exists(): path.unlink()
         self.calls.clear(); self.sql.clear(); self.grant_sql.clear()
+        self.asterisk_db = {}; self.asterisk_fail = set()
         # Call counters of the previous run do not leak into the next one.
         for double in (mod.backup_database, mod.verify_app, mod.verify_proxy, mod.apply_native_recording, self.recording.activate,
                        self.recording.doctor, self.recording.before_restore, self.recording.after_restore):
@@ -935,6 +953,72 @@ class AdoptLegacyTests(unittest.TestCase):
         # KeyboardInterrupt reaches the return, and the returned adoption drops its record.
         self.assert_legacy_untouched()
         for path in (self.env, self.unit, self.proxy, self.ami, self.state_file): self.assertFalse(path.exists(), str(path))
+
+    # ---- Addition A: myteldesk uninstall removes the browser sidecars ----
+
+    def sidecar_file(self, *extensions):
+        # The block of a 1.2.x Desk in /etc/asterisk/pjsip_custom.conf, foreign text around it.
+        conf = self.path('/etc/asterisk/pjsip_custom.conf')
+        conf.write_bytes(FOREIGN_HEAD + b'\n' + sidecar_block(*extensions) + FOREIGN_TAIL)
+        return conf
+
+    def uninstall(self):
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output):
+            mod.uninstall()
+        return output.getvalue()
+
+    def assert_desk_uninstalled(self):
+        for path in (self.unit, self.proxy, self.ami, self.wrapper): self.assertFalse(path.exists(), str(path))
+        self.assertEqual(self.state()['status'], 'removed')
+
+    def test_uninstall_removes_the_browser_sidecars_once_the_desk_is_stopped(self):
+        self.adopt()
+        conf = self.sidecar_file('1', '6002')
+        self.asterisk_db = {'AMPUSER 1/device': 'Value: 1&1w\n', 'AMPUSER 6002/device': 'Value: 6002&6002w&9\n'}
+        self.calls.clear(); self.sql.clear()
+        output = self.uninstall()
+        # Only the block left the file; the foreign text is byte for byte what it was.
+        self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + FOREIGN_TAIL)
+        # After the Desk is stopped (nothing writes the block any more), before the previous unit's files go.
+        stop = self.position(['systemctl', 'stop', 'myteldesk'])
+        reload_at = self.position(['asterisk', '-rx', 'pjsip reload'])
+        self.assertLess(stop, reload_at)
+        self.assertLess(reload_at, self.position(['systemctl', 'disable', 'myteldesk']))
+        self.assertLess(self.position(['asterisk', '-rx', 'database deltree DEVICE 1w']), self.position(['asterisk', '-rx', 'database deltree DEVICE 6002w']))
+        for argv in (['asterisk', '-rx', 'database get AMPUSER 1/device'], ['asterisk', '-rx', 'database put AMPUSER 1/device 1'],
+                     ['asterisk', '-rx', 'database get AMPUSER 6002/device'], ['asterisk', '-rx', 'database put AMPUSER 6002/device 6002&9']):
+            self.assertIn(argv, self.calls)
+        # Nothing of the cleanup goes through the database of the PBX: Issabel's tables are not touched.
+        self.assertEqual(self.sql, [])
+        self.assert_desk_uninstalled()
+        self.assertIn('Removed the browser sidecar endpoints of 1w, 6002w from /etc/asterisk/pjsip_custom.conf.', output)
+        self.assertIn('Service/proxy/AMI include removed.', output)
+        self.assertNotIn('WARN: ', output)
+        for secret in ('not-a-real-secret', 'legacy-database-secret', 'legacy-ami-secret'): self.assertNotIn(secret, output)
+
+    def test_a_failed_sidecar_cleanup_is_reported_and_the_desk_is_still_uninstalled(self):
+        self.adopt()
+        conf = self.sidecar_file('1')
+        self.asterisk_db = {'AMPUSER 1/device': 'Value: 1&1w\n'}
+        self.asterisk_fail = {'pjsip reload'}
+        self.calls.clear()
+        output = self.uninstall()
+        self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + FOREIGN_TAIL)
+        self.assertEqual(output.count('WARN: '), 1)
+        self.assertIn('WARN: browser sidecar cleanup incomplete: PJSIP was not reloaded', output)
+        self.assertIn('database put AMPUSER 1/device 1', [argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']])
+        self.assert_desk_uninstalled()
+        self.assertIn('Service/proxy/AMI include removed.', output)
+
+    def test_uninstall_without_sidecars_runs_no_sidecar_command(self):
+        self.adopt()
+        self.calls.clear()
+        output = self.uninstall()
+        # Only the manager reload that ends every uninstall.
+        self.assertEqual([argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']], ['manager reload'])
+        self.assertNotIn('WARN: ', output); self.assertNotIn('sidecar', output)
+        self.assert_desk_uninstalled()
 
     def test_fresh_install_recognises_the_try_include_spelling(self):
         # configure_ami() is shared by a fresh install and the adoption. Its include
