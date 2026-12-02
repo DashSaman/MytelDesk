@@ -626,7 +626,7 @@ describe('ensureExtensionWebrtc', () => {
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'sidecar');
     // The live check read the sidecar, by the name the browser registers as.
     expect(mocked(liveEndpointDetail).mock.calls.map((c) => c[0])).toEqual(['100', '100w']);
-    expect(fs.readFileSync(confPath, 'utf8')).toContain('callerid=100 <Ann>\n');
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('callerid=Ann <100>\n');
     expect(astdb.get('AMPUSER/100/device')).toBe('100&100w');
   });
 

@@ -109,6 +109,12 @@ repair of a shared extension (`needsSharedRepair` with `dtlsMedia`) now covers e
 phone is registered on, whatever else made it unusable. Covered by the extended tests of the readiness module
 and of the shared-extension guard.
 
+**2026-12-03:** the companion endpoint's caller id is written in Asterisk's order, `Name <Number>`
+(`sidecarCallerId` in `backend/src/services/webrtc-sidecar.ts`), the order Issabel writes (`device <6002>`).
+A live call showed the earlier order `2 <Name>` reaching the callee as `From: "2" <sip:name@host>`: the display
+name as the calling number. The parser of an existing group reads the name in front of the brackets; a block of
+the earlier build reads as the number, which the next provisioning replaces with the Desk user's display name.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and

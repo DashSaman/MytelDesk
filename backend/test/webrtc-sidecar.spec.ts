@@ -194,7 +194,7 @@ describe('sidecar config block', () => {
         'dtls_verify=fingerprint',
         `dtls_cert_file=${PEM}`,
         `dtls_private_key=${PEM}`,
-        'callerid=2 <Ann>',
+        'callerid=Ann <2>',
         'mailboxes=2@device',
         'auth=auth2w',
         'aors=2w',
@@ -214,7 +214,7 @@ describe('sidecar config block', () => {
         '',
       ].join('\n'),
     );
-    for (const line of ['callerid=2 <Ann>', 'auth=auth2w', 'aors=2w', 'username=2w', 'max_contacts=1', 'remove_existing=yes', `dtls_cert_file=${PEM}`, `dtls_private_key=${PEM}`]) {
+    for (const line of ['callerid=Ann <2>', 'auth=auth2w', 'aors=2w', 'username=2w', 'max_contacts=1', 'remove_existing=yes', `dtls_cert_file=${PEM}`, `dtls_private_key=${PEM}`]) {
       expect(text.split('\n')).toContain(line);
     }
     expect(text).not.toContain(BEGIN);
@@ -228,9 +228,25 @@ describe('sidecar config block', () => {
 
   test('render: a display name can never add a key or a section', () => {
     const text = sidecar.renderSidecarGroup({ ...ANN, calleridName: 'Ann\r\n[evil]\ntype=endpoint\npassword=x' });
-    expect(text).toContain('callerid=2 <Ann [evil] type=endpoint password=x>\n');
+    expect(text).toContain('callerid=Ann [evil] type=endpoint password=x <2>\n');
     expect(text).not.toContain('\n[evil]\n');
     expect(sidecar.parseSidecarConf(`${BEGIN}\n${text}${END}\n`).groups[0].calleridName).toBe('Ann [evil] type=endpoint password=x');
+  });
+
+  test('render: the caller id is in Asterisk order, the number inside the brackets (measured 2026-12-02)', () => {
+    // `2 <Ann>` reached the callee as From: "2" <sip:ann@host>: the name as the number.
+    expect(sidecar.sidecarCallerId('2', 'Ann')).toBe('Ann <2>');
+    expect(sidecar.sidecarCallerId('2', '')).toBe('2');
+    expect(sidecar.sidecarCallerId('6002', '  "Operator  2" <sales> ')).toBe('Operator 2 sales <6002>');
+    const text = sidecar.renderSidecarGroup({ ...ANN, calleridName: 'Operator 2' });
+    expect(text).toContain('callerid=Operator 2 <2>\n');
+    // The parser reads that order, Issabel's own (`device <6002>`) and a number alone.
+    const group = (callerid: string) => sidecar.parseSidecarConf(`${BEGIN}\n${text.replace('callerid=Operator 2 <2>', callerid)}${END}\n`).groups[0].calleridName;
+    expect(group('callerid="Quoted Name" <2>')).toBe('Quoted Name');
+    expect(group('callerid=device <6002>')).toBe('device');
+    expect(group('callerid=2')).toBe('');
+    // A block of an earlier build in the other order reads as the name `2`: never the user's name.
+    expect(group('callerid=2 <Operator 2>')).toBe('2');
   });
 
   test('parse after render gives the same group back, and the file layout is the one verified', () => {
@@ -449,7 +465,7 @@ describe('provisionSidecar', () => {
     expect(second).toEqual({ ok: true, written: true, secret });
     const text = fileText();
     expect(passwordLine(text)).toBe(secret);
-    expect(text).toContain('callerid=2 <Ann>\n');
+    expect(text).toContain('callerid=Ann <2>\n');
     expect(text).toContain('context=support\n');
     expect(text).toContain('mailboxes=2@device\n'); // the default
   });
@@ -715,7 +731,7 @@ describe('sidecar tier selection', () => {
     });
     expect(String(opts.detail)).not.toContain(out.sidecar?.secret);
     const text = fileText();
-    expect(text).toContain('callerid=2 <Ann>\n');
+    expect(text).toContain('callerid=Ann <2>\n');
     expect(passwordLine(text)).toBe(out.sidecar?.secret);
   });
 

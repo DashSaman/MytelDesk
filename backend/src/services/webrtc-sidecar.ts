@@ -150,11 +150,23 @@ function numeric(extension: string): string | null {
 // ---------------------------------------------------------------------------
 
 /**
- * The caller id name as it may be written: line breaks, carriage returns and the angle brackets
- * of the caller id removed, so a display name can never add a key or a section to the file.
+ * The caller id name as it may be written: line breaks, carriage returns, the angle brackets and
+ * the quotes of the caller id removed, so a display name can never add a key or a section to the
+ * file, and can never close its own part of the caller id.
  */
 function callerIdText(name: unknown): string {
-  return String(name ?? '').replace(/[\r\n<>]/g, ' ').replace(/\s+/g, ' ').trim();
+  return String(name ?? '').replace(/[\r\n<>"]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * The caller id line of a companion endpoint, in Asterisk's own order `Name <Number>` -- the order
+ * Issabel writes (`device <6002>`): the part inside the angle brackets is the NUMBER. Measured on
+ * Asterisk 20.12.0 (2026-12-02): `2 <Operator 2>` reached the callee as
+ * `From: "2" <sip:operator2@host>` -- the name as the number and the number as the name.
+ */
+export function sidecarCallerId(extension: string, name: string): string {
+  const text = callerIdText(name);
+  return text ? `${text} <${extension}>` : extension;
 }
 
 /**
@@ -164,7 +176,6 @@ function callerIdText(name: unknown): string {
  */
 export function renderSidecarGroup(group: SidecarGroup): string {
   const ext = group.extension;
-  const name = callerIdText(group.calleridName);
   const lines = [
     `; ${sidecarName(ext)}`,
     `[${sidecarName(ext)}]`,
@@ -184,7 +195,7 @@ export function renderSidecarGroup(group: SidecarGroup): string {
     'dtls_verify=fingerprint',
     `dtls_cert_file=${ISSABEL_DTLS_CERTIFICATE}`,
     `dtls_private_key=${ISSABEL_DTLS_CERTIFICATE}`,
-    `callerid=${name ? `${ext} <${name}>` : ext}`,
+    `callerid=${sidecarCallerId(ext, group.calleridName)}`,
     `mailboxes=${group.mailboxes}`,
     `auth=${sidecarAuthName(ext)}`,
     `aors=${sidecarName(ext)}`,
@@ -229,13 +240,20 @@ function parseSections(body: string): Map<string, Record<string, string>> {
   return sections;
 }
 
-/** The caller id name of a `callerid` value: the text after the first space, without its brackets. */
+/**
+ * The caller id name of a `callerid` value in Asterisk's order `Name <Number>`: the text in front
+ * of the angle brackets, without quotes. A value without brackets names a number only. A block
+ * written by an earlier build in the other order (`2 <Operator 2>`) reads as the name `2`, which
+ * the next provisioning replaces with the Desk user's display name.
+ */
 function callerIdName(callerid: string | undefined): string {
   if (!callerid) return '';
-  const space = callerid.indexOf(' ');
-  let name = space === -1 ? '' : callerid.slice(space + 1).trim();
-  if (name.startsWith('<') && name.endsWith('>')) name = name.slice(1, -1).trim();
-  return name;
+  const open = callerid.indexOf('<');
+  // A value without brackets is a number alone (Asterisk reads a bare value as the number).
+  if (open === -1) return '';
+  let name = callerid.slice(0, open).trim();
+  if (name.length >= 2 && name.startsWith('"') && name.endsWith('"')) name = name.slice(1, -1).trim();
+  return callerIdText(name);
 }
 
 /** Read one group's text by its section names. What is missing reads as an empty string. */
