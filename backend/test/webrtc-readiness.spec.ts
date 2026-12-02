@@ -409,7 +409,8 @@ describe('ensureExtensionWebrtc', () => {
   test('ready from live state answers source live and touches nothing', async () => {
     mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_READY, DtlsCertFile: certFile });
     expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'ready', notice: null, source: 'live', sidecar: null });
-    expect(endpointContacts).not.toHaveBeenCalled();
+    // The registered devices are read (they decide whether the extension is shared); the profile is not.
+    expect(endpointContacts).toHaveBeenCalledWith(EXT);
     expect(dbm.getExtensionSipProfile).not.toHaveBeenCalled();
     noWrites();
     expect(dbm.insertAuditLog).not.toHaveBeenCalled(); // no attempt, so no audit row
@@ -728,6 +729,405 @@ describe('ensureExtensionWebrtc', () => {
     readiness.resetProvisioningState();
     await ensure();
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// An extension that became shared after it was made WebRTC-ready -- by a tier-1 run or by the
+// Issabel panel's own WebRTC option. The live test of 2026-12-02 found Asterisk offering
+// DTLS-SRTP to the desk phone, which could not negotiate media any more.
+// ---------------------------------------------------------------------------
+
+describe('a WebRTC-ready endpoint a desk phone is registered on', () => {
+  const ensure = (over: Partial<readiness.EnsureInput> = {}) => readiness.ensureExtensionWebrtc({ extension: EXT, pbx: 'Issabel', ...over });
+  const manual = (enabled: boolean) => readiness.setExtensionWebrtcManual(EXT, enabled, 'Issabel');
+  const READY_DETAIL = () => ({ ...LIVE_READY, DtlsCertFile: certFile });
+  const READY: readiness.EnsureResult = { webrtc_ready: true, provisioning: 'ready', notice: null, source: 'live', sidecar: null };
+  /** A desk phone registered on the extension. */
+  const DESK = [contact(DESK_URI, 'Yealink T42S 66.84.0.25')];
+  const SHARED_FAILURE = 'The extension is shared with a desk phone or a mobile app, and its plain media profile could not be restored.';
+  const SHARED_PENDING = 'The plain media profile was saved, but Asterisk has not loaded it yet.';
+  const SIDECAR = { extension: '100w', secret: expect.stringMatching(/^[A-Za-z0-9]{24}$/) };
+  const auditRow = () => (mocked(dbm.insertAuditLog).mock.calls[0] as [string, string, Record<string, unknown>])[2];
+  /** The order of a mock's n-th call, to compare the order of two steps. */
+  const order = (m: jest.Mock, n = 0): number => m.mock.invocationCallOrder[n];
+  /** The live state as the repair finds it and leaves it: WebRTC, plain once the apply landed, then the companion. */
+  const repairable = () =>
+    mocked(liveEndpointDetail)
+      .mockReset()
+      .mockResolvedValueOnce(READY_DETAIL())
+      .mockResolvedValueOnce({ ...LIVE_PLAIN })
+      .mockResolvedValue({ ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile });
+  /** The live state of an extension with a sidecar: the companion capable, the main endpoint as given. */
+  const liveWith = (main: Record<string, string>) =>
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext === '100w' ? { ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile } : main) }));
+  /** A sidecar of the extension, as an earlier provisioning left it. */
+  const withSidecar = async (): Promise<void> => {
+    liveWith(LIVE_PLAIN);
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await ensure()).toMatchObject({ provisioning: 'sidecar' });
+    jest.clearAllMocks();
+    readiness.resetProvisioningState();
+  };
+  /** Nothing was written, and no sidecar exists. */
+  const noWrites = () => {
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(fs.existsSync(confPath)).toBe(false);
+  };
+  // A queued live answer a test did not consume must not leak into the next test (clearAllMocks keeps the queue).
+  afterEach(() => mocked(liveEndpointDetail).mockReset());
+
+  test('the plain profile is written back and applied, Asterisk shows it, and the browser gets the sidecar', async () => {
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    const errors = errorLines();
+    const out = await ensure({ actor: { actorExt: EXT, actorUserId: 7 } });
+    expect(out).toEqual({ webrtc_ready: true, provisioning: 'sidecar', notice: null, source: 'live', sidecar: SIDECAR });
+    // The strict write with the plain profile, ONE apply, and the live re-check only after it.
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
+    expect(order(mocked(dbm.writeExtensionWebrtc))).toBeLessThan(order(mocked(reloadAsteriskSipDetail)));
+    expect(order(mocked(reloadAsteriskSipDetail))).toBeLessThan(order(mocked(liveEndpointDetail), 1));
+    expect(mocked(liveEndpointDetail).mock.calls.map((c) => c[0])).toEqual([EXT, EXT, '100w']);
+    // The Desk's flag follows the state of each step: no after the plain write, sidecar once it exists.
+    expect(mocked(dbm.setUsersWebrtcFlag).mock.calls).toEqual([[EXT, 'no'], [EXT, 'sidecar']]);
+    // The sidecar exists, and a call to the number reaches it.
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 100w\n[100w]\n');
+    expect(astdb.get('AMPUSER/100/device')).toBe('100&100w');
+    // One attempt, one audit row, with the trigger of the request; the secret never reaches it.
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({ actorExt: EXT, actorUserId: 7, entityId: EXT, summary: 'auto-provision WebRTC: sidecar' });
+    expect(JSON.parse(auditRow().detail as string)).toEqual({
+      trigger: 'webrtc-config',
+      extension: EXT,
+      provisioning: 'sidecar',
+      source: 'live',
+      notice: null,
+      error: null,
+    });
+    expect(String(auditRow().detail)).not.toContain(out.sidecar?.secret);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['a denied write', 'write', "UPDATE   command denied to user 'opdesk'@'localhost'\nfor table 'asterisk'.'sip'", DENIED],
+    ['a failed apply', 'apply', 'Error: reload   failed', 'Error: reload failed'],
+  ] as const)('%s: failed with the sanitized reason, and no sidecar is created', async (_why, stage, error, detail) => {
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    if (stage === 'write') mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error });
+    else mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error });
+    const errors = errorLines();
+    expect(await ensure()).toEqual({
+      webrtc_ready: false,
+      provisioning: 'failed',
+      notice: { code: 'webrtc.provisionFailed', message: SHARED_FAILURE, detail },
+      source: 'live',
+      sidecar: null,
+    });
+    if (stage === 'write') {
+      expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+      expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    } else {
+      expect(mocked(dbm.setUsersWebrtcFlag).mock.calls).toEqual([[EXT, 'no']]); // the plain write succeeded
+    }
+    expect(dbm.getExtensionDialContext).not.toHaveBeenCalled();
+    expect(fs.existsSync(confPath)).toBe(false);
+    expect(amiAction).not.toHaveBeenCalled();
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({ summary: 'auto-provision WebRTC: failed' });
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({
+      trigger: 'webrtc-config',
+      provisioning: 'failed',
+      notice: 'webrtc.provisionFailed',
+      error: detail,
+    });
+  });
+
+  test('Asterisk still shows the WebRTC endpoint after the write: pending_apply, no sidecar yet, and the answer is remembered', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    const out = await ensure();
+    expect(out).toEqual({ webrtc_ready: false, provisioning: 'pending_apply', notice: { code: 'webrtc.pendingApply', message: SHARED_PENDING }, source: 'live', sidecar: null });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(mocked(dbm.setUsersWebrtcFlag).mock.calls).toEqual([[EXT, 'no']]);
+    expect(fs.existsSync(confPath)).toBe(false);
+    expect(amiAction).not.toHaveBeenCalled();
+    // Remembered: the next request inside the window neither writes again nor creates the sidecar.
+    expect(await ensure()).toEqual(out);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  test('an endpoint Asterisk will not show after the write is not proven plain: pending_apply as well, no sidecar', async () => {
+    mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(READY_DETAIL()).mockResolvedValue(null);
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await ensure()).toMatchObject({
+      webrtc_ready: false,
+      provisioning: 'pending_apply',
+      notice: { code: 'webrtc.pendingApply', message: SHARED_PENDING },
+      source: 'live',
+      sidecar: null,
+    });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(confPath)).toBe(false);
+    expect(amiAction).not.toHaveBeenCalled();
+  });
+
+  const deviceCases: Array<[string, ReturnType<typeof contact>[] | null]> = [
+    ['no contact', []],
+    ['WebSocket-only contacts', [contact(WS_URI, 'SIP.js/0.21.1')]],
+    ['unknown devices', null], // not mixed: the answer is what it was before the devices were read at all
+  ];
+  test.each(deviceCases)('ready with %s: nothing is written and no attempt is recorded', async (_why, contacts) => {
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(contacts);
+    expect(await ensure()).toEqual(READY);
+    noWrites();
+    expect(amiAction).not.toHaveBeenCalled();
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled();
+  });
+
+  test('WEBRTC_AUTO_PROVISION=false: the answer stays ready, without a notice and without a write', async () => {
+    settings.WEBRTC_AUTO_PROVISION = 'false';
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await ensure()).toEqual(READY);
+    noWrites();
+    expect(amiAction).not.toHaveBeenCalled();
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled();
+  });
+
+  test('shadow mode: the answer stays ready, and nothing beyond the live endpoint is read or written', async () => {
+    process.env.OPDESK_SHADOW = '1';
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await ensure()).toEqual(READY);
+    expect(endpointContacts).not.toHaveBeenCalled();
+    expect(dbm.getSetting).not.toHaveBeenCalled();
+    noWrites();
+    expect(amiAction).not.toHaveBeenCalled();
+  });
+
+  const registeredCases: Array<[string, ReturnType<typeof contact>[]]> = [
+    ['a desk phone', DESK],
+    ['browsers only', [contact(WS_URI, 'SIP.js/0.21.1')]],
+    ['no contact', []],
+  ];
+  test.each(registeredCases)('an extension that already has a sidecar answers the sidecar whatever is registered (%s); the main endpoint is never written', async (_why, contacts) => {
+    await withSidecar();
+    // Asterisk loads the main endpoint as WebRTC (the panel's option, say): the browser still gets the companion.
+    liveWith(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(contacts);
+    expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'sidecar', notice: null, source: 'live', sidecar: SIDECAR });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(mocked(dbm.setUsersWebrtcFlag).mock.calls).toEqual([[EXT, 'sidecar']]);
+    // A steady sidecar: only the astdb keys were read, nothing was reloaded.
+    expect(mocked(amiAction).mock.calls.map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']);
+    expect(mocked(liveEndpointDetail).mock.calls.map((c) => c[0])).toEqual([EXT, '100w']);
+  });
+
+  test('the manual toggle on repairs too, with the trigger of the toggle: WEBRTC_AUTO_PROVISION is not consulted', async () => {
+    settings.WEBRTC_AUTO_PROVISION = 'false';
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    // The automatic path leaves the endpoint alone (the switch); the administrator asked for the change.
+    expect(await ensure()).toEqual(READY);
+    repairable(); // the same moment, as the administrator's toggle finds it
+    expect(await manual(true)).toEqual({ webrtc_ready: true, provisioning: 'sidecar', notice: null, source: 'live', sidecar: SIDECAR });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({ actorExt: null, actorUserId: null, entityId: EXT, summary: 'manual WebRTC toggle: sidecar' });
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'webrtc-toggle', provisioning: 'sidecar' });
+  });
+
+  test('the manual toggle on, a denied write: failed with the shared sentence and the sanitized reason, no sidecar', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    mocked(dbm.writeExtensionWebrtc).mockResolvedValue({ ok: false, error: DENIED });
+    expect(await manual(true)).toEqual({
+      webrtc_ready: false,
+      provisioning: 'failed',
+      notice: { code: 'webrtc.provisionFailed', message: SHARED_FAILURE, detail: DENIED },
+      source: 'live',
+      sidecar: null,
+    });
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(fs.existsSync(confPath)).toBe(false);
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'webrtc-toggle', provisioning: 'failed' });
+  });
+
+  test('the manual toggle on with no desk phone: ready, as before', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
+    expect(await manual(true)).toEqual(READY);
+    noWrites();
+  });
+
+  const cases: Array<[boolean, string, Parameters<typeof readiness.needsSharedRepair>[0]]> = [
+    [true, 'a desk phone on a WebRTC-ready endpoint', { sidecar: false, liveReady: true, contacts: [contact(DESK_URI)] }],
+    [true, 'a browser and a desk phone', { sidecar: false, liveReady: true, contacts: [contact(WS_URI), contact(DESK_URI)] }],
+    [true, 'a mobile app (a pn-* URI over TCP)', { sidecar: false, liveReady: true, contacts: [contact(PN_URI, 'Medut/1.0 (android)')] }],
+    [true, 'a registration by IP, no transport named', { sidecar: false, liveReady: true, contacts: [contact('sip:100@10.0.0.9')] }],
+    [false, 'a sidecar exists', { sidecar: true, liveReady: true, contacts: [contact(DESK_URI)] }],
+    [false, 'the endpoint Asterisk loaded is plain', { sidecar: false, liveReady: false, contacts: [contact(DESK_URI)] }],
+    [false, 'the live state is unknown', { sidecar: false, liveReady: null, contacts: [contact(DESK_URI)] }],
+    [false, 'no contact', { sidecar: false, liveReady: true, contacts: [] }],
+    [false, 'browsers only', { sidecar: false, liveReady: true, contacts: [contact(WS_URI)] }],
+    [false, 'the devices are unknown', { sidecar: false, liveReady: true, contacts: null }],
+    [false, 'the devices were not read', { sidecar: false, liveReady: true, contacts: undefined }],
+  ];
+  test.each(cases)('needsSharedRepair is %s: %s', (expected, _why, input) => {
+    expect(readiness.needsSharedRepair(input)).toBe(expected);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// reconcileSharedExtension: the repair for a caller that has no browser answer to give (the
+// shared-extension guard).
+// ---------------------------------------------------------------------------
+
+describe('reconcileSharedExtension', () => {
+  const READY_DETAIL = () => ({ ...LIVE_READY, DtlsCertFile: certFile });
+  const DESK = [contact(DESK_URI, 'Yealink T42S 66.84.0.25')];
+  const REPAIRED: readiness.SharedReconcile = {
+    repaired: true,
+    result: {
+      webrtc_ready: true,
+      provisioning: 'sidecar',
+      notice: null,
+      source: 'live',
+      sidecar: { extension: '100w', secret: expect.stringMatching(/^[A-Za-z0-9]{24}$/) },
+    },
+  };
+  const auditRow = () => (mocked(dbm.insertAuditLog).mock.calls[0] as [string, string, Record<string, unknown>])[2];
+  /** The live state as the repair finds it and leaves it: WebRTC, plain once the apply landed, then the companion. */
+  const repairable = () =>
+    mocked(liveEndpointDetail)
+      .mockReset()
+      .mockResolvedValueOnce(READY_DETAIL())
+      .mockResolvedValueOnce({ ...LIVE_PLAIN })
+      .mockResolvedValue({ ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile });
+  const reconcile = () => readiness.reconcileSharedExtension(EXT, 'Issabel');
+  const nothingWritten = () => {
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled();
+  };
+  // A queued live answer a test did not consume must not leak into the next test (clearAllMocks keeps the queue).
+  afterEach(() => mocked(liveEndpointDetail).mockReset());
+
+  test('repairs once, with the PBX flavour it was given, and records the attempt under the guard', async () => {
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await readiness.reconcileSharedExtension(EXT, 'Issabel', { actorExt: EXT, actorUserId: 7 })).toEqual(REPAIRED);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 100w\n[100w]\n');
+    // One audit row: the trigger says a guard repaired it, not a browser request.
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({ actorExt: EXT, actorUserId: 7, entityId: EXT, summary: 'shared-extension repair: sidecar' });
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'shared-guard', provisioning: 'sidecar' });
+
+    // The sidecar exists now: the next check stops at the block and reads nothing else.
+    const reads = mocked(liveEndpointDetail).mock.calls.length;
+    expect(await reconcile()).toEqual({ repaired: false });
+    expect(mocked(liveEndpointDetail).mock.calls.length).toBe(reads);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  test('the attempt is recorded without an actor when the caller named none', async () => {
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await reconcile()).toEqual(REPAIRED);
+    expect(auditRow()).toMatchObject({ actorExt: null, actorUserId: null });
+  });
+
+  test('shadow mode: { repaired: false }, and nothing is read', async () => {
+    process.env.OPDESK_SHADOW = '1';
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await reconcile()).toEqual({ repaired: false });
+    expect(dbm.getSetting).not.toHaveBeenCalled();
+    expect(liveEndpointDetail).not.toHaveBeenCalled();
+    expect(endpointContacts).not.toHaveBeenCalled();
+    nothingWritten();
+  });
+
+  test('WEBRTC_AUTO_PROVISION=false: { repaired: false }, and Asterisk is not read', async () => {
+    settings.WEBRTC_AUTO_PROVISION = 'false';
+    repairable();
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await reconcile()).toEqual({ repaired: false });
+    expect(liveEndpointDetail).not.toHaveBeenCalled();
+    expect(endpointContacts).not.toHaveBeenCalled();
+    nothingWritten();
+  });
+
+  test('an extension that has a sidecar: { repaired: false }, and Asterisk is not read', async () => {
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) => ({ ...(ext === '100w' ? READY_DETAIL() : LIVE_PLAIN) }));
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    expect(await readiness.ensureExtensionWebrtc({ extension: EXT, pbx: 'Issabel' })).toMatchObject({ provisioning: 'sidecar' });
+    jest.clearAllMocks();
+    readiness.resetProvisioningState();
+    // The main endpoint is WebRTC again and the desk phone is still there: the sidecar stands, nothing is written.
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    expect(await reconcile()).toEqual({ repaired: false });
+    expect(liveEndpointDetail).not.toHaveBeenCalled();
+    expect(endpointContacts).not.toHaveBeenCalled();
+    nothingWritten();
+  });
+
+  const steadyCases: Array<[string, () => void, ReturnType<typeof contact>[] | null]> = [
+    ['a plain live endpoint', () => mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN }), DESK],
+    ['WebSocket-only contacts', () => mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL()), [contact(WS_URI)]],
+    ['no contact', () => mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL()), []],
+    ['unknown devices', () => mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL()), null],
+    ['an endpoint Asterisk does not show', () => mocked(liveEndpointDetail).mockResolvedValue(null), DESK],
+  ];
+  test.each(steadyCases)('%s: { repaired: false }, nothing written', async (_why, live, contacts) => {
+    live();
+    mocked(endpointContacts).mockResolvedValue(contacts);
+    expect(await reconcile()).toEqual({ repaired: false });
+    nothingWritten();
+    expect(fs.existsSync(confPath)).toBe(false);
+  });
+
+  test('never throws: a repair that throws is logged and recorded like a failed attempt, so the retry memory holds the next check', async () => {
+    // The write and the apply succeed, and then the live re-check is lost.
+    mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(READY_DETAIL()).mockRejectedValueOnce(new Error('AMI gone')).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    const errors = errorLines();
+    const out = await reconcile();
+    expect(out.repaired).toBe(false);
+    expect(out.result).toMatchObject({ webrtc_ready: false, provisioning: 'failed', notice: { code: 'webrtc.provisionFailed', detail: 'AMI gone' } });
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'shared-guard', provisioning: 'failed', error: 'AMI gone' });
+
+    // Inside the retry window the next check answers the remembered failure and writes nothing.
+    expect((await reconcile()).repaired).toBe(false);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(errors).toHaveBeenCalledTimes(1);
+  });
+
+  test('never throws: a read that fails before any attempt is logged, and nothing is attempted', async () => {
+    mocked(liveEndpointDetail).mockRejectedValue(new Error('AMI gone'));
+    const errors = errorLines();
+    expect(await reconcile()).toEqual({ repaired: false });
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(errors.mock.calls[0][0]).toBe('WebRTC shared-extension repair for extension %s could not be decided: %s');
+    nothingWritten();
   });
 });
 

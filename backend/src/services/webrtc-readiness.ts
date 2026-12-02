@@ -569,6 +569,38 @@ async function provisionSidecarTier(
 }
 
 // ---------------------------------------------------------------------------
+// An extension that became shared after it was made WebRTC-ready
+// ---------------------------------------------------------------------------
+
+/** What reconcileSharedExtension came to. */
+export interface SharedReconcile {
+  repaired: boolean;
+  result?: EnsureResult;
+}
+
+export function needsSharedRepair(input: {
+  sidecar: boolean;
+  liveReady: boolean | null;
+  contacts: readonly EndpointContact[] | null | undefined;
+}): boolean {
+  return false;
+}
+
+export async function restoreSharedExtension(
+  ext: string,
+  pbx: string | null,
+  source: ReadinessSource,
+  actor: EnsureInput['actor'],
+  trigger: Trigger,
+): Promise<EnsureResult> {
+  return ready(source);
+}
+
+export async function reconcileSharedExtension(ext: string, pbx: string | null, actor?: EnsureInput['actor']): Promise<SharedReconcile> {
+  return { repaired: false };
+}
+
+// ---------------------------------------------------------------------------
 // The manual toggle
 // ---------------------------------------------------------------------------
 
