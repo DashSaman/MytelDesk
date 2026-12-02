@@ -66,6 +66,22 @@ endpoint, and the zombie-call guard's periodic sweep covers the companion endpoi
 by the new test `backend/test/webrtc-sidecar.spec.ts` and the extended gateway, route,
 monitor and guard tests.
 
+**2026-12-02:** the installer (`installer/install.py`, `installer/host.py`) gained the prerequisites of
+the browser phone. `myteldesk doctor` prints one line per check (fifteen checks, among them the
+WebSocket upgrade of the SIP proxy route, the DTLS certificate, the PJSIP transports, the write access
+of the `asterisk` user to `/etc/asterisk/pjsip_custom.conf`, the Manager write class for a PJSIP reload
+and the database grants), and accepts Asterisk 16, 18, 20 and 22. `install --adopt-legacy` upgrades a
+1.1.0-era installation in place: it keeps the database and its account, keeps the existing secrets and
+the settings encryption key file, backs up the previous unit, Apache file and environment, and returns
+to them automatically when the new unit is not healthy; `myteldesk rollback` returns to that unit too,
+and the next installer run repairs an adoption that was interrupted. `myteldesk uninstall` and a
+rollback to a release without browser sidecars remove the companion endpoints from `pjsip_custom.conf`
+and from Asterisk's database. Runtime downloads are limited to `nodejs.org` and `files.pythonhosted.org`
+and refuse a redirect to another host. New tests: `tests/test_install_doctor.py`,
+`tests/test_install_adopt_legacy.py`, `tests/test_install_sidecar_cleanup.py` and
+`tests/test_install_download_hosts.py`. The README gained a Persian upgrade guide (Section B), a
+description of the readiness behaviour of the browser phone and an English quick reference.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and
