@@ -28,6 +28,7 @@ MytelDesk is a web operator desk for an existing Issabel PBX: a browser softphon
 - 🔔 **Call notifications** with Web Push and mobile push, also while the tab is in the background.
 - 🗣 **Speech analysis:** speech and silence detection on the server's own CPU, with no external service.
 - 👥 **Sign-in with the Issabel account:** panel users sign in with their own account; the extensions and their live status are read from Issabel directly.
+- 🔑 **Every extension signs in with its own password:** an extension number with the extension's own SIP password opens that extension's desk; the operator account is created at the first sign-in, so nobody has to add it by hand.
 - 🔐 **Three roles:** administrator, supervisor and operator, each with its own access.
 - 🛠 **Simple installation and maintenance:** one-command install, update, rollback, health check and removal.
 
@@ -99,6 +100,7 @@ What remains after removal: releases and the runtime in `/opt/myteldesk`, settin
 ## Notes
 
 - Automatic provisioning of an extension for the browser phone is switched off with `WEBRTC_AUTO_PROVISION=false` in `/etc/myteldesk/myteldesk.env`.
+- Sign-in with the extension's own SIP password is switched off with `EXTENSION_SIGNIN=false` in the same file.
 - A Desk installed in the 1.1.0 layout upgrades in place when `--adopt-legacy` is added to the install command.
 - The full guide is in Persian: [docs/guide.fa.md](docs/guide.fa.md).
 

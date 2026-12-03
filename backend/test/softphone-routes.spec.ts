@@ -35,6 +35,8 @@ jest.mock(
     setUsersWebrtcFlag: jest.fn(async () => true),
     insertAuditLog: jest.fn(async () => true),
     getExtensionDialContext: jest.fn(async (ext: string) => ({ context: 'from-internal', mailboxes: `${ext}@device` })),
+    // A PJSIP device unless a test says chan_sip: `undefined` reads as "not chan_sip" too.
+    getExtensionDeviceTech: jest.fn(async () => 'pjsip'),
     ISSABEL_DTLS_CERTIFICATE: '/etc/asterisk/keys/asterisk.pem',
   }));
 jest.mock('../src/core/security', () => ({ principalOf: (req: { principal?: unknown }) => req.principal ?? null }));

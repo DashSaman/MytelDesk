@@ -402,6 +402,16 @@ export async function autoProvisionDisabled(): Promise<boolean> {
 }
 
 /**
+ * True when the extension's device is a chan_sip device (asterisk.devices.tech = `sip`). Such a
+ * device is not a PJSIP endpoint: no browser can register on it, its keyword rows are chan_sip
+ * options, and a browser profile written into them would only break the phones on it. The
+ * browser then gets the companion endpoint (the sidecar tier), whatever its rows say.
+ */
+export async function legacySipDevice(extension: string): Promise<boolean> {
+  return (await dbm.getExtensionDeviceTech(extension)) === 'sip';
+}
+
+/**
  * True when the extension's effective codec list has no codec a browser can offer: its own
  * `allow` row, else (empty or unreadable profile) the PBX-wide list.
  */
@@ -874,6 +884,8 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
   // Already capable -- unless the extension is shared: a desk phone or mobile app registered
   // on a WebRTC-ready endpoint cannot negotiate media, so the plain profile goes back first.
   const detail = await liveEndpointDetail(ext);
+  // A chan_sip device is never written: its browser gets the companion endpoint.
+  if (!detail && (await legacySipDevice(ext))) return provisionSidecarTier(ext, 'database', undefined, 'webrtc-toggle');
   const facts = detail ? readinessFromLiveDetail(detail) : null;
   const contacts = await endpointContacts(ext);
   const protocols = loadTransportProtocols();
@@ -931,19 +943,23 @@ async function readyEndpoint(ext: string, pbx: string | null, actor: EnsureInput
  *      endpoint gets its plain profile written back first (restoreSharedExtension) and the
  *      sidecar once Asterisk shows it plain. Shadow mode and WEBRTC_AUTO_PROVISION=false are
  *      ready without a read of either (see readyEndpoint).
- *  2. (AMI silent) Database profile, judged by the same rules. Unreadable -> unknown.
+ *  2. (AMI silent) Database profile, judged by the same rules. Unreadable -> unknown. A chan_sip
+ *     device (legacySipDevice) is never judged ready from its rows: they are chan_sip options and
+ *     Asterisk has no endpoint to load them into.
  *  3. Ready profile -> done.
  *  4. Shadow mode never changes the PBX.
  *  5. Automatic provisioning switched off.
  *  6. No SIP account in the PBX: writing keyword rows would create a broken partial endpoint.
  *  7. Registered devices unknown -> unknown.
- *  8. Which tier. An extension that already has a sidecar keeps it, whatever is registered now (a
- *     desk phone that is switched off does not move it back). A DTLS endpoint with a desk phone
- *     or mobile app on it gets its plain profile written back first, whatever else made it
- *     unusable (its transport, say: the sidecar tier alone would never write the main endpoint,
- *     and the DTLS media is what breaks the phone), and the sidecar once Asterisk shows it
- *     plain. Any other desk phone or mobile app that is registered gets the browser sidecar,
- *     and its own endpoint is never written; anything else is converted itself (tier 1).
+ *  8. Which tier. A chan_sip device gets the browser sidecar, whatever its rows say and whatever
+ *     is registered (it cannot carry a browser, and writing it would break its phones). An
+ *     extension that already has a sidecar keeps it, whatever is registered now (a desk phone
+ *     that is switched off does not move it back). A DTLS endpoint with a desk phone or mobile
+ *     app on it gets its plain profile written back first, whatever else made it unusable (its
+ *     transport, say: the sidecar tier alone would never write the main endpoint, and the DTLS
+ *     media is what breaks the phone), and the sidecar once Asterisk shows it plain. Any other
+ *     desk phone or mobile app that is registered gets the browser sidecar, and its own endpoint
+ *     is never written; anything else is converted itself (tier 1).
  *  9./10./11. Retry memory, one run per extension, then the write, the apply and the re-check
  *     (which judges the transport too: `provisioned` only once Asterisk shows it usable).
  */
@@ -958,6 +974,7 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   let liveCodecs: string[] = [];
   let profile: Record<string, string> | null | undefined;
   let liveFacts: EndpointFacts | null = null;
+  let legacy = false;
   if (detail) {
     liveFacts = readinessFromLiveDetail(detail);
     if (isWebRTCReady(liveFacts, protocols)) return readyEndpoint(ext, pbx, input.actor);
@@ -974,8 +991,9 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
       );
     }
     source = 'database';
-    // 3.
-    if (isWebRTCReady(readinessFromProfile(profile), protocols)) return ready('database');
+    legacy = await legacySipDevice(ext);
+    // 3. The rows of a chan_sip device are chan_sip options, never a browser profile.
+    if (!legacy && isWebRTCReady(readinessFromProfile(profile), protocols)) return ready('database');
   }
 
   // 4.
@@ -1001,8 +1019,8 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
       source,
     );
   }
-  // 7.
-  const contacts = await endpointContacts(ext);
+  // 7. The registered devices of a chan_sip device are not PJSIP contacts and decide nothing.
+  const contacts = legacy ? [] : await endpointContacts(ext);
   if (contacts === null) {
     return notReady(
       'unknown',
@@ -1022,7 +1040,7 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
     return runAttempt(ext, source, input.actor, () => restoreSharedExtension(ext, pbx, source, input.actor, 'webrtc-config'));
   }
   return runAttempt(ext, source, input.actor, () =>
-    hasSidecar || classifyContacts(contacts) === 'mixed'
+    legacy || hasSidecar || classifyContacts(contacts) === 'mixed'
       ? provisionSidecarTier(ext, source, input.actor)
       : provision(ext, pbx, source, liveCodecs, profile, input.actor),
   );

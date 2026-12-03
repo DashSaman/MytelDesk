@@ -27,6 +27,16 @@ curl -X POST https://opdesk.example.com/api/auth/login \
 `login` is a username **or** an extension. Returns `{access_token, token_type, user}`.
 `401` on bad credentials, `429` after 10 failures from one IP within 5 minutes.
 
+Since 1.3.0 the password may also be the extension's own SIP secret (the `secret` row of the
+extension in the PBX's `asterisk.sip` table), when the login is an extension number and no desk
+account matches: the person then signs in as the operator of that extension, which is created at
+the first sign-in (role `agent`, the PBX's display name, monitor mode `listen`) and kept. An
+account with a wider role keeps its own desk password: the secret never opens a supervisor's or
+an administrator's desk, and an operator the administrator switched off stays off. The
+comparison is read-only and constant time; the answer never says which half was wrong. The
+setting `EXTENSION_SIGNIN` (or the environment variable of the same name) switches this way in
+off with `false`, `0` or `no`; it is on by default.
+
 ### `GET /api/auth/me`
 **Auth:** JWT (any). Returns the caller's own profile and effective scope: `id`,
 `username`, `name`, `role`, `extension`, `monitor_modes`, `allowed_agent_extensions`,

@@ -304,13 +304,19 @@ export async function updateUser(userId: number | null, opts: UpdateUserOptions 
   }
 }
 
-/** Delete a user with their group assignments and monitor modes, in one transaction. */
+/** Delete a user with their group assignments, monitor modes and sign-in identities, in one transaction. */
 export async function deleteUser(userId: number): Promise<boolean> {
   try {
     await withTransaction(async (conn) => {
       await execute('DELETE FROM user_groups WHERE user_id = ?', [userId], conn);
       try {
         await execute('DELETE FROM user_monitor_modes WHERE user_id = ?', [userId], conn);
+      } catch {
+        /* table may be missing on an old install */
+      }
+      try {
+        // A left-behind identity would keep its person from ever signing in again.
+        await execute('DELETE FROM user_identities WHERE user_id = ?', [userId], conn);
       } catch {
         /* table may be missing on an old install */
       }

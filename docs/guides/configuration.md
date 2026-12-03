@@ -22,6 +22,7 @@ variables it does not manage itself. The previous version is saved as `backend/.
 | `OPDESK_LISTEN_PORT` | Optional. Overrides the listen port, for example to run a second instance next to the live one. |
 | `OPDESK_SHADOW` | Optional, for that second instance. `1` makes it watch-only towards the PBX: read-only AMI actions, no Asterisk config writes or reloads, no recording deletes. It still writes its own database, so point `DB_OpDesk` at a copy. |
 | `WEBRTC_AUTO_PROVISION` | Optional, as this variable or as the setting of the same name (the setting wins). `false`, `0` or `no` switches automatic WebRTC provisioning off: `GET /api/webrtc/config` then still answers `webrtc_ready` but never changes the PBX. Default: on. |
+| `EXTENSION_SIGNIN` | Optional, as this variable or as the setting of the same name (the setting wins). `false`, `0` or `no` switches sign-in with the extension's own SIP secret off (`POST /api/auth/login` then takes desk passwords only). Default: on. Since 1.3.0. |
 | `OPDESK_PJSIP_CUSTOM_CONF` | Optional. Path of the PJSIP custom configuration file the Desk manages its browser-sidecar block in. Default `/etc/asterisk/pjsip_custom.conf`. See "Browser sidecar block" below. |
 | `NGINX_HTTPS_PORT` | The public HTTPS port. Put into the URLs OpDesk hands out (softphone `wss://`) when it is not 443. |
 | `OPDESK_DOMAIN`, `CORS_ALLOWED_ORIGINS` | The public hostname and the browser origins allowed to call the API. |

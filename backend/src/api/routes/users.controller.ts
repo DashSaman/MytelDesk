@@ -5,6 +5,7 @@ import type { Request } from 'express';
 import { setRedactedAuditDetail } from '../../core/audit';
 import { getLogger } from '../../core/logger';
 import { runtime } from '../../core/runtime';
+import { isExtensionSourced } from '../../core/extension-auth';
 import * as dbm from '../../db/db-manager';
 import type { Row } from '../../db/pool';
 import { pbxApplyCommand, reloadAsteriskSip } from '../../services/dialplan';
@@ -243,12 +244,16 @@ export class UsersController {
     if (!ok) throw new HttpError(500, { code: 'user.record.update_failed', message: 'Failed to update user' });
     if (body.group_ids !== null && body.group_ids !== undefined) await dbm.setUserGroups(userId, body.group_ids);
     // Extensions this save takes away from the person: the one they had, when it is unlinked or
-    // replaced, and the one they keep, when the account is switched off.
+    // replaced, and the one they keep, when the account is switched off. Never for an operator
+    // that signs in with its extension's SIP secret: that secret belongs to the PBX, and
+    // switching the operator off here must not sign its phones out -- deactivation alone
+    // keeps the person from the desk.
+    const extensionSourced = await isExtensionSourced(userId);
     const oldExt = String(user.extension ?? '').trim();
     const keptExt = String(effectiveExt ?? '').trim();
     const retire: string[] = [];
-    if (oldExt && oldExt !== keptExt) retire.push(oldExt);
-    if (body.is_active === false && user.is_active && keptExt) retire.push(keptExt);
+    if (!extensionSourced && oldExt && oldExt !== keptExt) retire.push(oldExt);
+    if (!extensionSourced && body.is_active === false && user.is_active && keptExt) retire.push(keptExt);
     const problems = await applyToPbx({ nameExt: keptExt, name: body.name, retire });
     await refreshLiveScopes();
     // Only the fields the request carried; a password is reported as set, never shown.
@@ -275,14 +280,19 @@ export class UsersController {
     if (principal(req).id === userId) throw new HttpError(400, 'Cannot delete yourself');
     const user = await dbm.getUserById(userId);
     if (!user) throw new HttpError(404, 'User not found');
+    // Read before the row and its identities go.
+    const extensionSourced = await isExtensionSourced(userId);
     if (!(await dbm.deleteUser(userId))) throw new HttpError(500, 'Failed to delete user');
-    // The person keeps no way onto their extension: its secret is one they may still have.
+    // The person keeps no way onto their extension: its secret is one they may still have. Not
+    // so for an operator that signs in with the extension's own SIP secret: deleting that
+    // operator only lets the person sign in again, and the PBX keeps its secret.
     const ext = String(user.extension ?? '').trim();
-    const problems = ext ? await applyToPbx({ retire: [ext] }) : [];
+    const retire = ext && !extensionSourced ? [ext] : [];
+    const problems = retire.length ? await applyToPbx({ retire }) : [];
     await refreshLiveScopes();
     setRedactedAuditDetail(req, {
       deleted: { id: userId, username: user.username, extension: user.extension ?? null, role: user.role },
-      ...(ext ? { sip_locked_extensions: [ext] } : {}),
+      ...(retire.length ? { sip_locked_extensions: retire } : {}),
     });
     if (problems.length) throw pbxProblem('User deleted', problems);
     return { ok: true };

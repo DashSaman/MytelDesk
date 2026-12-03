@@ -34,6 +34,7 @@ jest.mock('../src/db/db-manager', () => ({
   insertAuditLog: jest.fn(),
   getExtensionDialContext: jest.fn(),
   getExtensionsWithWebrtcFromUsers: jest.fn(),
+  getExtensionDeviceTech: jest.fn(),
   ISSABEL_DTLS_CERTIFICATE: '/etc/asterisk/keys/asterisk.pem',
 }));
 jest.mock('../src/services/dialplan', () => ({ reloadAsteriskSipDetail: jest.fn(), pbxApplyCommand: jest.fn(() => 'fwconsole reload') }));
@@ -190,6 +191,8 @@ beforeEach(() => {
   mocked(amiAction).mockImplementation(fakeAmi);
   mocked(dbm.getExtensionDialContext).mockResolvedValue({ context: 'from-internal', mailboxes: `${EXT}@device` });
   mocked(dbm.getExtensionsWithWebrtcFromUsers).mockResolvedValue([{ extension: EXT, name: 'Ann', webrtc: 'no' }]);
+  // A PJSIP device unless a test says chan_sip (no device row answers null, like an outage).
+  mocked(dbm.getExtensionDeviceTech).mockResolvedValue('pjsip');
   // A plain live endpoint with no contacts: the starting point of every provisioning path.
   mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN });
   mocked(endpointContacts).mockResolvedValue([]);
@@ -635,6 +638,62 @@ describe('ensureExtensionWebrtc', () => {
     expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'blocked', notice: { code: 'webrtc.shadow' } });
     expect(endpointContacts).not.toHaveBeenCalled();
     noWrites();
+  });
+
+  test('a chan_sip device: never judged from its rows and never written; the browser gets the sidecar whatever the rows say', async () => {
+    // Issabel 5 with Asterisk 18 as the owner's second server has it: 59 devices on chan_sip, no PJSIP
+    // endpoint for them, rows that a tier-1 run of an earlier Desk had filled with browser options.
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) =>
+      ext === '100w' ? { ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile } : null,
+    );
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_READY });
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValue('sip');
+    mocked(endpointContacts).mockResolvedValue([contact(DESK_URI)]);
+    const out = await ensure();
+    expect(out).toEqual({
+      webrtc_ready: true,
+      provisioning: 'sidecar',
+      notice: null,
+      source: 'live',
+      sidecar: { extension: '100w', secret: expect.stringMatching(/^[A-Za-z0-9]{24}$/) },
+    });
+    // The main device's rows are chan_sip options: nothing is written into them, no apply runs, and
+    // what is registered on the chan_sip device decides nothing.
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(endpointContacts).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'sidecar');
+    expect(astdb.get('AMPUSER/100/device')).toBe('100&100w');
+  });
+
+  test('a chan_sip device without a SIP secret: blocked, and nothing is written', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_PLAIN, secret: '' });
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValue('sip');
+    expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'blocked' });
+    noWrites();
+  });
+
+  test('legacySipDevice: only a device on chan_sip; a PJSIP device, no row and an outage are not', async () => {
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValueOnce('sip');
+    expect(await readiness.legacySipDevice(EXT)).toBe(true);
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValueOnce('pjsip');
+    expect(await readiness.legacySipDevice(EXT)).toBe(false);
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValueOnce(null);
+    expect(await readiness.legacySipDevice(EXT)).toBe(false);
+  });
+
+  test('the manual toggle on a chan_sip device: the sidecar too, and the device is never written', async () => {
+    mocked(liveEndpointDetail).mockImplementation(async (ext: string) =>
+      ext === '100w' ? { ...LIVE_READY, ObjectName: '100w', DtlsCertFile: certFile } : null,
+    );
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValue('sip');
+    expect(await readiness.setExtensionWebrtcManual(EXT, true, 'Issabel')).toMatchObject({
+      webrtc_ready: true,
+      provisioning: 'sidecar',
+    });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test('WEBRTC_AUTO_PROVISION=false: disabled, nothing written', async () => {

@@ -90,7 +90,7 @@
     "workspaceSignIn": "Sign in to your workspace",
     "workspaceWelcome": "Choose your account type to continue.",
     "workspacePanelHint": "Use your contact center panel administrator account.",
-    "workspaceDeskHint": "Use the username or extension of your desk account.",
+    "workspaceDeskHint": "Use your desk account's username and password, or your extension number with the extension's own password.",
     "workspacePanelUsername": "Panel username",
     "workspaceBack": "Back to the management panel"
   },

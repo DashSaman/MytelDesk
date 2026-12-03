@@ -27,6 +27,13 @@ import {
   verifyPanelCredential,
 } from '../../core/panel-auth';
 import type { Principal } from '../../core/security';
+import {
+  ensureExtensionOperator,
+  extensionShaped,
+  extensionSignInDisabled,
+  verifyExtensionSecret,
+} from '../../core/extension-auth';
+import type { AuthenticatedUser } from '../../db/db-manager';
 import * as dbm from '../../db/db-manager';
 import { clientHost } from '../client-host';
 import { HttpError } from '../http-error';
@@ -73,6 +80,11 @@ export class AuthController {
    * Body: { "login": "ext_or_username", "password": "..." }
    * Returns: { access_token, token_type: "bearer", user: { id, username, name, role, extension,
    *            monitor_modes, allowed_agent_extensions, allowed_queue_names, is_agent } }
+   *
+   * The password is the desk account's, or -- when the login is an extension number and the
+   * desk has no matching account -- the SIP secret of that extension in the PBX, which opens
+   * the desk of the extension's operator and creates it at the first sign-in
+   * (core/extension-auth, MytelDesk 1.3.0). The failures stay indistinguishable.
    */
   @Post('/api/auth/login')
   @Auth('public')
@@ -83,15 +95,37 @@ export class AuthController {
     const login = (body.login || '').trim();
     const password = body.password || '';
     if (!login || !password) throw new HttpError(400, 'Login and password required');
-    const user = await dbm.authenticateUser(login, password);
+    let user = await dbm.authenticateUser(login, password);
+    let viaExtension = false;
+    if (!user && extensionShaped(login)) {
+      // A guess at one extension's secret gets its own bucket, like a panel sign-in.
+      const pair = `${clientIp}|${login}`;
+      checkLoginRateLimit(pair);
+      if (!(await extensionSignInDisabled())) {
+        const cred = await verifyExtensionSecret(login, password);
+        const operator = cred ? await ensureExtensionOperator(cred) : null;
+        if (operator) {
+          user = {
+            id: operator.id,
+            username: operator.username,
+            extension: operator.extension ?? null,
+            name: operator.name ?? null,
+            role: operator.role as AuthenticatedUser['role'],
+          };
+          viaExtension = true;
+        }
+      }
+      if (!user) recordLoginFailure(pair);
+    }
     if (!user) {
       recordLoginFailure(clientIp);
       throw new HttpError(401, 'Invalid extension/username or password');
     }
     clearLoginFailures(clientIp);
+    clearLoginFailures(`${clientIp}|${login}`);
     const token = await createAccessToken({ id: user.id, username: user.username, role: user.role });
     const scope = await getUserScope(user.id);
-    log.info('Login: %s (%s) from %s', user.username, user.role, clientIp);
+    log.info('Login%s: %s (%s) from %s', viaExtension ? '(extension)' : '', user.username, user.role, clientIp);
     return {
       access_token: token,
       token_type: 'bearer',

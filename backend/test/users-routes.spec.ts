@@ -24,12 +24,15 @@ jest.mock(
   }));
 jest.mock('../src/core/security', () => ({ principalOf: (req: { principal?: unknown }) => req.principal ?? null }));
 jest.mock('../src/core/runtime', () => ({ runtime: { monitor: null } }));
+// An operator that signs in with its extension's SIP secret keeps the PBX's secret (users.controller).
+jest.mock('../src/core/extension-auth', () => ({ isExtensionSourced: jest.fn(async () => false) }));
 jest.mock('../src/services/dialplan', () => ({
   reloadAsteriskSip: jest.fn(async () => true),
   pbxApplyCommand: jest.fn(() => 'fwconsole reload'),
 }));
 
 import * as dbm from '../src/db/db-manager';
+import { isExtensionSourced } from '../src/core/extension-auth';
 import { runtime } from '../src/core/runtime';
 import { reloadAsteriskSip } from '../src/services/dialplan';
 import { AUTH_POLICY } from '../src/api/routing';
@@ -51,6 +54,7 @@ beforeEach(() => {
   mocked(dbm.setExtensionSecretInPbx).mockResolvedValue(true);
   mocked(dbm.setExtensionNameInPbx).mockResolvedValue(true);
   mocked(reloadAsteriskSip).mockResolvedValue(true);
+  mocked(isExtensionSourced).mockResolvedValue(false);
   (runtime as { monitor: unknown }).monitor = null;
 });
 
@@ -193,6 +197,19 @@ describe('update', () => {
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
   });
 
+  test('an operator that signs in with its extension\'s SIP secret keeps the PBX\'s secret: deactivating and unlinking never rotate it', async () => {
+    mocked(isExtensionSourced).mockResolvedValue(true);
+    await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { is_active: false } }));
+    expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
+    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    jest.clearAllMocks();
+    mocked(isExtensionSourced).mockResolvedValue(true);
+    mocked(dbm.getUserById).mockResolvedValue({ ...USER });
+    await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { extension: '' } }));
+    expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
+    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+  });
+
   test('an extension already gone from the PBX is skipped, not an error', async () => {
     mocked(dbm.extensionExistsInPbx).mockResolvedValue(false);
     await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { extension: '' } }));
@@ -264,6 +281,16 @@ describe('delete', () => {
     await ctl.apiDeleteUser(req({ params: { user_id: '7' } }));
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
     expect(reloadAsteriskSip).not.toHaveBeenCalled();
+  });
+
+  test('deleting an operator that signs in with its extension\'s SIP secret rotates nothing: the secret is the PBX\'s', async () => {
+    mocked(isExtensionSourced).mockResolvedValue(true);
+    mocked(dbm.deleteUser).mockResolvedValueOnce(true);
+    const r = req({ params: { user_id: '7' } });
+    expect(await ctl.apiDeleteUser(r)).toEqual({ ok: true });
+    expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
+    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect((r as { auditDetail?: unknown }).auditDetail).toEqual({ deleted: { id: 7, username: 'ann', extension: '100', role: 'supervisor' } });
   });
 
   test('ok / 404 / 500', async () => {

@@ -172,6 +172,24 @@ export async function extensionExistsInPbx(extension: string): Promise<boolean |
   }
 }
 
+/**
+ * The channel driver of an extension's device in the PBX (asterisk.devices.tech): `sip` is
+ * chan_sip, `pjsip` the PJSIP endpoint driver. null when the extension has no device row, and
+ * null too when the database could not be read, so a caller never mistakes an outage for a
+ * device of another driver.
+ */
+export async function getExtensionDeviceTech(extension: string): Promise<string | null> {
+  const ext = pyStr(extension ?? '').trim();
+  if (!ext) return null;
+  try {
+    const row = await queryOne('SELECT tech FROM devices WHERE id = ? LIMIT 1', [ext], 'pbx');
+    return row && row.tech ? String(row.tech).toLowerCase() : null;
+  } catch (e) {
+    log.warning('⚠️  Database error getting the device of extension %s: %s', ext, e);
+    return null;
+  }
+}
+
 /** Extension -> display name, from asterisk.users, topped up from ps_endpoints.description. */
 export async function getExtensionNamesFromDb(): Promise<Record<string, string>> {
   const extensionNames: Record<string, string> = {};
@@ -855,17 +873,23 @@ export interface ExtensionDialContext {
 /**
  * The `context` and `mailboxes` rows of an extension's PJSIP keyword set in asterisk.sip --
  * what its browser sidecar copies, so the companion rings and reaches the same dial plan
- * (services/webrtc-sidecar). A missing row reads as null; null as a whole when the PBX
+ * (services/webrtc-sidecar). A chan_sip device spells its mailbox `mailbox`; that row is read
+ * when there is no `mailboxes` row. A missing row reads as null; null as a whole when the PBX
  * database could not be read.
  */
 export async function getExtensionDialContext(extension: string): Promise<ExtensionDialContext | null> {
   try {
-    const rows = await query("SELECT keyword, data FROM sip WHERE id = ? AND keyword IN ('context', 'mailboxes')", [String(extension)], 'pbx');
+    const rows = await query(
+      "SELECT keyword, data FROM sip WHERE id = ? AND keyword IN ('context', 'mailboxes', 'mailbox') ORDER BY keyword",
+      [String(extension)],
+      'pbx',
+    );
     const out: ExtensionDialContext = { context: null, mailboxes: null };
     for (const r of rows) {
       const value = r.data === null || r.data === undefined ? null : String(r.data);
       if (r.keyword === 'context') out.context = value;
       else if (r.keyword === 'mailboxes') out.mailboxes = value;
+      else if (r.keyword === 'mailbox' && !out.mailboxes) out.mailboxes = value;
     }
     return out;
   } catch (e) {
