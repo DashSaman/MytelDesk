@@ -723,8 +723,12 @@ meaning and adds five fields (any role):
   - `none` — the user has no extension
   - `ready` — already capable
   - `provisioned` — changed and verified live in this request
-  - `pending_apply` — changed in the database, Asterisk does not show it yet
-  - `blocked` — not changed on purpose (the PBX has no SIP account for the number, or the instance runs in shadow mode)
+  - `pending_apply` — changed in the database, Asterisk does not show it yet; also saved while
+    calls were up on the PBX, to be applied by the Desk itself once the line is free
+    (`webrtc.busyLine`)
+  - `blocked` — not changed on purpose (the PBX has no SIP account for the number, the instance
+    runs in shadow mode, or chan_sip, the old SIP driver, serves the SIP WebSocket instead of
+    PJSIP: `webrtc.websocketServer`, and the installer is the way out)
   - `failed` — a write or the apply failed
   - `disabled` — automatic provisioning is switched off
   - `unknown` — readiness or the registered devices could not be determined
@@ -733,8 +737,8 @@ meaning and adds five fields (any role):
 - `notice` — `null`, or `{code, message, detail?}`: a stable `code` the UI translates, a short
   English `message` for administrators, and behind a failure the sanitized `detail` (database
   or command error text, secrets redacted, at most 300 characters). Codes: `webrtc.unknown`,
-  `webrtc.autoDisabled`, `webrtc.shadow`, `webrtc.provisionFailed`, `webrtc.pendingApply`
-  (and `webrtc.sharedExtension`, reserved).
+  `webrtc.autoDisabled`, `webrtc.shadow`, `webrtc.provisionFailed`, `webrtc.pendingApply`,
+  `webrtc.busyLine`, `webrtc.websocketServer` (and `webrtc.sharedExtension`, reserved).
 - `display_extension` — the real extension number when the browser registers as a sidecar
   (`extension` is then the sidecar's name, such as `2w`); `null` in every other answer. Show
   this number, never the sidecar's name, as the agent's extension.
@@ -748,9 +752,28 @@ number; and the registered devices of the extension are known. The devices then 
 is provisioned. With no registered device, or only WebSocket (browser) contacts, the endpoint
 itself is converted — one strict verified write of the PBX's SIP settings, one apply, one live
 re-check. With a desk phone or a mobile app registered (any other contact, or a registration by
-IP) the browser gets a sidecar instead, described below. Anything else is left untouched and
-named in `notice`. A failed or not-yet-live attempt is not repeated for 30 seconds, and every
-attempt is written to the audit log.
+IP) the browser gets a sidecar instead, described below, and so does an extension whose device
+is a chan_sip one (`asterisk.devices.tech = sip`): no browser can register on chan_sip, and its
+rows are not a browser profile. Anything else is left untouched and named in `notice`. A failed
+or not-yet-live attempt is not repeated for 30 seconds, and every attempt is written to the
+audit log.
+
+**The apply never runs under a live call.** Before any apply of the PBX configuration the Desk
+reads `core show channels count` over AMI and waits up to 45 seconds for a line without calls; a
+count it cannot read is not a reason to wait. When calls stay up the change stays saved, the
+answer is `pending_apply` with `webrtc.busyLine`, and the Desk applies it in the background
+(every 15 seconds, for up to 30 minutes) as soon as no call is up. The same holds for every
+other write that ends in an apply — the SIP password, the SIP secret, the PBX codec list, a
+user's display name — whose message then says the change is applied once the line is free.
+
+**Codecs.** Asterisk answers a browser's offer with the first codec of the endpoint's own list,
+so the endpoint's order decides the width of the audio. Every endpoint the Desk writes for a
+browser offers the wideband codecs first — `opus`, `g722`, then `ulaw`, `alaw`, each only when
+Asterisk has it (`core show codecs audio` over AMI, read again every minute) — and a converted
+endpoint that already has codecs keeps them all with the wideband ones in front. An endpoint
+that is ready and narrowband-first is rewritten the same way on its next config request, by the
+browser's own request, as long as a browser alone registers on it; the answer stays `ready`
+whatever that apply did.
 
 **Browser sidecar.** One PJSIP endpoint cannot carry both a desk phone's plain media and a
 browser's secure media, so an extension with another device registered keeps that endpoint

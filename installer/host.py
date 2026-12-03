@@ -228,6 +228,140 @@ def ami_write_classes(text):
     return [name.lower() for name in re.split(r"[,\s]+", match.group(1).strip()) if name]
 
 
+TERMINAL_COLOUR = re.compile(r"\x1b\[[0-9;]*m")
+MODULE_ROW = re.compile(r"^\s*(\S+)\s+.*?\s(\d+)\s+(Not Running|Running)(?=\s|$)", re.M)
+
+
+def module_show_status(text, module_name):
+    """'running', 'not-running' or 'missing': the Status column of one module in ``module show like``.
+
+    The listing of ``asterisk -rx "module show like <name>"`` names each module in the first column,
+    ``<name>.so``. Only that row answers, so a module whose name merely contains the name asked for
+    never does; a listing without the row (the header and "0 modules loaded") is 'missing'. A module
+    that is loaded but declined is 'not-running'. Terminal colours are ignored. Pure parsing.
+    """
+    name = module_name if isinstance(module_name, str) else ""
+    name = (name[:-3] if name.endswith(".so") else name) + ".so"
+    for match in MODULE_ROW.finditer(TERMINAL_COLOUR.sub("", text) if isinstance(text, str) else ""):
+        if match.group(1) in (name, name[:-3]):
+            return "running" if match.group(3) == "Running" else "not-running"
+    return "missing"
+
+
+# `asterisk -rx "sip show settings"`: the jitter buffer part of the old SIP driver's general settings.
+JITTER_ROW = re.compile(r"^\s*Jitterbuffer (enabled|forced|max size|impl|log):[ \t]*(\S+)", re.M)
+# A fixed buffer below this, in milliseconds, is a few packets deep and no more.
+CHAN_SIP_JITTER_ROOM = 100
+
+
+def chan_sip_jitter_warning(text):
+    """Why the jitter buffer the old SIP driver forces on every call cuts a browser leg, or None.
+
+    ``asterisk -rx "sip show settings"`` prints chan_sip's jitter buffer as Asterisk loaded it. With
+    the fixed implementation the buffer is one size for the whole call, jbmaxsize, and a packet that
+    arrives later than that is dropped: a few packets of room are not enough for the packets of a
+    softphone, a trunk or a browser leg. The setting is the administrator's (Asterisk's and Issabel's
+    default is 200 ms and no buffer forced), so the doctor only names it. Terminal colours are
+    ignored. Pure parsing.
+    """
+    settings = {match.group(1).lower(): match.group(2) for match in JITTER_ROW.finditer(TERMINAL_COLOUR.sub("", text) if isinstance(text, str) else "")}
+    try: size = int(settings.get('max size', ''))
+    except ValueError: return None
+    if (settings.get('enabled', '').lower() != 'yes' or settings.get('forced', '').lower() != 'yes'
+            or settings.get('impl', '').lower() != 'fixed' or size >= CHAN_SIP_JITTER_ROOM):
+        return None
+    return ('chan_sip forces a fixed jitter buffer of {} ms on every call and drops the packets that arrive later than it; '
+            'the packets of a softphone, a trunk or a browser leg arrive with more jitter than that. Asterisk and Issabel '
+            'default to 200 ms and no buffer forced: give it room in the PBX (chan_sip general settings, jbimpl=adaptive '
+            'or jbmaxsize=200) and reload chan_sip with no call up'.format(size))
+
+
+# The Desk's block in /etc/asterisk/sip_general_custom.conf: it leaves the SIP WebSocket to PJSIP.
+# Both markers are whole lines, as the sidecar markers in pjsip_custom.conf are.
+WEBSOCKET_DISABLED_BEGIN = "; BEGIN MytellDesk browser phone (PJSIP serves the SIP WebSocket; do not edit inside this block)"
+WEBSOCKET_DISABLED_END = "; END MytellDesk browser phone"
+WEBSOCKET_DISABLED_BLOCK = WEBSOCKET_DISABLED_BEGIN + "\nwebsocket_enabled=no\n" + WEBSOCKET_DISABLED_END + "\n"
+
+
+def _marker_line(text, marker):
+    return any(line.rstrip("\r") == marker for line in text.splitlines())
+
+
+def websocket_disabled_block(text):
+    """The content of sip_general_custom.conf with the Desk's chan_sip block appended.
+
+    The block is three lines: the BEGIN marker, ``websocket_enabled=no`` and the END marker. Whatever
+    the file had stays first and unchanged, a missing final newline is added in front of the block, and
+    the block comes last. None when a BEGIN marker line is already there, so a second call never adds
+    a second block and never grows the file. Pure.
+    """
+    text = text if isinstance(text, str) else ""
+    if _marker_line(text, WEBSOCKET_DISABLED_BEGIN):
+        return None
+    return (text if not text or text.endswith("\n") else text + "\n") + WEBSOCKET_DISABLED_BLOCK
+
+
+def without_websocket_disabled_block(text):
+    """The content without the Desk's chan_sip block, or None when there is no block.
+
+    A block runs from a BEGIN marker line to the first END marker line after it, and the two lines go
+    with it. A BEGIN without an END is no block and stays, and so does an END without a BEGIN.
+    Everything outside the block is returned character for character, so a file that ended with a
+    newline is exactly what it was before ``websocket_disabled_block``. Pure.
+    """
+    text = text if isinstance(text, str) else ""
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    kept, begin, found = [], None, False
+    for line in lines:
+        if line.rstrip("\r\n") == WEBSOCKET_DISABLED_BEGIN:
+            begin = len(kept)
+        elif line.rstrip("\r\n") == WEBSOCKET_DISABLED_END and begin is not None:
+            del kept[begin:]
+            begin, found = None, True
+            continue
+        kept.append(line)
+    return "".join(kept) if found else None
+
+
+CHAN_SIP_WEBSOCKET_TRANSPORTS = ("ws", "wss")
+
+
+def _websocket_transport(value):
+    return any(part.strip().lower() in CHAN_SIP_WEBSOCKET_TRANSPORTS for part in value.split(","))
+
+
+def chan_sip_websocket_phone_count(db_rows, config_texts):
+    """How many chan_sip peers register over a WebSocket transport.
+
+    ``db_rows`` is what ``SELECT id, data FROM asterisk.sip WHERE keyword='transport'`` printed, one
+    ``id<TAB>data`` line per peer; ``config_texts`` holds the content of chan_sip's configuration
+    files. A peer counts when its transport is ws or wss, in either case, alone or in a comma-separated
+    list. Commented lines never count. Pure parsing: the number the installer reports.
+    """
+    peers = set()
+    for line in (db_rows if isinstance(db_rows, str) else "").splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 2 and _websocket_transport(fields[1]):
+            peers.add(fields[0])
+    count = len(peers)
+    for text in config_texts or ():
+        for line in (text if isinstance(text, str) else "").splitlines():
+            option = CONFIG_OPTION.match(line)
+            if option and option.group(1).lower() == "transport" and _websocket_transport(_config_value(option.group(2))):
+                count += 1
+    return count
+
+
+def chan_sip_websocket_phones(db_rows, config_texts):
+    """True when any chan_sip peer uses a WebSocket transport, counted as chan_sip_websocket_phone_count does.
+
+    Such a peer registers on the WebSocket the browser phone needs PJSIP to serve; moving the
+    WebSocket from chan_sip to PJSIP would cut it off. Pure parsing.
+    """
+    return chan_sip_websocket_phone_count(db_rows, config_texts) > 0
+
+
 def _port(value):
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
         raise ValueError("Port must be an integer from 1 to 65535")

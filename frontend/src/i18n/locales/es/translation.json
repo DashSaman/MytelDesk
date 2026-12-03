@@ -421,6 +421,7 @@
     },
     "webrtc": {
       "autoDisabled": "La configuración automática de llamadas desde el navegador está desactivada. Pide al administrador que active WebRTC para esta extensión.",
+      "busyLine": "La configuración de llamadas desde el navegador de esta extensión se guardó. Hay llamadas activas en la PBX, así que se aplica en cuanto la línea quede libre.",
       "identityChanged": "La identidad de registro del teléfono del navegador ha cambiado; se registra de nuevo con la nueva.",
       "pendingApply": "La extensión ya está configurada para llamadas desde el navegador, pero la PBX aún no ha aplicado el cambio. Vuelve a intentarlo en un momento.",
       "provisionFailed": "La configuración de llamadas desde el navegador para esta extensión falló. Vuelve a intentarlo; si sigue fallando, entrega los detalles de abajo al administrador.",
@@ -429,7 +430,8 @@
       "shadow": "El Desk está en modo de solo lectura y no puede cambiar la configuración de la PBX. Pide al administrador que active WebRTC para esta extensión.",
       "sharedExtension": "Esta extensión también se usa en un teléfono de escritorio o en una app, así que las llamadas desde el navegador están desactivadas. Pide al administrador que las separe.",
       "title": "Llamadas desde el navegador no disponibles",
-      "unknown": "No se pudo comprobar si esta extensión admite llamadas desde el navegador. Vuelve a intentarlo o consulta al administrador."
+      "unknown": "No se pudo comprobar si esta extensión admite llamadas desde el navegador. Vuelve a intentarlo o consulta al administrador.",
+      "websocketServer": "Las llamadas desde el navegador todavía no pueden registrarse en esta PBX: su WebSocket de SIP lo sirve el controlador SIP antiguo en lugar de PJSIP. Ejecute de nuevo el instalador de MytelDesk; entrega el WebSocket a PJSIP."
     }
   },
   "users": {

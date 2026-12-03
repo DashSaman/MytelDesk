@@ -41,6 +41,25 @@ LEGACY_REDIRECT = 'RedirectMatch 301 "^/opdesk(/.*)?$" "/MytellDesk$1"'
 # The browser sidecar block of a 1.2.x Desk in /etc/asterisk/pjsip_custom.conf, with foreign text around it.
 FOREIGN_HEAD = b'# written by hand\n[101]\ntype=endpoint\ncontext=from-internal\n'
 FOREIGN_TAIL = b'[operator-endpoint]\ntype=endpoint\n'
+# The module table of the healthy host this fixture stands for: PJSIP serves the SIP WebSocket and chan_sip is
+# not loaded, so nothing competes for it. chan_sip_host() switches a test to a host that loads chan_sip too.
+PJSIP_MODULE = 'res_pjsip_transport_websocket'
+MODULE_HEADER = 'Module                         Description                              Use Count    Status      Support Level\n'
+DESCRIPTIONS = {PJSIP_MODULE + '.so': 'PJSIP WebSocket Transport Support', 'chan_sip.so': 'Session Initiation Protocol (SIP)'}
+MODULES = {PJSIP_MODULE + '.so': 'Running'}
+# Issabel's chan_sip layout: the generated general settings first, the operator's custom file after them, and
+# the Desk's block as ensure_pjsip_websocket() appends it to that file.
+SIP_CONF = '[general]\n#include sip_general_additional.conf\n#include sip_general_custom.conf\n#include sip_additional.conf\n'
+SIP_GENERAL_FOREIGN = '# written by hand\nallowguest=no\n'
+WS_BLOCK = ('; BEGIN MytellDesk browser phone (PJSIP serves the SIP WebSocket; do not edit inside this block)\n'
+            'websocket_enabled=no\n; END MytellDesk browser phone\n')
+
+
+def module_show(pattern, modules):
+    """What the fake Asterisk answers to `module show like <pattern>` for the modules it has loaded."""
+    names = sorted(name for name in modules if pattern in name)
+    return MODULE_HEADER + ''.join('{:<30} {:<40} {:<8} {:<11} core\n'.format(name, DESCRIPTIONS[name], 0, modules[name]) for name in names) \
+        + '{} modules loaded\n'.format(len(names))
 
 
 def sidecar_block(*extensions):
@@ -111,7 +130,11 @@ class AdoptLegacyTests(unittest.TestCase):
             elif argv[:2] == ['httpd', '-M']: text = 'proxy_module\nproxy_http_module\nproxy_wstunnel_module'
             elif argv[:2] == ['asterisk', '-rx']:
                 text = 'Manager (AMI): Yes'
+                if argv[2].startswith('module show like '): text = module_show(argv[2][len('module show like '):], self.modules)
                 if argv[2].startswith('database get '): text = self.asterisk_db.get(argv[2][len('database get '):], 'Database entry not found.\n')
+                # Loading the transport starts it and unloading it takes it out of the table; chan_sip's reload prints nothing.
+                if argv[2] == 'module load ' + PJSIP_MODULE + '.so': self.modules[PJSIP_MODULE + '.so'] = 'Running'
+                if argv[2] == 'module unload ' + PJSIP_MODULE + '.so': self.modules.pop(PJSIP_MODULE + '.so', None)
                 if argv[2] in self.asterisk_fail: code = 1
             elif '-e' in argv: text = '$2b$12$' + 'x' * 53
             elif argv[:2] == ['httpd', '-t']:
@@ -128,14 +151,18 @@ class AdoptLegacyTests(unittest.TestCase):
             return SimpleNamespace(stdout=text, returncode=code, stderr='')
 
         self.sql = []; self.grant_sql = []; self.hosts = 'localhost\n'
-        # What the fake `asterisk -rx` answers for `database get`, and which of its commands fail.
-        self.asterisk_db = {}; self.asterisk_fail = set()
+        # What the fake `asterisk -rx` answers for `database get`, which of its commands fail, and its module table.
+        self.asterisk_db = {}; self.asterisk_fail = set(); self.modules = dict(MODULES)
+        # What the sip table answers when the installer looks for chan_sip phones on a WebSocket.
+        self.transport_rows = ''
 
         def database(sql, password, name=None):
             self.sql.append(sql)
             # Only the adoption's own host query lists the host rows of the legacy account;
             # the collision query of a fresh install finds nothing.
             if sql.startswith('SELECT Host FROM mysql.user WHERE User='): return self.hosts
+            # The transport rows of Issabel's sip table are read, never written: they are no grant.
+            if sql.startswith('SELECT id, data FROM asterisk.sip WHERE keyword='): return self.transport_rows
             self.grant_sql.append(sql); return ''
 
         def node(_bundle):
@@ -207,6 +234,7 @@ class AdoptLegacyTests(unittest.TestCase):
             if path.exists(): path.unlink()
         self.calls.clear(); self.sql.clear(); self.grant_sql.clear()
         self.asterisk_db = {}; self.asterisk_fail = set()
+        self.modules = dict(MODULES); self.transport_rows = ''
         # Call counters of the previous run do not leak into the next one.
         for double in (mod.backup_database, mod.verify_app, mod.verify_proxy, mod.apply_native_recording, self.recording.activate,
                        self.recording.doctor, self.recording.before_restore, self.recording.after_restore):
@@ -218,6 +246,15 @@ class AdoptLegacyTests(unittest.TestCase):
             if value is None: self.legacy_values.pop(key, None)
             else: self.legacy_values[key] = value
         self.write_legacy_tree()
+
+    def chan_sip_host(self, transport='Not Running'):
+        """A host that loads chan_sip beside PJSIP, as Issabel 5 does; `transport` is what the module table says
+        about the WebSocket transport. Returns /etc/asterisk/sip_general_custom.conf, inside Issabel's layout."""
+        self.modules = {PJSIP_MODULE + '.so': transport, 'chan_sip.so': 'Running'}
+        for name, text in (('/etc/asterisk/sip.conf', SIP_CONF), ('/etc/asterisk/sip_general_additional.conf', 'websocket_enabled=yes\n'),
+                           ('/etc/asterisk/sip_general_custom.conf', SIP_GENERAL_FOREIGN)):
+            path = self.path(name); path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(text.encode('utf-8'))
+        return self.path('/etc/asterisk/sip_general_custom.conf')
 
     def adopt(self, public_url='https://pbx.example'):
         output = io.StringIO()
@@ -670,7 +707,7 @@ class AdoptLegacyTests(unittest.TestCase):
         self.assertEqual(self.checks['check_ami_pjsip_reload'].call_args[0][0]['AMI_USERNAME'], 'myteldesk')
         self.assertEqual(re.findall(r'^OK: ([a-z_]+)$', output.getvalue(), re.M),
                          ['service', 'health', 'database', 'schema', 'httpd', 'proxy', 'vad', 'recording', 'webrtc_http', 'webrtc_transport',
-                          'sip_ws_upgrade', 'dtls_certificate', 'pjsip_custom_writable', 'ami_pjsip_reload', 'db_grants'])
+                          'sip_websocket_server', 'chan_sip_jitterbuffer', 'sip_ws_upgrade', 'dtls_certificate', 'pjsip_custom_writable', 'ami_pjsip_reload', 'db_grants'])
         self.assertNotIn('legacy-database-secret', output.getvalue())
 
     # ---- Plan 07-04 Task 1: myteldesk rollback after an adoption ----
@@ -1102,6 +1139,117 @@ class AdoptLegacyTests(unittest.TestCase):
         self.assertEqual(self.manager.read_bytes(), b'[general]\nenabled=yes\n#try include manager_custom.conf\n')
         self.assertEqual(self.ami.read_text().splitlines()[0], '[myteldesk]')
         self.assertEqual(self.state()['version'], '1.2.0')
+
+    # ---- The SIP WebSocket of an adopted Desk: PJSIP has to serve it, as after a normal install ----
+
+    def asterisk_commands(self):
+        return [argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']]
+
+    def websocket_commands(self):
+        return [command for command in self.asterisk_commands() if command.startswith(('module load ', 'module unload ', 'sip reload'))]
+
+    def backup_directories(self):
+        return sorted(path.name for path in (self.config / 'backups').iterdir())
+
+    def test_adoption_on_a_host_without_chan_sip_writes_no_block(self):
+        self.adopt()
+        self.assertFalse(self.path('/etc/asterisk/sip_general_custom.conf').exists())
+        self.assertEqual(self.websocket_commands(), [])
+        self.assertNotIn('sip_websocket', self.state())
+
+    def test_adoption_on_a_chan_sip_host_moves_the_sip_websocket_to_pjsip(self):
+        custom = self.chan_sip_host()
+        self.adopt()
+        self.assertEqual(custom.read_bytes(), (SIP_GENERAL_FOREIGN + WS_BLOCK).encode('utf-8'))
+        commands = self.asterisk_commands()
+        self.assertLess(commands.index('manager reload'), commands.index('sip reload'))
+        self.assertLess(commands.index('sip reload'), commands.index('module load ' + PJSIP_MODULE + '.so'))
+        self.assertEqual(self.modules[PJSIP_MODULE + '.so'], 'Running')
+        # Looking for chan_sip phones on a WebSocket read the sip table; it changed no grant.
+        self.assertEqual(self.grant_sql, ["GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'localhost';\n"])
+        state = self.state()
+        self.assertEqual((state['status'], state['sip_websocket']), ('ready', 'pjsip'))
+        entries = json.loads(Path(state['last_journal']).read_text())
+        self.assertEqual({entry['path'] for entry in entries},
+                         {str(path) for path in (self.env, self.wrapper, self.ami, self.manager, self.unit, self.proxy, custom)})
+        self.assertEqual(next(entry for entry in entries if entry['path'] == str(custom))['note'], mod.WEBSOCKET_TAKEOVER)
+        # Still seven steps: the WebSocket lines are printed under the step that writes the AMI account.
+        self.assertIn('[7/7]', self.output)
+        self.assertIn('PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no added to /etc/asterisk/sip_general_custom.conf)', self.output.splitlines())
+        self.assertNotIn('WARN: ', self.output)
+        # The same release again: the transport runs and the block is there, so nothing at all happens.
+        before, stamp, backups = custom.read_bytes(), custom.stat().st_mtime_ns, self.backup_directories()
+        self.calls.clear(); output = self.install()
+        self.assertIn('Already installed and healthy. URL: https://pbx.example/MytellDesk/', output)
+        self.assertEqual(custom.read_bytes(), before); self.assertEqual(custom.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.websocket_commands(), []); self.assertEqual(self.backup_directories(), backups)
+        self.assertNotIn('WARN: ', output); self.assertNotIn('PJSIP', output)
+
+    def test_adoption_on_a_host_where_pjsip_already_serves_the_websocket_writes_the_block_once(self):
+        custom = self.chan_sip_host(transport='Running')
+        self.adopt()
+        # PJSIP has the WebSocket now. The block only decides the next Asterisk start: nothing was reloaded or loaded.
+        self.assertEqual(custom.read_bytes(), (SIP_GENERAL_FOREIGN + WS_BLOCK).encode('utf-8'))
+        self.assertEqual(self.websocket_commands(), [])
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        self.assertIn('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, '
+                      'so the next Asterisk restart keeps it with PJSIP. Nothing was reloaded.', self.output.splitlines())
+        entries = json.loads(Path(self.state()['last_journal']).read_text())
+        self.assertNotIn('note', next(entry for entry in entries if entry['path'] == str(custom)))
+        # A second run writes nothing.
+        before, stamp = custom.read_bytes(), custom.stat().st_mtime_ns
+        self.calls.clear(); self.install()
+        self.assertEqual(custom.read_bytes(), before); self.assertEqual(custom.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.websocket_commands(), [])
+
+    def test_adoption_on_a_host_where_the_block_is_already_there_leaves_it_alone(self):
+        custom = self.chan_sip_host(transport='Running')
+        custom.write_bytes((SIP_GENERAL_FOREIGN + WS_BLOCK).encode('utf-8'))
+        before, stamp = custom.read_bytes(), custom.stat().st_mtime_ns
+        self.adopt()
+        self.assertEqual(custom.read_bytes(), before); self.assertEqual(custom.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.websocket_commands(), [])
+        entries = json.loads(Path(self.state()['last_journal']).read_text())
+        self.assertNotIn(str(custom), [entry['path'] for entry in entries])
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+
+    def test_a_chan_sip_phone_on_a_websocket_keeps_the_adoption_from_writing_the_block(self):
+        custom = self.chan_sip_host(transport='Running'); self.transport_rows = '6001\tws\n'
+        self.adopt()
+        self.assertEqual(custom.read_bytes(), SIP_GENERAL_FOREIGN.encode('utf-8'))
+        self.assertEqual(self.websocket_commands(), [])
+        self.assertIn('WARN: chan_sip WebSocket phones exist (1); websocket_enabled=no was not written, so the next Asterisk restart may give '
+                      'the SIP WebSocket back to chan_sip. PJSIP serves it now.', self.output.splitlines())
+        self.assertNotIn('sip_websocket', self.state()); self.assertEqual(self.state()['status'], 'ready')
+
+    def test_a_failed_adoption_on_a_chan_sip_host_gives_chan_sip_the_websocket_back(self):
+        custom = self.chan_sip_host()
+        mod.wait_health.side_effect = [RuntimeError('Backend/AMI did not become ready'), {'status': 'ok', 'ami_connected': True}]
+        with self.assertRaisesRegex(RuntimeError, 'Backend/AMI did not become ready'):
+            self.adopt()
+        self.assertEqual(custom.read_bytes(), SIP_GENERAL_FOREIGN.encode('utf-8'))
+        commands = self.asterisk_commands()
+        self.assertLess(commands.index('module load ' + PJSIP_MODULE + '.so'), commands.index('module unload ' + PJSIP_MODULE + '.so'))
+        self.assertLess(commands.index('module unload ' + PJSIP_MODULE + '.so'), commands.index('sip reload', commands.index('sip reload') + 1))
+        self.assertNotEqual(self.modules.get(PJSIP_MODULE + '.so'), 'Running')
+        self.assertNotIn('WARN: ', self.output)
+        self.assert_legacy_untouched()
+        self.assertIn('mytellpbx-opdesk', self.active); self.assertNotIn('myteldesk', self.active | self.enabled)
+        self.assertFalse(self.state_file.exists())
+
+    def test_the_recovery_of_an_interrupted_adoption_on_a_chan_sip_host_gives_chan_sip_the_websocket_back(self):
+        custom = self.chan_sip_host()
+        legacy, transaction = self.interrupted()
+        # What the interrupted adoption left: the block in the file and the WebSocket with PJSIP.
+        transaction.write(custom, (SIP_GENERAL_FOREIGN + WS_BLOCK).encode('utf-8'), note=mod.WEBSOCKET_TAKEOVER)
+        self.modules[PJSIP_MODULE + '.so'] = 'Running'
+        with self.assertRaisesRegex(RuntimeError, 'adopt-legacy'):
+            self.recover()
+        self.assertEqual(custom.read_bytes(), SIP_GENERAL_FOREIGN.encode('utf-8'))
+        commands = self.asterisk_commands()
+        self.assertLess(commands.index('module unload ' + PJSIP_MODULE + '.so'), commands.index('sip reload'))
+        self.assertNotIn(PJSIP_MODULE + '.so', self.modules)
+        self.assertNotIn('WARN: ', self.output)
 
 
 if __name__ == '__main__':

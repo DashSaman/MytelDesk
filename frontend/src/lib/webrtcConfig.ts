@@ -63,6 +63,8 @@ export const WEBRTC_NOTICE_KEYS: Readonly<Record<string, string>> = {
   'webrtc.shadow': 'softphone.webrtc.shadow',
   'webrtc.provisionFailed': 'softphone.webrtc.provisionFailed',
   'webrtc.pendingApply': 'softphone.webrtc.pendingApply',
+  'webrtc.busyLine': 'softphone.webrtc.busyLine',
+  'webrtc.websocketServer': 'softphone.webrtc.websocketServer',
 };
 
 const PROVISIONING_VALUES: readonly WebRtcProvisioning[] = [

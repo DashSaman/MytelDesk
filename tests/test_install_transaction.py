@@ -197,6 +197,20 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(first.directory.is_dir())
         self.assertTrue(second.directory.is_dir())
 
+    def test_a_note_is_kept_with_its_journal_entry_and_the_restore_never_reads_it(self):
+        # Why a file was written travels with the entry: a run that undoes more than files reads it back.
+        target, plain = self.file('noted.conf'), self.file('plain.conf')
+        before, plain_before = target.read_bytes(), plain.read_bytes()
+        transaction = mod.Transaction()
+        transaction.write(target, b'written for a reason', note='the reason')
+        transaction.write(plain, b'written')
+        noted, unnoted = self.journal(transaction)
+        self.assertEqual((noted['note'], noted['after']), ('the reason', hashlib.sha256(b'written for a reason').hexdigest()))
+        self.assertNotIn('note', unnoted)
+        # The restore brings both files back and never looks at the note.
+        transaction.rollback()
+        self.assertEqual(target.read_bytes(), before); self.assertEqual(plain.read_bytes(), plain_before)
+
     def pending(self, previous, transaction, current=None):
         (transaction.directory / 'previous-state.json').write_text(json.dumps(previous))
         pending = dict(previous, pending_journal=str(transaction.directory / 'journal.json'), pending_current=current)

@@ -15,7 +15,7 @@ import type { Principal } from '../../core/security';
 import { shadowMode } from '../../core/shadow';
 import * as dbm from '../../db/db-manager';
 import type { Row } from '../../db/pool';
-import { pbxApplyCommand, reloadAsteriskSip } from '../../services/dialplan';
+import { applyNotDoneMessage, pbxApplyCommand, reloadAsteriskSipDetail } from '../../services/dialplan';
 import {
   ensureExtensionWebrtc,
   NOTICE,
@@ -602,8 +602,9 @@ export class SoftphoneController {
     if (!isValidSipSecret(pw)) throw new HttpError(400, SIP_SECRET_RULE);
     if (!(await dbm.setExtensionSecretInPbx(ext, pw))) throw new HttpError(500, 'Could not save the SIP password');
     const pbx = await pbxSetting();
-    if (!(await reloadAsteriskSip(pbx))) {
-      throw new HttpError(502, `The SIP password was saved but the PBX did not apply it. Ask an admin to run '${pbxApplyCommand(pbx)}'.`);
+    const applied = await reloadAsteriskSipDetail(pbx);
+    if (!applied.ok) {
+      throw new HttpError(502, applyNotDoneMessage(applied, `The SIP password was saved but the PBX did not apply it. Ask an admin to run '${pbxApplyCommand(pbx)}'.`));
     }
     setRedactedAuditDetail(req, { extension: ext, secret: 'changed' });
     return respond({ message: 'SIP password changed. Sign your phones in again.' });
@@ -724,8 +725,9 @@ export class SoftphoneController {
     }
     if (!(await dbm.setExtensionSecretInPbx(ext, secret))) throw new HttpError(502, 'Could not update the SIP secret in the PBX');
     const pbx = await pbxSetting();
-    if (!(await reloadAsteriskSip(pbx))) {
-      throw new HttpError(502, `The SIP secret was saved but the PBX did not apply it. Run '${pbxApplyCommand(pbx)}'.`);
+    const applied = await reloadAsteriskSipDetail(pbx);
+    if (!applied.ok) {
+      throw new HttpError(502, applyNotDoneMessage(applied, `The SIP secret was saved but the PBX did not apply it. Run '${pbxApplyCommand(pbx)}'.`));
     }
     setRedactedAuditDetail(req, { extension: ext, secret: 'changed', regenerated: body.regenerate });
     log.info('SIP secret changed for extension %s by user %s', ext, principal(req).id ?? null);
@@ -761,7 +763,11 @@ export class SoftphoneController {
         details: { reason: outcome.notice && outcome.notice.detail ? outcome.notice.detail : null },
       });
     }
-    if (outcome.provisioning === 'blocked') throw new HttpError(503, 'WebRTC cannot be changed from a shadow instance');
+    if (outcome.provisioning === 'blocked') {
+      // A shadow instance, or chan_sip serving the SIP WebSocket: the notice says which, and what to do.
+      const websocket = outcome.notice && outcome.notice.code === NOTICE.websocketServer ? outcome.notice.message : null;
+      throw new HttpError(503, websocket ?? 'WebRTC cannot be changed from a shadow instance');
+    }
     log.info('WebRTC enabled/disabled for extension: %s - %s', ext, enabled);
     setRedactedAuditDetail(req, { extension: ext, webrtc: enabled });
     return { ok: true, extension: ext };

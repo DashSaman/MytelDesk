@@ -466,6 +466,110 @@ class SidecarCheckTests(FakeHost):
         mod.run.assert_not_called()
 
 
+PJSIP_MODULE = 'res_pjsip_transport_websocket'
+PJSIP_SHOW = ['asterisk', '-rx', 'module show like ' + PJSIP_MODULE + '.so']
+CHAN_SIP_SHOW = ['asterisk', '-rx', 'module show like chan_sip.so']
+CHAN_SIP_MESSAGE = ('chan_sip (the old SIP driver) serves the SIP WebSocket; the browser phone cannot register. '
+                    'Run the MytelDesk installer again: it hands the WebSocket to PJSIP')
+NOT_LOADED_MESSAGE = 'res_pjsip_transport_websocket is not loaded; the browser phone cannot register over the WebSocket'
+
+
+def module_table(*rows):
+    """`module show like` output: the header, one row per (module, status), and the count line."""
+    header = 'Module                         Description                              Use Count    Status      Support Level\n'
+    return (header + ''.join('{:<30} {:<40} {:<8} {:<11} core\n'.format(name, 'Fixture module description', 0, status) for name, status in rows)
+            + '{} modules loaded\n'.format(len(rows)))
+
+
+class SipWebsocketServerCheckTests(FakeHost):
+    """The SIP WebSocket must be served by PJSIP's transport: a 101 on the path does not tell which module answered."""
+
+    def asterisk(self, *rows):
+        """`module show like <pattern>` answers with the rows whose module name contains the pattern; anything else fails the test."""
+        def command(argv, *args, **kwargs):
+            self.assertEqual(argv[:2], ['asterisk', '-rx'], argv)
+            self.assertTrue(argv[2].startswith('module show like '), argv)
+            pattern = argv[2][len('module show like '):]
+            return SimpleNamespace(returncode=0, stdout=module_table(*[row for row in rows if pattern in row[0]]), stderr='')
+        self.run.side_effect = command
+
+    def test_a_running_transport_passes_with_one_look_at_the_module_table(self):
+        self.asterisk((PJSIP_MODULE + '.so', 'Running'), ('chan_sip.so', 'Running'))
+        self.assertIsNone(mod.check_sip_websocket_server())
+        self.run.assert_called_once_with(PJSIP_SHOW, check=False)
+
+    def test_chan_sip_with_the_websocket_is_named_and_the_operator_sent_to_the_installer(self):
+        # The owner's host: the transport is loaded but declined (not running) while chan_sip runs.
+        self.asterisk((PJSIP_MODULE + '.so', 'Not Running'), ('chan_sip.so', 'Running'))
+        with self.assertRaises(RuntimeError) as raised:
+            mod.check_sip_websocket_server()
+        self.assertEqual(str(raised.exception), CHAN_SIP_MESSAGE)
+        self.assertEqual([call[0][0] for call in self.run.call_args_list], [PJSIP_SHOW, CHAN_SIP_SHOW])
+        self.assertEqual([call[1] for call in self.run.call_args_list], [{'check': False}] * 2)
+
+    def test_a_transport_that_is_not_in_the_table_is_reported_as_not_loaded(self):
+        # chan_sip is not loaded either: nothing serves the WebSocket, declined or absent.
+        for rows in ((), ((PJSIP_MODULE + '.so', 'Not Running'),), (('res_pjsip.so', 'Running'),)):
+            with self.subTest(rows=rows):
+                self.run.reset_mock(); self.asterisk(*rows)
+                with self.assertRaises(RuntimeError) as raised:
+                    mod.check_sip_websocket_server()
+                self.assertEqual(str(raised.exception), NOT_LOADED_MESSAGE)
+                self.assertEqual([call[0][0] for call in self.run.call_args_list], [PJSIP_SHOW, CHAN_SIP_SHOW])
+
+    def test_a_console_that_does_not_answer_fails_the_check(self):
+        self.run.return_value = SimpleNamespace(returncode=1, stdout='', stderr='Unable to connect to remote asterisk')
+        with self.assertRaisesRegex(RuntimeError, 'module show like ' + PJSIP_MODULE + r'\.so.*exit 1'):
+            mod.check_sip_websocket_server()
+        self.assertEqual(self.run.call_count, 1)
+
+
+class ChanSipJitterbufferCheckTests(FakeHost):
+    """The jitter buffer of chan_sip is the administrator's setting: the doctor reads it and advises, nothing more."""
+
+    # `sip show settings` on the owner's Asterisk 18: a fixed buffer of 20 ms, forced on every call.
+    SIP_SETTINGS = ('  Jitterbuffer enabled:   Yes\n  Jitterbuffer forced:    Yes\n  Jitterbuffer max size:  20\n'
+                    '  Jitterbuffer resync:    30\n  Jitterbuffer impl:      fixed\n  Jitterbuffer log:       Yes\n')
+    ISSABEL_DEFAULTS = SIP_SETTINGS.replace('Yes', 'No').replace('max size:  20', 'max size:  200').replace('resync:    30', 'resync:  1000')
+
+    def asterisk(self, rows, sip_settings=SIP_SETTINGS, console_fails=False):
+        """`module show like` answers with the rows whose module name contains the pattern; `sip show settings` answers with the given text or fails."""
+        def command(argv, *args, **kwargs):
+            self.assertEqual(argv[:2], ['asterisk', '-rx'], argv)
+            if argv[2] == 'sip show settings':
+                if console_fails: return SimpleNamespace(returncode=1, stdout='', stderr='Unable to connect to remote asterisk')
+                return SimpleNamespace(returncode=0, stdout=sip_settings, stderr='')
+            self.assertTrue(argv[2].startswith('module show like '), argv)
+            pattern = argv[2][len('module show like '):]
+            return SimpleNamespace(returncode=0, stdout=module_table(*[row for row in rows if pattern in row[0]]), stderr='')
+        self.run.side_effect = command
+
+    def test_chan_sip_not_loaded_passes_without_reading_its_settings(self):
+        self.asterisk(((PJSIP_MODULE + '.so', 'Running'),))
+        self.assertIsNone(mod.check_chan_sip_jitterbuffer())
+        self.assertEqual([call[0][0] for call in self.run.call_args_list], [CHAN_SIP_SHOW])
+
+    def test_a_forced_fixed_buffer_without_room_is_named_with_its_values(self):
+        self.asterisk((('chan_sip.so', 'Running'),))
+        warning = mod.check_chan_sip_jitterbuffer()
+        self.assertIn('chan_sip forces a fixed jitter buffer of 20 ms on every call', warning)
+        self.assertIn('jbimpl=adaptive', warning)
+        self.assertEqual([call[0][0] for call in self.run.call_args_list], [CHAN_SIP_SHOW, ['asterisk', '-rx', 'sip show settings']])
+        # Read-only: the check is a warning to the administrator and never a failed check.
+        self.assertIsInstance(warning, str)
+
+    def test_the_issabel_defaults_and_an_adaptive_buffer_pass(self):
+        for settings in (self.ISSABEL_DEFAULTS, self.SIP_SETTINGS.replace('impl:      fixed', 'impl:      adaptive'),
+                         self.SIP_SETTINGS.replace('max size:  20', 'max size:  200'), self.SIP_SETTINGS.replace('forced:    Yes', 'forced:    No')):
+            with self.subTest(settings=settings.splitlines()[2]):
+                self.run.reset_mock(); self.asterisk((('chan_sip.so', 'Running'),), sip_settings=settings)
+                self.assertIsNone(mod.check_chan_sip_jitterbuffer())
+
+    def test_a_console_that_does_not_answer_warns_and_never_fails(self):
+        self.asterisk((('chan_sip.so', 'Running'),), console_fails=True)
+        self.assertRegex(mod.check_chan_sip_jitterbuffer(), r"not read: .*sip show settings.*exit 1")
+
+
 class EmitTests(unittest.TestCase):
     """Doctor lines carry an em dash; an ASCII stdout (C locale) must not abort the run."""
 

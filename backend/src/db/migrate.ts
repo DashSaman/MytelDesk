@@ -304,6 +304,17 @@ export const COLUMN_GUARDS: ColumnGuard[] = [
       'ADD UNIQUE KEY uniq_contact_external (source_system, external_id), ADD INDEX idx_contact_name (name(150), id)',
     "the pushing system's own contact id, and keyset paging by name",
   ),
+  // The Desk's WebRTC flag also marks an extension whose browser reaches the PBX through the
+  // companion endpoint (services/webrtc-sidecar). A strict sql_mode refused that write, so the
+  // mark stayed 'no'; a server without strict mode stored the empty string, read back as not enabled.
+  {
+    table: 'users',
+    column: 'webrtc',
+    needed: (col) => col !== null && !/'sidecar'/i.test(col.COLUMN_TYPE),
+    ddl: "ALTER TABLE users MODIFY webrtc ENUM('yes', 'no', 'sidecar') DEFAULT 'no'",
+    why: "an extension with the browser sidecar is marked webrtc='sidecar'",
+    then: ["UPDATE users SET webrtc = 'no' WHERE webrtc = ''"],
+  },
 ];
 
 /** Apply every COLUMN_GUARDS change the live table still needs. Returns the ALTERs run. */

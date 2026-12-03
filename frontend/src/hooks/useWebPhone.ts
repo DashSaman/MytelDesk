@@ -2,6 +2,7 @@ import { useState, useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { WebPhone, type WebPhoneStatus, type WebPhoneCallbacks, type IncomingCallInfo, type MicrophoneProblemInfo } from '../lib/webPhone';
 import { normalizeWebRtcConfig, registrationKey, type WebRtcConfig } from '../lib/webrtcConfig';
+import { sameAudioTracks } from '../lib/audioPath';
 import { bindPageUnload } from '../lib/pageUnload';
 import type { CallStats } from '../lib/callStats';
 import { fetchWithAuth } from '../auth';
@@ -74,6 +75,16 @@ export function useWebPhone() {
 
   const addLog = useCallback((message: string, type: 'info' | 'success' | 'warn' | 'error') => {
     setLogs((prev) => [...prev.slice(-99), { message, type, time: new Date().toLocaleTimeString() }]);
+  }, []);
+
+  /**
+   * The remote audio the phone reports. The phone reports it twice in a call (the early media,
+   * then again around the same track once answered): the second report is not a new stream
+   * when the audio track is the same (sameAudioTracks), so the audio element keeps its source
+   * and the sound is not cut at the start of the call.
+   */
+  const acceptRemoteStream = useCallback((stream: MediaStream) => {
+    setRemoteStream((current) => (sameAudioTracks(current, stream) ? current : stream));
   }, []);
 
   /** Reads `GET /api/webrtc/config`. The full refresh (the start-up fetch, the retry button)
@@ -234,7 +245,7 @@ export function useWebPhone() {
           setActiveCallRemoteName(resolvedNameRef.current || info.callerName || '');
           setIncomingCall(null);
           const phone = phoneRef.current;
-          if (phone) phone.acceptIncomingCall((stream) => setRemoteStream(stream));
+          if (phone) phone.acceptIncomingCall(acceptRemoteStream);
         },
         reject: () => {
           setIncomingCall(null);
@@ -319,8 +330,8 @@ export function useWebPhone() {
     lookupContact(target).then((name) => {
       if (name && seq === callSeqRef.current) setActiveCallRemoteName(name);
     });
-    phone.makeCall(target, (stream) => setRemoteStream(stream));
-  }, [dialNumber, lastDialedNumber, lookupContact]);
+    phone.makeCall(target, acceptRemoteStream);
+  }, [dialNumber, lastDialedNumber, lookupContact, acceptRemoteStream]);
 
   const hangup = useCallback(() => {
     phoneRef.current?.hangup();

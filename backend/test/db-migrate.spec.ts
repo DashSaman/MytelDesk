@@ -86,6 +86,7 @@ describe('schema.sql', () => {
     expect(sql('pause_reasons')).toMatch(/code\s+VARCHAR\(64\)/);
     expect(sql('audit_log')).toMatch(/detail\s+MEDIUMTEXT/);
     expect(sql('call_vad')).toMatch(/uniqueid VARCHAR\(32\) NOT NULL UNIQUE/);
+    expect(sql('users')).toMatch(/webrtc ENUM\('yes', 'no', 'sidecar'\) DEFAULT 'no'/);
   });
 });
 
@@ -107,6 +108,7 @@ describe('applyColumnGuards', () => {
     webhook_deliveries: deliveryCols,
     contacts: { source: "enum('manual','api','crm')", external_id: 'varchar(128)' },
     analytics_fcr_settings: { callback_window_hours: 'smallint' },
+    users: { webrtc: "enum('yes','no','sidecar')" },
   };
 
   it("widens device_tokens.platform only while 'web' is missing", async () => {
@@ -163,6 +165,15 @@ describe('applyColumnGuards', () => {
       return { affectedRows: 0 };
     });
     expect(await mig.applyColumnGuards()).toEqual(["ALTER TABLE webhook_deliveries ADD COLUMN trigger_kind VARCHAR(16) NOT NULL DEFAULT 'hangup'"]);
+  });
+
+  it("gives users.webrtc room for 'sidecar' and reads an empty flag as not enabled", async () => {
+    schemaOf({ ...current, users: { webrtc: "enum('yes','no')" } });
+    ex.mockResolvedValue({ affectedRows: 0 });
+    expect(await mig.applyColumnGuards()).toEqual([
+      "ALTER TABLE users MODIFY webrtc ENUM('yes', 'no', 'sidecar') DEFAULT 'no'",
+      "UPDATE users SET webrtc = 'no' WHERE webrtc = ''",
+    ]);
   });
 
   it('skips a table that does not exist', async () => {

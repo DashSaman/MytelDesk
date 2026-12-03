@@ -27,14 +27,15 @@ jest.mock('../src/core/runtime', () => ({ runtime: { monitor: null } }));
 // An operator that signs in with its extension's SIP secret keeps the PBX's secret (users.controller).
 jest.mock('../src/core/extension-auth', () => ({ isExtensionSourced: jest.fn(async () => false) }));
 jest.mock('../src/services/dialplan', () => ({
-  reloadAsteriskSip: jest.fn(async () => true),
+  reloadAsteriskSipDetail: jest.fn(async () => ({ ok: true, error: null })),
+  applyNotDoneMessage: (outcome: { deferred?: boolean }, fallback: string) => (outcome && outcome.deferred ? 'put off until the line is free' : fallback),
   pbxApplyCommand: jest.fn(() => 'fwconsole reload'),
 }));
 
 import * as dbm from '../src/db/db-manager';
 import { isExtensionSourced } from '../src/core/extension-auth';
 import { runtime } from '../src/core/runtime';
-import { reloadAsteriskSip } from '../src/services/dialplan';
+import { reloadAsteriskSipDetail } from '../src/services/dialplan';
 import { AUTH_POLICY } from '../src/api/routing';
 import { UsersController } from '../src/api/routes/users.controller';
 
@@ -53,7 +54,7 @@ beforeEach(() => {
   mocked(dbm.extensionExistsInPbx).mockResolvedValue(true);
   mocked(dbm.setExtensionSecretInPbx).mockResolvedValue(true);
   mocked(dbm.setExtensionNameInPbx).mockResolvedValue(true);
-  mocked(reloadAsteriskSip).mockResolvedValue(true);
+  mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: true, error: null });
   mocked(isExtensionSourced).mockResolvedValue(false);
   (runtime as { monitor: unknown }).monitor = null;
 });
@@ -97,7 +98,7 @@ describe('create', () => {
     // The sign-in password is OpDesk's only: the extension keeps its SIP secret.
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
     expect(dbm.setExtensionNameInPbx).toHaveBeenCalledWith('100', 'Ann');
-    expect(reloadAsteriskSip).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
     expect(out.monitor_mode).toBe('whisper');
   });
 
@@ -108,7 +109,7 @@ describe('create', () => {
     await ctl.apiCreateUser(req({ body: { username: 'b', password: 'pw123456', monitor_mode: 'barge' } }));
     expect(mocked(dbm.createUser).mock.calls[1][2].monitorModes).toEqual(['barge']);
     // No extension: nothing to sync, no reload.
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test.each([
@@ -147,7 +148,7 @@ describe('update', () => {
     expect(dbm.updateUser).toHaveBeenCalledWith(7, expect.objectContaining({ password: 'newpass1' }));
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
     // Nothing reached the PBX, so nothing to reload.
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test('the SIP rules no longer apply to the sign-in password', async () => {
@@ -171,7 +172,7 @@ describe('update', () => {
     expect(ext).toBe('100');
     expect(secret).toMatch(/^[A-Za-z0-9]{16}$/);
     expect(secret).not.toBe('newpass1');
-    expect(reloadAsteriskSip).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
     expect((r as { auditDetail?: { sip_locked_extensions?: unknown } }).auditDetail?.sip_locked_extensions).toEqual(['100']);
   });
 
@@ -179,13 +180,13 @@ describe('update', () => {
     await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { extension: '101', name: 'Ann' } }));
     expect(mocked(dbm.setExtensionSecretInPbx).mock.calls.map((c) => c[0])).toEqual(['100']);
     expect(dbm.setExtensionNameInPbx).toHaveBeenCalledWith('101', 'Ann');
-    expect(reloadAsteriskSip).toHaveBeenCalledTimes(1); // one reload for both
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1); // one reload for both
   });
 
   test('re-saving the same extension touches no secret', async () => {
     await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { extension: '100', role: 'agent' } }));
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test('deactivating replaces the secret of the extension they keep; reactivating does not', async () => {
@@ -201,26 +202,26 @@ describe('update', () => {
     mocked(isExtensionSourced).mockResolvedValue(true);
     await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { is_active: false } }));
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     jest.clearAllMocks();
     mocked(isExtensionSourced).mockResolvedValue(true);
     mocked(dbm.getUserById).mockResolvedValue({ ...USER });
     await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { extension: '' } }));
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test('an extension already gone from the PBX is skipped, not an error', async () => {
     mocked(dbm.extensionExistsInPbx).mockResolvedValue(false);
     await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { extension: '' } }));
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test.each([
     ['the secret write fails', () => mocked(dbm.setExtensionSecretInPbx).mockResolvedValue(false), /SIP password of extension 100 could not be replaced/],
     ['the PBX database is unreachable', () => mocked(dbm.extensionExistsInPbx).mockResolvedValue(null), /SIP password of extension 100 could not be replaced/],
-    ['the reload fails', () => mocked(reloadAsteriskSip).mockResolvedValue(false), /PBX reload failed \(run 'fwconsole reload'\)/],
+    ['the reload fails', () => mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'reload failed' }), /PBX reload failed \(run 'fwconsole reload'\)/],
   ])('a save that misses the PBX is a 502 that says so (%s)', async (_label, arrange, message) => {
     arrange();
     const err = await ctl.apiUpdateUser(req({ params: { user_id: '7' }, body: { extension: '' } })).catch((e) => e);
@@ -280,7 +281,7 @@ describe('delete', () => {
     mocked(dbm.deleteUser).mockResolvedValueOnce(true);
     await ctl.apiDeleteUser(req({ params: { user_id: '7' } }));
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test('deleting an operator that signs in with its extension\'s SIP secret rotates nothing: the secret is the PBX\'s', async () => {
@@ -289,7 +290,7 @@ describe('delete', () => {
     const r = req({ params: { user_id: '7' } });
     expect(await ctl.apiDeleteUser(r)).toEqual({ ok: true });
     expect(dbm.setExtensionSecretInPbx).not.toHaveBeenCalled();
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     expect((r as { auditDetail?: unknown }).auditDetail).toEqual({ deleted: { id: 7, username: 'ann', extension: '100', role: 'supervisor' } });
   });
 
@@ -303,7 +304,7 @@ describe('delete', () => {
     });
     // The deleted person's secret no longer works on their extension.
     expect(mocked(dbm.setExtensionSecretInPbx).mock.calls.map((c) => c[0])).toEqual(['100']);
-    expect(reloadAsteriskSip).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
     await expect(ctl.apiDeleteUser(req({ params: { user_id: '7' } }))).rejects.toMatchObject({ status: 500, message: 'Failed to delete user' });
     mocked(dbm.getUserById).mockResolvedValue(null);
     await expect(ctl.apiDeleteUser(req({ params: { user_id: '7' } }))).rejects.toMatchObject({ status: 404 });

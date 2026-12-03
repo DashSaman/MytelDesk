@@ -220,16 +220,24 @@ test('the softphone views never render the SIP identity (a sidecar id like 2w is
  }
 });
 
-// ── Locales: the ten softphone.webrtc texts in all six languages ──────────
-const WEBRTC_KEYS=['autoDisabled','identityChanged','pendingApply','provisionFailed','readyNow','retry','shadow','sharedExtension','title','unknown'];
+// ── Locales: the twelve softphone.webrtc texts in all six languages ────────
+const WEBRTC_KEYS=['autoDisabled','busyLine','identityChanged','pendingApply','provisionFailed','readyNow','retry','shadow','sharedExtension','title','unknown','websocketServer'];
 const locale=lang=>JSON.parse(fs.readFileSync(path.join(frontend,'src/i18n/locales',lang,'translation.json'),'utf8')).softphone?.webrtc;
-test('all six locales carry the ten softphone.webrtc texts as non-empty strings',()=>{
+test('all six locales carry the twelve softphone.webrtc texts as non-empty strings',()=>{
  for(const lang of ['ar','en','es','fa','pt','uk']){
   const webrtc=locale(lang);
   assert.ok(webrtc,`${lang} has softphone.webrtc`);
-  assert.deepEqual(Object.keys(webrtc),WEBRTC_KEYS,`${lang} has exactly the ten keys, alphabetical`);
+  assert.deepEqual(Object.keys(webrtc),WEBRTC_KEYS,`${lang} has exactly the twelve keys, alphabetical`);
   for(const key of WEBRTC_KEYS)assert.ok(typeof webrtc[key]==='string'&&webrtc[key].trim()!=='',`${lang}.${key} is a non-empty string`);
  }
+});
+test('every notice code the server documents has its text (the 1.3.0 codes included)',()=>{
+ const codes=Object.keys(webrtc().WEBRTC_NOTICE_KEYS).map(code=>code.split('.')[1]).sort();
+ // identityChanged, readyNow, retry and title are the phone's own texts, not server codes.
+ const own=['identityChanged','readyNow','retry','title'];
+ assert.deepEqual(codes,WEBRTC_KEYS.filter(key=>!own.includes(key)));
+ assert.equal(webrtc().WEBRTC_NOTICE_KEYS['webrtc.busyLine'],'softphone.webrtc.busyLine');
+ assert.equal(webrtc().WEBRTC_NOTICE_KEYS['webrtc.websocketServer'],'softphone.webrtc.websocketServer');
 });
 test('the identity-changed line is word for word the canonical English and Persian one',()=>{
  assert.equal(locale('en').identityChanged,"The browser phone's registration identity changed; registering again with the new one.");

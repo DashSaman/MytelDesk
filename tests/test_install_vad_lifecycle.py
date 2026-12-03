@@ -15,6 +15,17 @@ spec=importlib.util.spec_from_file_location('install_vad_lifecycle',Path(__file_
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 REAL_WAIT_HEALTH = mod.wait_health
 REAL_VERIFY_PROXY = mod.verify_proxy
+# The module table of the healthy host this fixture stands for: PJSIP serves the SIP WebSocket and chan_sip is
+# not loaded, so nothing competes for it and the installer writes no block there. Hosts with chan_sip are the
+# subject of test_install_sip_websocket.py.
+MODULE_HEADER='Module                         Description                              Use Count    Status      Support Level\n'
+MODULES=(('res_pjsip_transport_websocket.so','PJSIP WebSocket Transport Support','Running'),)
+
+
+def module_show(pattern):
+    """What the fake Asterisk answers to `module show like <pattern>`."""
+    rows=[row for row in MODULES if pattern in row[0]]
+    return MODULE_HEADER+''.join('{:<30} {:<40} {:<8} {:<11} core\n'.format(name,description,0,status) for name,description,status in rows)+'{} modules loaded\n'.format(len(rows))
 
 
 class VadInstallLifecycle(unittest.TestCase):
@@ -45,7 +56,9 @@ class VadInstallLifecycle(unittest.TestCase):
             text=''
             if argv[:2]==['asterisk','-V']:text='Asterisk 20.12.0'
             elif argv[:2]==['httpd','-M']:text='proxy_module\nproxy_http_module\nproxy_wstunnel_module'
-            elif argv[:2]==['asterisk','-rx']:text='Manager (AMI): Yes'
+            elif argv[:2]==['asterisk','-rx']:
+                text='Manager (AMI): Yes'
+                if argv[2].startswith('module show like '):text=module_show(argv[2][len('module show like '):])
             elif '-e' in argv:text='$2b$12$'+'x'*53
             return SimpleNamespace(stdout=text,returncode=0,stderr='')
         def node(_bundle):
@@ -366,9 +379,11 @@ class VadInstallLifecycle(unittest.TestCase):
         with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
         lines=output.getvalue().splitlines()
         self.assertEqual(re.findall(r'^OK: ([a-z_]+)$',output.getvalue(),re.M),
-            ['service','health','database','schema','httpd','proxy','vad','recording','webrtc_http','webrtc_transport','sip_ws_upgrade',
+            ['service','health','database','schema','httpd','proxy','vad','recording','webrtc_http','webrtc_transport','sip_websocket_server','chan_sip_jitterbuffer','sip_ws_upgrade',
              'dtls_certificate','pjsip_custom_writable','ami_pjsip_reload','db_grants'])
         self.assertTrue(lines[-1].startswith('OK: service, local health'),lines[-1])
+        # The summary names the server of the SIP WebSocket between the WebSocket path and the DTLS certificate.
+        self.assertIn('WebSocket path, SIP WebSocket server, DTLS certificate',lines[-1])
         self.assertTrue(lines[-1].endswith(' https://pbx.example/MytellDesk/'),lines[-1])
         mod.verify_app.assert_called_once_with('fake',mock.ANY,'myteldesk')
         # The certificate check gets the root password proven once above and the Desk database name.
@@ -394,7 +409,7 @@ class VadInstallLifecycle(unittest.TestCase):
         readme=(Path(__file__).resolve().parents[1]/'docs'/'guide.fa.md').read_text(encoding='utf-8')
         sample=[line for line in readme.splitlines() if line.startswith('OK: ')]
         actual=[line.replace('https://pbx.example/MytellDesk/','https://pbx.example.com/MytellDesk/') for line in output.getvalue().splitlines()]
-        self.assertEqual(len(sample),16,sample)
+        self.assertEqual(len(sample),18,sample)
         self.assertEqual(actual,sample)
 
     def test_doctor_never_prints_the_root_password(self):

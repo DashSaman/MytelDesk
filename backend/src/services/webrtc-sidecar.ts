@@ -58,8 +58,14 @@ export const SIDECAR_SECRET_LENGTH = 24;
 
 const DEFAULT_CONF = '/etc/asterisk/pjsip_custom.conf';
 const SECRET_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-/** The codec list verified with the endpoint. */
+/**
+ * The codec list of every sidecar endpoint, in priority order. Narrowband first, the list verified
+ * with the endpoint on Asterisk 20.12.0, until the Desk has learned which codecs Asterisk has:
+ * services/webrtc-readiness then calls setSidecarCodecs with the wideband-first list
+ * (browserCodecList), and the next write gives every sidecar in the block that list.
+ */
 const SIDECAR_CODECS = 'ulaw,alaw,g722,opus';
+let sidecarCodecs = SIDECAR_CODECS;
 /** The comment line in front of every group of the block: `; 2w`. */
 const GROUP_HEADING = /^; (\d+)w$/;
 
@@ -170,6 +176,21 @@ export function sidecarCallerId(extension: string, name: string): string {
 }
 
 /**
+ * The codec list every sidecar endpoint is written with (browserCodecList in
+ * services/webrtc-readiness). Only lowercase codec names separated by commas reach the file:
+ * anything else keeps the list as it is.
+ */
+export function setSidecarCodecs(codecs: readonly string[]): void {
+  const names = codecs.map((codec) => String(codec ?? '').trim().toLowerCase()).filter((codec) => /^[a-z0-9_]+$/.test(codec));
+  if (names.length) sidecarCodecs = names.join(',');
+}
+
+/** The codec list sidecar endpoints are written with now. */
+export function sidecarCodecList(): string {
+  return sidecarCodecs;
+}
+
+/**
  * The group of one sidecar: its comment line, then the endpoint, auth and AOR sections exactly as
  * verified on Asterisk 20 -- twenty keys in the endpoint, in that order -- each section followed
  * by one empty line.
@@ -182,7 +203,7 @@ export function renderSidecarGroup(group: SidecarGroup): string {
     'type=endpoint',
     `context=${group.context}`,
     'disallow=all',
-    `allow=${SIDECAR_CODECS}`,
+    `allow=${sidecarCodecs}`,
     'ice_support=yes',
     'use_avpf=yes',
     'rtcp_mux=yes',

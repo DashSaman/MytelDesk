@@ -33,6 +33,7 @@ import { getLogger, pyStr } from '../core/logger';
 import { pyFloat, truthy } from '../core/py';
 import * as dbm from '../db/db-manager';
 import { commandAllowed, refused } from '../core/shadow';
+import { amiAction } from './sip-push';
 
 const log = getLogger('services.dialplan');
 
@@ -310,11 +311,155 @@ async function findAmportal(): Promise<string | null> {
 export interface ReloadOutcome {
   ok: boolean;
   error: string | null;
+  /**
+   * Nothing was run because calls were active and the line did not become free in time. The
+   * change stays saved and the apply is tried again in the background (scheduleDeferredApply).
+   */
+  deferred?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// The line must be free
+// ---------------------------------------------------------------------------
+
+/** How long an apply waits for the line to be free before it is put off (seconds). */
+export const QUIET_LINE_WAIT_SECONDS = 45;
+/** Seconds between two looks at the line while an apply waits. */
+export const QUIET_LINE_POLL_SECONDS = 5;
+/** How often a put-off apply looks for a free line, and after how long it gives up (seconds). */
+export const DEFERRED_APPLY_POLL_SECONDS = 15;
+export const DEFERRED_APPLY_MAX_SECONDS = 30 * 60;
+
+/**
+ * The channel count of `core show channels count` ("12 active channels"), or null when the
+ * text does not say it. Pure.
+ */
+export function parseActiveChannelCount(text: unknown): number | null {
+  const found = String(text ?? '').match(/(\d+)\s+active channel/i);
+  return found ? Number(found[1]) : null;
 }
 
 /**
- * Apply PBX configuration (SIP/WebRTC changes made in the PBX database) and say what came
- * of it.
+ * How many channels Asterisk has up right now, read over AMI; null when it cannot be told
+ * (no AMI, a late answer). Applying the configuration reloads Asterisk under those calls and
+ * cuts their audio -- measured on the owner's server on 2026-12-01, where four applies landed
+ * in the middle of live calls -- so this is what an apply waits on.
+ */
+export async function activeChannelCount(timeout = 3.0): Promise<number | null> {
+  const res = await amiAction('Command', { Command: 'core show channels count' }, timeout);
+  if (res === null || res.response === null) return null;
+  // Asterisk 14+ answers the output in the Output field; older ones in the legacy body.
+  const text = [res.response, ...(Array.isArray(res.events) ? res.events : [])].map((m) => JSON.stringify(m)).join('\n');
+  return parseActiveChannelCount(text);
+}
+
+export interface QuietLine {
+  /** The apply may run: no channel is up, or the count could not be told (the apply then runs as it always did). */
+  quiet: boolean;
+  /** Seconds spent waiting; 0 when the line was free at once. */
+  waitedSeconds: number;
+  /** The last count read; null when it could not be told. */
+  channels: number | null;
+}
+
+function sleepSeconds(seconds: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, seconds * 1000);
+  });
+}
+
+/**
+ * Wait for a line without calls, looking again every `pollSeconds` until `waitSeconds` have
+ * passed. Quiet at once when the count cannot be told: nothing was read that could judge the line.
+ */
+export async function waitForQuietLine(
+  waitSeconds: number = QUIET_LINE_WAIT_SECONDS,
+  pollSeconds: number = QUIET_LINE_POLL_SECONDS,
+): Promise<QuietLine> {
+  const started = Date.now();
+  for (;;) {
+    const channels = await activeChannelCount();
+    if (channels === null || channels === 0) return { quiet: true, waitedSeconds: (Date.now() - started) / 1000, channels };
+    if ((Date.now() - started) / 1000 >= waitSeconds) return { quiet: false, waitedSeconds: (Date.now() - started) / 1000, channels };
+    await sleepSeconds(pollSeconds);
+  }
+}
+
+/** What an apply that was put off means to a user. */
+export const DEFERRED_APPLY_MESSAGE =
+  'Calls are active on the PBX, so the change was saved and is applied as soon as the line is free.';
+
+/** The message of an apply that did not happen: the put-off sentence, else the caller's own. */
+export function applyNotDoneMessage(outcome: ReloadOutcome, fallback: string): string {
+  return outcome.deferred ? DEFERRED_APPLY_MESSAGE : fallback;
+}
+
+/** One put-off apply per PBX flavour: since when, and the timer that looks for a free line. */
+const deferredApplies = new Map<string, { since: number; timer: NodeJS.Timeout | null }>();
+
+/** The PBX flavours with a put-off apply (diagnostics and tests). */
+export function deferredApplyKinds(): string[] {
+  return [...deferredApplies.keys()];
+}
+
+/** Forget every put-off apply (tests). */
+export function clearDeferredApplies(): void {
+  for (const entry of deferredApplies.values()) if (entry.timer) clearTimeout(entry.timer);
+  deferredApplies.clear();
+}
+
+/**
+ * Try a put-off apply again once the line is free, every DEFERRED_APPLY_POLL_SECONDS, and give
+ * up after DEFERRED_APPLY_MAX_SECONDS (a later request asks for the apply again). One apply per
+ * PBX flavour at a time; the timer never keeps the process alive.
+ */
+export function scheduleDeferredApply(pbxType: string | null = null): void {
+  const kind = pbxKind(pbxType);
+  if (deferredApplies.has(kind)) return;
+  const entry: { since: number; timer: NodeJS.Timeout | null } = { since: Date.now(), timer: null };
+  deferredApplies.set(kind, entry);
+  const look = async (): Promise<void> => {
+    entry.timer = null;
+    const waited = (Date.now() - entry.since) / 1000;
+    if (waited >= DEFERRED_APPLY_MAX_SECONDS) {
+      deferredApplies.delete(kind);
+      log.warning('The put-off %s apply was not run: the line stayed busy for %d minutes', kind, Math.round(waited / 60));
+      return;
+    }
+    let channels: number | null = null;
+    try {
+      channels = await activeChannelCount();
+    } catch (e) {
+      log.debug('active channel count failed: %s', e);
+    }
+    // An unknown count is not a free line: the background apply only ever runs on a counted zero.
+    if (channels === 0) {
+      const outcome = await applyNow(kind);
+      if (outcome.ok) {
+        deferredApplies.delete(kind);
+        log.info('The put-off %s apply ran on a free line', kind);
+        return;
+      }
+      log.warning('The put-off %s apply failed: %s', kind, outcome.error);
+    }
+    if (!deferredApplies.has(kind)) return;
+    entry.timer = setTimeout(() => {
+      void look();
+    }, DEFERRED_APPLY_POLL_SECONDS * 1000);
+    entry.timer.unref();
+  };
+  entry.timer = setTimeout(() => {
+    void look();
+  }, DEFERRED_APPLY_POLL_SECONDS * 1000);
+  entry.timer.unref();
+}
+
+/**
+ * Apply PBX configuration (SIP/WebRTC changes made in the PBX database) and say what came of
+ * it -- only when no call is up: the apply waits for a free line (waitForQuietLine) and, when
+ * the line stays busy, is put off (`deferred`) and tried again in the background.
+ *
+ * What the apply runs:
  *   Issabel: standalone uses the native do_reload adapter and verifies completion;
  *            otherwise `amportal a r` (the GUI's "Apply Config": module_admin reload, which runs
  *            retrieve_conf and reloads Asterisk); without amportal,
@@ -325,8 +470,30 @@ export interface ReloadOutcome {
  * description of what went wrong, for callers that report the failure to a user. No stack
  * trace and no command line.
  */
-export async function reloadAsteriskSipDetail(pbxType: string | null = null): Promise<ReloadOutcome> {
+export async function reloadAsteriskSipDetail(
+  pbxType: string | null = null,
+  wait: { waitSeconds?: number; pollSeconds?: number } = {},
+): Promise<ReloadOutcome> {
   const kind = pbxKind(pbxType);
+  const line = await waitForQuietLine(wait.waitSeconds, wait.pollSeconds);
+  if (!line.quiet) {
+    log.warning('Not applying the %s configuration: %d channels are up after %d seconds; put off', kind, line.channels, Math.round(line.waitedSeconds));
+    scheduleDeferredApply(kind);
+    return { ok: false, error: DEFERRED_APPLY_MESSAGE, deferred: true };
+  }
+  if (line.waitedSeconds > 0) log.info('Waited %d seconds for a free line before applying the %s configuration', Math.round(line.waitedSeconds), kind);
+  const outcome = await applyNow(kind);
+  // Another request may have put the same apply off while this one waited; it has run now.
+  if (outcome.ok && deferredApplies.has(kind)) {
+    const entry = deferredApplies.get(kind);
+    if (entry?.timer) clearTimeout(entry.timer);
+    deferredApplies.delete(kind);
+  }
+  return outcome;
+}
+
+/** The apply itself, without the wait: one run of the PBX flavour's command. */
+async function applyNow(kind: PbxKind): Promise<ReloadOutcome> {
   try {
     let result: CompletedProcess;
     if (kind === 'issabel') {

@@ -47,6 +47,7 @@ jest.mock('../src/services/sip-push', () => ({
   setContactStatusListener: jest.fn(),
   start: jest.fn(),
   stop: jest.fn(),
+  amiAction: jest.fn(),
 }));
 // The sidecar step answers at once: no file, no astdb.
 jest.mock('../src/services/webrtc-sidecar', () => ({
@@ -54,6 +55,7 @@ jest.mock('../src/services/webrtc-sidecar', () => ({
   provisionSidecar: jest.fn(),
   removeSidecar: jest.fn(),
   pjsipReload: jest.fn(),
+  setSidecarCodecs: jest.fn(),
   sidecarName: jest.fn((ext: string) => `${ext}w`),
   assertSidecarAstdb: jest.fn(),
 }));

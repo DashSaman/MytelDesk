@@ -435,6 +435,7 @@
     },
     "webrtc": {
       "autoDisabled": "Automatic setup of browser calls is switched off. Ask the administrator to enable WebRTC for this extension.",
+      "busyLine": "The browser-call settings for this extension were saved. Calls are active on the PBX, so they are applied as soon as the line is free.",
       "identityChanged": "The browser phone's registration identity changed; registering again with the new one.",
       "pendingApply": "This extension is set up for browser calls, but the PBX has not applied the change yet. Try again in a moment.",
       "provisionFailed": "Setting up browser calls for this extension failed. Try again; if it keeps failing, give the administrator the details below.",
@@ -443,7 +444,8 @@
       "shadow": "The Desk runs read-only and cannot change PBX settings. Ask the administrator to enable WebRTC for this extension.",
       "sharedExtension": "This extension is also used by a desk phone or an app, so browser calls are off for it. Ask the administrator to separate them.",
       "title": "Browser calls unavailable",
-      "unknown": "It was not possible to check whether this extension supports browser calls. Try again or ask the administrator."
+      "unknown": "It was not possible to check whether this extension supports browser calls. Try again or ask the administrator.",
+      "websocketServer": "Browser calls cannot register on this PBX yet: its SIP WebSocket is served by the old SIP driver instead of PJSIP. Run the MytelDesk installer again; it hands the WebSocket to PJSIP."
     }
   },
   "users": {

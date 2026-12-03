@@ -46,9 +46,9 @@ import { monotonic } from '../core/py';
 import { shadowMode } from '../core/shadow';
 import * as dbm from '../db/db-manager';
 import { pbxApplyCommand, reloadAsteriskSipDetail } from './dialplan';
-import { endpointContacts, liveEndpointDetail } from './sip-push';
-import type { EndpointContact } from './sip-push';
-import { listSidecars, pjsipReload, provisionSidecar, removeSidecar, sidecarName } from './webrtc-sidecar';
+import { amiAction, endpointContacts, liveEndpointDetail } from './sip-push';
+import type { AmiActionResult, EndpointContact } from './sip-push';
+import { listSidecars, pjsipReload, provisionSidecar, removeSidecar, setSidecarCodecs, sidecarName } from './webrtc-sidecar';
 
 const log = getLogger('services.webrtc_readiness');
 
@@ -111,7 +111,15 @@ export interface EndpointFacts {
 export type ContactClass = 'browser-only' | 'mixed' | 'unknown';
 
 /** One strict write plus one apply: done, or failed at a named stage with the error text. */
-export type ProvisionOutcome = { ok: true } | { ok: false; stage: 'write' | 'apply'; error: string };
+export type ProvisionOutcome =
+  | { ok: true }
+  | {
+      ok: false;
+      stage: 'write' | 'apply';
+      error: string;
+      /** The apply was put off because calls were active (dialplan reloadAsteriskSipDetail). */
+      deferred?: boolean;
+    };
 
 export interface EnsureInput {
   extension: string;
@@ -147,6 +155,8 @@ export const NOTICE = {
   shadow: 'webrtc.shadow',
   provisionFailed: 'webrtc.provisionFailed',
   pendingApply: 'webrtc.pendingApply',
+  busyLine: 'webrtc.busyLine',
+  websocketServer: 'webrtc.websocketServer',
 } as const;
 
 /** Audio codecs a browser can offer; an endpoint needs at least one of them. */
@@ -331,6 +341,143 @@ export function hasBrowserCodec(codecs: readonly string[] | null | undefined): b
   return (codecs ?? []).some((c) => BROWSER_AUDIO_CODECS.includes(c));
 }
 
+// ---------------------------------------------------------------------------
+// Codecs: the widest audio Asterisk and the other side can carry
+// ---------------------------------------------------------------------------
+// Asterisk answers a browser's offer with the first codec of the ENDPOINT's allow list the offer
+// also has, whatever the browser put first (codec_prefs_incoming_offer = prefer:pending). So the
+// endpoint's order decides the width of the audio: with Issabel's list (ulaw,alaw,gsm,opus,g729)
+// every browser call was narrowband, browser to browser too -- measured on the owner's server
+// (2026-12-03): 64 kbit/s G.711 at 8 kHz, where the same browsers and the same Asterisk carry
+// Opus at 48 kHz. The Desk puts the wideband codecs it has first on every endpoint a browser
+// registers on.
+
+/** The browsers' wideband codecs, best first. */
+export const WIDEBAND_BROWSER_CODECS: readonly string[] = ['opus', 'g722'];
+/** The order of the codec list the Desk writes for a browser endpoint. */
+export const BROWSER_CODEC_ORDER: readonly string[] = ['opus', 'g722', 'ulaw', 'alaw'];
+/** The list written before 1.3.0, db-manager's BROWSER_CODEC_LIST: the write says nothing when it would be this one. */
+const DEFAULT_BROWSER_CODECS = 'ulaw,alaw,g722,opus';
+
+/**
+ * The codec list the Desk writes when an endpoint has no codec a browser can offer: wideband
+ * first, each codec only when Asterisk has it. With no fact about Asterisk's codecs (null or
+ * empty) the list of before 1.3.0, narrowband first.
+ */
+export function browserCodecList(available: readonly string[] | null | undefined): string[] {
+  if (!available || available.length === 0) return ['ulaw', 'alaw', 'g722', 'opus'];
+  const list = BROWSER_CODEC_ORDER.filter((codec) => available.includes(codec));
+  return list.length ? list : ['ulaw', 'alaw'];
+}
+
+/**
+ * An endpoint's codec list with its wideband codecs -- those Asterisk has -- moved to the
+ * front; every other codec keeps its place, so nothing the administrator allowed is lost. The
+ * same list when nothing would change, and the list unchanged when Asterisk's codecs are unknown.
+ */
+export function widebandFirst(codecs: readonly string[], available: readonly string[] | null | undefined): string[] {
+  const current = [...(codecs ?? [])];
+  if (!available) return current;
+  const wide = current.filter((codec) => WIDEBAND_BROWSER_CODECS.includes(codec) && available.includes(codec));
+  if (!wide.length) return current;
+  return [...wide, ...current.filter((codec) => !wide.includes(codec))];
+}
+
+/** True when widebandFirst would change the endpoint's list. */
+export function codecsOutdated(codecs: readonly string[], available: readonly string[] | null | undefined): boolean {
+  const next = widebandFirst(codecs, available);
+  return next.length !== codecs.length || next.some((codec, i) => codec !== codecs[i]);
+}
+
+/**
+ * The names of the audio codecs in the output of `core show codecs audio`
+ * (`audio    opus       48000/2   (Opus Codec)`), lowercase; empty when the text names none. Pure.
+ */
+export function parseAudioCodecs(text: string): string[] {
+  const names: string[] = [];
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    const found = line.match(/^\s*audio\s+([a-z0-9_]+)\s+\d+\s*\/\s*\d+/i);
+    if (found && !names.includes(found[1].toLowerCase())) names.push(found[1].toLowerCase());
+  }
+  return names;
+}
+
+/** How long the codec list of Asterisk is reused before it is read again (seconds). */
+export const CODEC_CACHE_SECONDS = 60;
+let codecsRead: { at: number; codecs: string[] | null } | null = null;
+
+/** Forget the codec list read from Asterisk (the tests call it). */
+export function resetCodecCache(): void {
+  codecsRead = null;
+}
+
+/**
+ * Which audio codecs Asterisk has (lowercase names), read over AMI and reused for
+ * CODEC_CACHE_SECONDS; null when it cannot be told (no AMI, a late answer, a reply without the
+ * listing). The browser endpoints are then written with the list of before 1.3.0.
+ */
+export async function asteriskAudioCodecs(): Promise<string[] | null> {
+  if (codecsRead && monotonic() - codecsRead.at < CODEC_CACHE_SECONDS) return codecsRead.codecs;
+  const res = await amiAction('Command', { Command: 'core show codecs audio' }, 8);
+  const output = commandOutput(res);
+  const codecs = output.length ? parseAudioCodecs(output.join('\n')) : null;
+  codecsRead = { at: monotonic(), codecs: codecs && codecs.length ? codecs : null };
+  return codecsRead.codecs;
+}
+
+/** The lines of a CLI reply over AMI: `Output` once (one line) or several times; nothing when there is none. */
+function commandOutput(res: AmiActionResult | null): string[] {
+  const output: unknown = res && res.response ? res.response.Output : undefined;
+  if (Array.isArray(output)) return output.map((line) => String(line));
+  return output === undefined || output === null ? [] : [String(output)];
+}
+
+// ---------------------------------------------------------------------------
+// The SIP WebSocket server: PJSIP's, or the old driver's
+// ---------------------------------------------------------------------------
+// One Asterisk has one handler for the WebSocket sub-protocol `sip`, and chan_sip and PJSIP both
+// ask for it: whichever module loads first keeps it, and that order differs from host to host.
+// Where chan_sip kept it (measured on the owner's second server, 2026-12-03: Issabel 5, Asterisk
+// 18.23.1, `websocket_enabled=yes` in sip_general_additional.conf) `res_pjsip_transport_websocket`
+// declines to load, and chan_sip answers every browser REGISTER on a PJSIP endpoint with 403.
+// The installer hands the WebSocket to PJSIP (installer ensure_pjsip_websocket); this read makes
+// the Desk say so instead of reporting an endpoint ready that no browser can register on.
+
+export type WebsocketServer = 'pjsip' | 'other' | 'unknown';
+
+/**
+ * Which module serves the SIP WebSocket, from the output of `module show like
+ * res_pjsip_transport_websocket`: 'pjsip' when PJSIP's WebSocket transport is running, 'other'
+ * when the listing names it and it is not (not loaded, or declined because chan_sip took the
+ * sub-protocol), 'unknown' when no module line is there. Pure.
+ */
+export function parseWebsocketModuleState(text: string): WebsocketServer {
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    if (!/res_pjsip_transport_websocket\.so/.test(line)) continue;
+    if (/Not Running/i.test(line)) return 'other';
+    return /\bRunning\b/i.test(line) ? 'pjsip' : 'other';
+  }
+  return 'unknown';
+}
+
+/** How long the answer about the SIP WebSocket server is reused before it is read again (seconds). */
+export const WEBSOCKET_SERVER_CACHE_SECONDS = 30;
+let serverRead: { at: number; server: WebsocketServer } | null = null;
+
+/**
+ * Which module serves the SIP WebSocket, read over AMI and reused for
+ * WEBSOCKET_SERVER_CACHE_SECONDS; 'unknown' when it cannot be told (no AMI, a late answer), and
+ * nothing is then judged.
+ */
+export async function sipWebsocketServer(): Promise<WebsocketServer> {
+  if (serverRead && monotonic() - serverRead.at < WEBSOCKET_SERVER_CACHE_SECONDS) return serverRead.server;
+  const res = await amiAction('Command', { Command: 'module show like res_pjsip_transport_websocket' }, 5);
+  const output = commandOutput(res);
+  const server = output.length ? parseWebsocketModuleState(output.join('\n')) : 'unknown';
+  serverRead = { at: monotonic(), server };
+  return server;
+}
+
 /**
  * The `transport` parameter of a Contact URI, lowercased, or null when it has none (a
  * registration by IP). Parsed the way sip-push's parsePnParams does: angle brackets stripped,
@@ -435,14 +582,14 @@ export async function provisionExtensionWebrtc(
   extension: string,
   enabled: boolean,
   pbx: string | null,
-  opts: { fixCodecs: boolean },
+  opts: { fixCodecs: boolean; codecs?: string },
 ): Promise<ProvisionOutcome> {
   if (shadowMode()) {
     // The callers refuse first; this is the last line of defence for the one function that writes.
     log.error('WebRTC write for extension %s refused: this Desk instance runs in shadow mode', extension);
     return { ok: false, stage: 'write', error: 'shadow mode: this Desk instance never changes the PBX' };
   }
-  const written = await dbm.writeExtensionWebrtc(extension, enabled, pbx, { fixCodecs: opts.fixCodecs });
+  const written = await dbm.writeExtensionWebrtc(extension, enabled, pbx, { fixCodecs: opts.fixCodecs, codecs: opts.codecs });
   if (!written.ok) {
     log.error('WebRTC write for extension %s failed: %s', extension, written.error);
     return { ok: false, stage: 'write', error: written.error };
@@ -451,7 +598,7 @@ export async function provisionExtensionWebrtc(
   const applied = await reloadAsteriskSipDetail(pbx);
   if (!applied.ok) {
     log.error('WebRTC settings for extension %s were written but the PBX did not apply them: %s', extension, applied.error);
-    return { ok: false, stage: 'apply', error: applied.error ?? 'no details' };
+    return { ok: false, stage: 'apply', error: applied.error ?? 'no details', ...(applied.deferred ? { deferred: true } : {}) };
   }
   log.info('WebRTC settings for extension %s written and applied', extension);
   return { ok: true };
@@ -472,10 +619,13 @@ const inflight = new Map<string, Promise<EnsureResult>>();
 /** extension -> the last failed or not-yet-live outcome, answered again inside the retry window. */
 const remembered = new Map<string, Remembered>();
 
-/** Forget the in-flight runs, the remembered outcomes and the one-time transports-file notice (the tests call it). */
+/** Forget the in-flight runs, the remembered outcomes, the codec list read from Asterisk and the one-time transports-file notice (the tests call it). */
 export function resetProvisioningState(): void {
   inflight.clear();
   remembered.clear();
+  codecUpgradeWaiting.clear();
+  resetCodecCache();
+  serverRead = null;
   transportsUnreadable = false;
 }
 
@@ -485,6 +635,18 @@ function ready(source: ReadinessSource): EnsureResult {
 
 function notReady(provisioning: WebrtcProvisioning, n: WebrtcNotice | null, source: ReadinessSource): EnsureResult {
   return { webrtc_ready: false, provisioning, notice: n, source, sidecar: null };
+}
+
+/** The answer on a host where chan_sip, the old driver, serves the SIP WebSocket: no browser can register. */
+function websocketServerBlocked(source: ReadinessSource): EnsureResult {
+  return notReady(
+    'blocked',
+    notice(
+      NOTICE.websocketServer,
+      'The SIP WebSocket of this PBX is served by chan_sip, the old SIP driver, instead of PJSIP, so no browser can register. Run the MytelDesk installer again: it hands the WebSocket to PJSIP.',
+    ),
+    source,
+  );
 }
 
 /**
@@ -582,18 +744,37 @@ async function provision(
   trigger: Trigger = 'webrtc-config',
 ): Promise<EnsureResult> {
   // Which codecs the endpoint offers: the live Allow list when it has one, else the profile's
-  // allow row (read here when the database fallback did not), else the PBX-wide list.
+  // allow row (read here when the database fallback did not), else the PBX-wide list. `allow` is
+  // written when none of them is a browser's, with the list browserCodecList makes for the codecs
+  // Asterisk has; and when the browser's wideband codecs are not in front, with that same list
+  // in front of the codecs the endpoint already has (widebandFirst). Without a fact about
+  // Asterisk's codecs the write is the one of before 1.3.0 (BROWSER_CODEC_LIST, no `codecs`).
+  const available = await asteriskAudioCodecs();
+  const list = (codecs: readonly string[]): string[] =>
+    !hasBrowserCodec(codecs) ? browserCodecList(available) : widebandFirst(codecs, available);
   let fixCodecs: boolean;
+  let codecs: string | undefined;
   if (liveCodecs.length) {
-    fixCodecs = !hasBrowserCodec(liveCodecs);
+    fixCodecs = !hasBrowserCodec(liveCodecs) || codecsOutdated(liveCodecs, available);
+    if (fixCodecs) codecs = list(liveCodecs).join(',');
   } else {
     const own = profile === undefined ? await dbm.getExtensionSipProfile(ext) : profile;
     fixCodecs = await codecsNeedFix(own);
+    if (fixCodecs) codecs = list(parseCodecList(own ? own.allow : '')).join(',');
   }
+  if (codecs === DEFAULT_BROWSER_CODECS) codecs = undefined;
 
-  const outcome = await provisionExtensionWebrtc(ext, true, pbx, { fixCodecs });
+  const outcome = await provisionExtensionWebrtc(ext, true, pbx, { fixCodecs, ...(fixCodecs && codecs ? { codecs } : {}) });
   let result: EnsureResult;
-  if (!outcome.ok) {
+  if (!outcome.ok && outcome.stage === 'apply' && outcome.deferred) {
+    // Saved, and applied by the Desk itself once no call is up (dialplan scheduleDeferredApply):
+    // not a failure, and not something an administrator has to run by hand.
+    result = notReady(
+      'pending_apply',
+      notice(NOTICE.busyLine, 'The WebRTC settings were saved. Calls are active on the PBX, so they are applied as soon as the line is free.'),
+      source,
+    );
+  } else if (!outcome.ok) {
     // An administrator who asked for the change gets the extension and the command to run; a
     // signed-in agent gets the short sentence.
     const message =
@@ -650,6 +831,9 @@ async function provisionSidecarTier(
   actor: EnsureInput['actor'],
   trigger: Trigger = 'webrtc-config',
 ): Promise<EnsureResult> {
+  // The companion endpoint offers the wideband codecs first once the Desk knows which codecs
+  // Asterisk has; a sidecar written with another list is written again with this one.
+  setSidecarCodecs(browserCodecList(await asteriskAudioCodecs()));
   // The companion endpoint copies the dial plan context and the mailboxes of the main endpoint,
   // and shows the Desk user's display name (else the number) as its caller id name.
   const dial = (await dbm.getExtensionDialContext(ext)) ?? { context: null, mailboxes: null };
@@ -846,6 +1030,9 @@ export async function setExtensionWebrtcManual(extension: string, enabled: boole
   if (shadowMode()) {
     return notReady('blocked', notice(NOTICE.shadow, 'This Desk instance runs in shadow mode and never changes the PBX.'), 'none');
   }
+  // chan_sip, the old driver, serves the SIP WebSocket (sipWebsocketServer): whatever the toggle
+  // would write, no browser can register on it. The installer is the way out, and the answer says so.
+  if ((await sipWebsocketServer()) === 'other') return websocketServerBlocked('none');
   const running = inflight.get(ext);
   if (running) return running;
 
@@ -870,6 +1057,14 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
       await dbm.setUsersWebrtcFlag(ext, 'no');
     } else {
       const outcome = await provisionExtensionWebrtc(ext, false, pbx, { fixCodecs: false });
+      if (!outcome.ok && outcome.stage === 'apply' && outcome.deferred) {
+        // Written off, applied by the Desk once no call is up: said as pending, not as a failure.
+        return notReady(
+          'pending_apply',
+          notice(NOTICE.busyLine, 'The WebRTC settings were saved. Calls are active on the PBX, so they are applied as soon as the line is free.'),
+          'none',
+        );
+      }
       if (!outcome.ok) {
         return notReady('failed', notice(NOTICE.provisionFailed, toggleWriteFailure(ext, outcome.stage, pbx), sanitizeError(outcome.error)), 'none');
       }
@@ -932,12 +1127,96 @@ async function readyEndpoint(ext: string, pbx: string | null, actor: EnsureInput
   return runAttempt(ext, 'live', actor, () => restoreSharedExtension(ext, pbx, 'live', actor, 'webrtc-config'));
 }
 
+/** How long a codec upgrade whose apply was put off or failed is left alone before it is asked for again. */
+export const CODEC_UPGRADE_RETRY_SECONDS = 300;
+/** extension -> when its codec upgrade last did not complete. */
+const codecUpgradeWaiting = new Map<string, number>();
+
+/**
+ * The codec upgrade of a ready endpoint that Asterisk has not shown yet is not asked for again
+ * before CODEC_UPGRADE_RETRY_SECONDS: the line was busy or the apply failed, the endpoint works
+ * as it is, and the put-off apply runs on its own once no call is up.
+ */
+function codecUpgradeWaits(ext: string): boolean {
+  const at = codecUpgradeWaiting.get(ext);
+  return at !== undefined && monotonic() - at < CODEC_UPGRADE_RETRY_SECONDS;
+}
+
+/**
+ * A ready endpoint a browser registers on alone (tier 1) keeps the codec order Asterisk loaded:
+ * Issabel's own list, narrowband first. Write the list wideband first (widebandFirst), apply, and
+ * read the endpoint again. The answer stays ready whatever the apply did -- the endpoint carries
+ * calls as it is, only the width of its audio is still the old one.
+ */
+async function upgradeEndpointCodecs(
+  ext: string,
+  pbx: string | null,
+  codecs: readonly string[],
+  available: string[] | null,
+  actor: EnsureInput['actor'],
+): Promise<EnsureResult> {
+  const wanted = widebandFirst(codecs, available);
+  if (!(await dbm.setExtensionCodecsInPbx(ext, wanted.join(',')))) {
+    log.error('The codecs of extension %s were not updated in the PBX (wanted %s)', ext, wanted.join(','));
+    codecUpgradeWaiting.set(ext, monotonic());
+    return ready('live');
+  }
+  const applied = await reloadAsteriskSipDetail(pbx);
+  if (!applied.ok) {
+    log.warning('The codecs of extension %s were saved (%s), but the PBX did not apply them: %s', ext, wanted.join(','), applied.error);
+    codecUpgradeWaiting.set(ext, monotonic());
+    return ready('live');
+  }
+  const after = await liveEndpointDetail(ext);
+  const now = after ? readinessFromLiveDetail(after) : null;
+  if (now && isWebRTCReady(now, loadTransportProtocols()) && !codecsOutdated(now.codecs, available)) {
+    codecUpgradeWaiting.delete(ext);
+    log.info('Codecs of extension %s are now wideband first: %s', ext, now.codecs.join(','));
+  } else {
+    codecUpgradeWaiting.set(ext, monotonic());
+    log.warning('The codecs of extension %s were saved (%s), but Asterisk shows %s', ext, wanted.join(','), now ? now.codecs.join(',') : 'nothing');
+  }
+  return ready('live');
+}
+
+/**
+ * Step 1a of ensureExtensionWebrtc for a ready endpoint: when the browser's wideband codecs
+ * Asterisk has are not in front of its list, the list is rewritten once (upgradeEndpointCodecs).
+ * Null when nothing is to do, or when it is not asked for again yet.
+ *
+ * An extension with a sidecar answers the sidecar, whose codecs provisionSidecarTier writes; an
+ * endpoint a desk phone or a mobile app sits on is not rewritten. Both are decided here, before
+ * the one-run rule: readyEndpoint applies that rule itself, and a run waiting on its own entry
+ * would never answer.
+ */
+async function upgradeCodecsIfOutdated(
+  ext: string,
+  pbx: string | null,
+  codecs: readonly string[],
+  actor: EnsureInput['actor'],
+): Promise<EnsureResult | null> {
+  if (shadowMode() || (await autoProvisionDisabled())) return null;
+  if (codecUpgradeWaits(ext)) return null;
+  if ((await listSidecars()).some((g) => g.extension === ext)) return null;
+  const contacts = await endpointContacts(ext);
+  // Not on a guess either: the devices on the endpoint could not be read.
+  if (contacts === null || classifyContacts(contacts) !== 'browser-only') return null;
+  const available = await asteriskAudioCodecs();
+  if (!codecsOutdated(codecs, available)) return null;
+  return runAttempt(ext, 'live', actor, () => upgradeEndpointCodecs(ext, pbx, codecs, available, actor));
+}
+
 /**
  * The readiness answer for one extension, provisioning it when that is allowed:
  *
+ *  0. chan_sip, the old SIP driver, serves the SIP WebSocket (sipWebsocketServer): no browser can
+ *     register, whatever the endpoint says. Blocked, with the installer as the way out. Asked
+ *     first, and never in shadow mode, which answers about itself.
  *  1. Live endpoint (AMI), media and transport: the browser registers over a WebSocket, and
  *     an endpoint pinned to a non-WebSocket transport cannot be sent a single request. Not
- *     ready -> step 4. Ready -> step 1b.
+ *     ready -> step 4. Ready -> step 1a.
+ *  1a. Ready: the codec order wideband first for an endpoint a browser registers on alone
+ *      (upgradeCodecsIfOutdated). The answer stays ready whatever the apply did. Then step 1b.
  *  1b. Ready, unless the extension is shared: an extension that already has a sidecar answers
  *      the sidecar whatever is registered now; a desk phone or mobile app registered on the
  *      endpoint gets its plain profile written back first (restoreSharedExtension) and the
@@ -967,6 +1246,13 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   const ext = String(input.extension ?? '').trim();
   const pbx = input.pbx ?? null;
 
+  // 0. chan_sip, the old driver, serves the SIP WebSocket, so nothing this Desk writes makes a
+  // browser register (see sipWebsocketServer). A short answer, before anything is read or written.
+  if (!(await shadowMode()) && (await sipWebsocketServer()) === 'other') {
+    const detail = await liveEndpointDetail(ext);
+    return websocketServerBlocked(detail ? 'live' : 'database');
+  }
+
   // 1. What Asterisk loaded, with the transports it names: the file is read once per request.
   const protocols = loadTransportProtocols();
   const detail = await liveEndpointDetail(ext);
@@ -977,7 +1263,12 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   let legacy = false;
   if (detail) {
     liveFacts = readinessFromLiveDetail(detail);
-    if (isWebRTCReady(liveFacts, protocols)) return readyEndpoint(ext, pbx, input.actor);
+    if (isWebRTCReady(liveFacts, protocols)) {
+      // Step 1a: the codec order, wideband first, for an endpoint a browser registers on alone.
+      const upgraded = await upgradeCodecsIfOutdated(ext, pbx, liveFacts.codecs, input.actor);
+      if (upgraded) return upgraded;
+      return readyEndpoint(ext, pbx, input.actor);
+    }
     liveCodecs = liveFacts.codecs;
     source = 'live';
   } else {

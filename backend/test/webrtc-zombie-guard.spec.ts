@@ -23,6 +23,7 @@ jest.mock('../src/services/sip-push', () => ({
   liveEndpointDetail: jest.fn(),
   endpointContacts: jest.fn(),
   setContactStatusListener: jest.fn(),
+  amiAction: jest.fn(),
 }));
 // The browser sidecar module: the sweep reads the sidecar's block and re-asserts its astdb keys.
 jest.mock('../src/services/webrtc-sidecar', () => ({

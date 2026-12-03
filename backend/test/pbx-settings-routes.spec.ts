@@ -70,7 +70,8 @@ jest.mock('../src/db/db-manager', () => ({
   }),
 }));
 jest.mock('../src/services/dialplan', () => ({
-  reloadAsteriskSip: jest.fn(async () => true),
+  reloadAsteriskSipDetail: jest.fn(async () => ({ ok: true, error: null })),
+  applyNotDoneMessage: (outcome: { deferred?: boolean }, fallback: string) => (outcome && outcome.deferred ? 'put off until the line is free' : fallback),
   pbxKind: (pbx: string | null) => ((pbx || '').trim().toLowerCase() === 'issabel' ? 'issabel' : 'freepbx'),
   pbxApplyCommand: (pbx: string | null) => ((pbx || '').trim().toLowerCase() === 'issabel' ? 'amportal a r' : 'fwconsole reload'),
   settingOn: (x: unknown) => ['true', '1', 'yes'].includes(String(x ?? '').toLowerCase()),
@@ -80,7 +81,7 @@ jest.mock('../src/services/dialplan', () => ({
   enableSipTls: jest.fn(async () => true),
   disableSipTls: jest.fn(async () => true),
 }));
-jest.mock('../src/services/sip-push', () => ({ publicHost: jest.fn(async () => '') }));
+jest.mock('../src/services/sip-push', () => ({ publicHost: jest.fn(async () => ''), amiAction: jest.fn() }));
 
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
@@ -88,7 +89,7 @@ import { PbxController } from '../src/api/routes/pbx.controller';
 import { generateSipSecret, SoftphoneController } from '../src/api/routes/softphone.controller';
 import { SIP_SECRET_RULE } from '../src/api/shared';
 import * as dbm from '../src/db/db-manager';
-import { reloadAsteriskSip } from '../src/services/dialplan';
+import { reloadAsteriskSipDetail } from '../src/services/dialplan';
 import { nestApp } from './helpers/nest-app';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
@@ -134,13 +135,13 @@ describe('codecs', () => {
     expect(r.body.data.codecs).toEqual(['ulaw', 'opus', 'g722']);
     expect(r.body.data.available.slice(0, 3)).toEqual(['ulaw', 'opus', 'g722']);
     expect(state.writes).toEqual([['ulaw', 'opus', 'g722']]);
-    expect(reloadAsteriskSip).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
   });
 
   test('PUT with an unchanged list skips the write and the reload', async () => {
     expect((await putCodecs([...CURRENT])).status).toBe(200);
     expect(state.writes).toEqual([]);
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test.each([
@@ -155,10 +156,17 @@ describe('codecs', () => {
   });
 
   test('PUT reports a failed reload with the command for this PBX', async () => {
-    mocked(reloadAsteriskSip).mockResolvedValueOnce(false);
+    mocked(reloadAsteriskSipDetail).mockResolvedValueOnce({ ok: false, error: 'reload failed' });
     const r = await putCodecs(['opus']);
     expect(r.status).toBe(502);
     expect(r.body.error.message).toBe("Codecs saved, but the PBX reload failed. Run 'fwconsole reload'.");
+  });
+
+  test('PUT while calls are up: saved, and said as put off rather than failed', async () => {
+    mocked(reloadAsteriskSipDetail).mockResolvedValueOnce({ ok: false, error: 'calls are active', deferred: true });
+    const r = await putCodecs(['opus']);
+    expect(r.status).toBe(502);
+    expect(r.body.error.message).toBe('put off until the line is free');
   });
 
   test('Issabel keeps codecs per peer: both routes are 404', async () => {
@@ -198,7 +206,7 @@ describe('SIP secret', () => {
     const r = await http().put('/api/settings/extensions/100/credentials').send({ password: '  s3cret-pass  ' });
     expect(r.status).toBe(200);
     expect(dbm.setExtensionSecretInPbx).toHaveBeenCalledWith('100', 's3cret-pass');
-    expect(reloadAsteriskSip).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
     expect(r.body).toEqual({ username: '100', password: 's3cret-pass', name: 'Ann', webrtc: 'yes', max_contacts: 1 });
   });
 
@@ -230,7 +238,7 @@ describe('SIP secret', () => {
     state.exists = true;
     mocked(dbm.setExtensionSecretInPbx).mockResolvedValueOnce(false);
     expect((await http().put('/api/settings/extensions/100/credentials').send({ regenerate: true })).status).toBe(502);
-    expect(reloadAsteriskSip).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 
   test('is admin only', async () => {

@@ -8,7 +8,7 @@ import { runtime } from '../../core/runtime';
 import { isExtensionSourced } from '../../core/extension-auth';
 import * as dbm from '../../db/db-manager';
 import type { Row } from '../../db/pool';
-import { pbxApplyCommand, reloadAsteriskSip } from '../../services/dialplan';
+import { applyNotDoneMessage, pbxApplyCommand, reloadAsteriskSipDetail } from '../../services/dialplan';
 import { HttpError } from '../http-error';
 import { Auth, Delete, Get, Post, Put, principal } from '../routing';
 import { parseBody, pInt, v } from '../validation';
@@ -119,7 +119,8 @@ async function applyToPbx(opts: { nameExt?: string | null; name?: string | null;
   }
   if (changed) {
     const pbx = await pbxSetting();
-    if (!(await reloadAsteriskSip(pbx))) problems.push(`the PBX reload failed (run '${pbxApplyCommand(pbx)}')`);
+    const applied = await reloadAsteriskSipDetail(pbx);
+    if (!applied.ok) problems.push(applyNotDoneMessage(applied, `the PBX reload failed (run '${pbxApplyCommand(pbx)}')`));
   }
   return problems;
 }

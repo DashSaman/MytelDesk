@@ -36,6 +36,11 @@ import * as readiness from '../src/services/webrtc-readiness';
 import * as sidecar from '../src/services/webrtc-sidecar';
 
 const mocked = (fn: unknown) => fn as jest.Mock;
+/** The two read-only CLI listings the readiness answer starts with (the WebSocket server, the codecs). */
+const READ_COMMANDS = ['module show like res_pjsip_transport_websocket', 'core show codecs audio'];
+/** The AMI calls that change anything: every call but the two read-only listings. */
+const writes = () =>
+  (amiAction as jest.Mock).mock.calls.filter((c) => !(c[0] === 'Command' && READ_COMMANDS.includes(String(c[1]?.Command))));
 const BEGIN = sidecar.SIDECAR_BEGIN;
 const END = sidecar.SIDECAR_END;
 const PEM = '/etc/asterisk/keys/asterisk.pem';
@@ -395,7 +400,7 @@ describe('provisionSidecar', () => {
     fs.writeFileSync(confPath, '');
     const out = await sidecar.provisionSidecar('2', OPTS);
     expect(out).toEqual({ ok: true, written: true, secret: SECRET_24 });
-    expect(mocked(amiAction).mock.calls).toEqual([
+    expect(writes()).toEqual([
       ['Command', { Command: 'pjsip reload' }, 15], // the reload waits up to 15 seconds
       ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
       ['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2&2w' }],
@@ -433,7 +438,7 @@ describe('provisionSidecar', () => {
     mocked(amiAction).mockClear();
     const second = await sidecar.provisionSidecar('2', OPTS);
     expect(second).toEqual({ ok: true, written: false, secret: (first as { secret: string }).secret });
-    expect(mocked(amiAction).mock.calls.map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']);
+    expect(writes().map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']);
     expect(fileText()).toBe(text);
     expect(fs.readdirSync(tmpDir)).toEqual(['pjsip_custom.conf']);
   });
@@ -443,7 +448,7 @@ describe('provisionSidecar', () => {
     astdb.set('AMPUSER/2/device', '2');
     mocked(amiAction).mockClear();
     expect(await sidecar.assertSidecarAstdb('2')).toEqual({ ok: true, repaired: 1 });
-    expect(mocked(amiAction).mock.calls).toEqual([
+    expect(writes()).toEqual([
       ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
       ['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2&2w' }],
       ['DBGet', { Family: 'DEVICE', Key: '2w/dial' }],
@@ -552,7 +557,7 @@ describe('provisionSidecar', () => {
     expect(fileText()).toBe(before);
     expect(fs.readdirSync(tmpDir)).toEqual(['pjsip_custom.conf']); // no temporary file left
     // Nothing ran after the failed write: no reload, no astdb action.
-    expect(amiAction).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
   });
 
   test('a failed write into a directory the Desk may not change is the FreePBX case: write, never success', async () => {
@@ -560,7 +565,7 @@ describe('provisionSidecar', () => {
     expect(await sidecar.provisionSidecar('2', OPTS)).toEqual({ ok: false, stage: 'write', error: `cannot write ${confPath}` });
     expect(fs.existsSync(confPath)).toBe(false);
     expect(fs.readdirSync(tmpDir)).toEqual([]);
-    expect(mocked(amiAction)).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
   });
 
   test('a file that exists but cannot be read is never replaced', async () => {
@@ -569,7 +574,7 @@ describe('provisionSidecar', () => {
     expect(await sidecar.removeSidecar('2')).toMatchObject({ ok: false, stage: 'write', error: `cannot read ${confPath}` });
     expect(fs.statSync(confPath).isDirectory()).toBe(true);
     expect(fs.readdirSync(tmpDir)).toEqual(['pjsip_custom.conf']);
-    expect(mocked(amiAction)).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
   });
 
   test('an extension that is not purely numeric is refused before any read', async () => {
@@ -577,7 +582,7 @@ describe('provisionSidecar', () => {
       expect(await sidecar.provisionSidecar(ext, OPTS)).toEqual({ ok: false, stage: 'write', error: 'extension must be numeric' });
       expect(await sidecar.removeSidecar(ext)).toEqual({ ok: false, stage: 'write', error: 'extension must be numeric' });
     }
-    expect(mocked(amiAction)).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
     expect(fs.existsSync(confPath)).toBe(false);
     // Around the digits, whitespace is not part of the number.
     await sidecar.provisionSidecar(' 2 ', OPTS);
@@ -625,7 +630,7 @@ describe('removeSidecar', () => {
     astdb.set('AMPUSER/2/device', '2&2w&5');
     mocked(amiAction).mockClear();
     expect(await sidecar.removeSidecar('2')).toEqual({ ok: true, written: true, secret: '' });
-    expect(mocked(amiAction).mock.calls).toEqual([
+    expect(writes()).toEqual([
       ['Command', { Command: 'pjsip reload' }, 15], // the reload waits up to 15 seconds
       ['DBDelTree', { Family: 'DEVICE', Key: '2w' }],
       ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
@@ -660,7 +665,7 @@ describe('removeSidecar', () => {
     mocked(amiAction).mockClear();
     expect(await sidecar.removeSidecar('2')).toEqual({ ok: true, written: false, secret: '' });
     expect(fileText()).toBe(cleared);
-    expect(mocked(amiAction).mock.calls).toEqual([
+    expect(writes()).toEqual([
       ['DBDelTree', { Family: 'DEVICE', Key: '2w' }],
       ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
     ]);
@@ -669,13 +674,13 @@ describe('removeSidecar', () => {
 
   test('an absent device list needs no restore', async () => {
     expect(await sidecar.releaseSidecarAstdb('2')).toBe(true);
-    expect(mocked(amiAction).mock.calls).toEqual([
+    expect(writes()).toEqual([
       ['DBDelTree', { Family: 'DEVICE', Key: '2w' }],
       ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
     ]);
     astdb.set('AMPUSER/2/device', '2'); // Issabel already rewrote it
     expect(await sidecar.releaseSidecarAstdb('2')).toBe(true);
-    expect(mocked(amiAction).mock.calls.filter((c) => c[0] === 'DBPut')).toEqual([]);
+    expect(writes().filter((c) => c[0] === 'DBPut')).toEqual([]);
   });
 
   test('a refused DBDelTree answers the astdb stage with the reason, after the group was removed and reloaded', async () => {
@@ -745,7 +750,7 @@ describe('sidecar tier selection', () => {
       sidecar: null,
     });
     expect(fs.existsSync(confPath)).toBe(false);
-    expect(amiAction).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
     expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
   });
 
@@ -757,7 +762,7 @@ describe('sidecar tier selection', () => {
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'yes');
     expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
     expect(fs.existsSync(confPath)).toBe(false);
-    expect(amiAction).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
   });
 
   test('a sidecar reload failure is a failure: failed, remembered, the flag untouched', async () => {
@@ -775,7 +780,7 @@ describe('sidecar tier selection', () => {
     expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
     // Remembered: the next request does not reload again at once.
     expect(await ensure()).toEqual(out);
-    expect(mocked(amiAction).mock.calls.filter((c) => c[0] === 'Command')).toHaveLength(1);
+    expect(writes().filter((c) => c[0] === 'Command')).toHaveLength(1);
   });
 
   test('a sidecar Asterisk has not loaded is a failure with its own message', async () => {
@@ -786,7 +791,7 @@ describe('sidecar tier selection', () => {
     expect(out.notice?.code).toBe('webrtc.provisionFailed');
     expect(out.notice?.message).toBe('The browser sidecar was saved, but Asterisk has not loaded it yet.');
     // Something was written, so the write's reload already ran: no second one.
-    expect(mocked(amiAction).mock.calls.filter((c) => c[0] === 'Command')).toHaveLength(1);
+    expect(writes().filter((c) => c[0] === 'Command')).toHaveLength(1);
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'sidecar');
   });
 
@@ -798,7 +803,7 @@ describe('sidecar tier selection', () => {
     mocked(liveEndpointDetail).mockResolvedValue({ ...MAIN_PLAIN });
     const out = await ensure();
     expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'failed' });
-    expect(mocked(amiAction).mock.calls.map((c) => c[0])).toEqual([
+    expect(writes().map((c) => c[0])).toEqual([
       'Command', // the write
       'DBGet', 'DBPut', 'DBGet', 'DBPut', 'DBGet', 'DBPut', 'DBGet', 'DBPut', 'DBGet', 'DBPut',
       'DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet', // the second call: a steady astdb
@@ -816,7 +821,7 @@ describe('sidecar tier selection', () => {
       mocked(endpointContacts).mockResolvedValue([DESK_PHONE]);
       expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'blocked', notice: { code: 'webrtc.shadow' }, sidecar: null });
       expect(fs.existsSync(confPath)).toBe(false);
-      expect(amiAction).not.toHaveBeenCalled();
+      expect(writes()).toEqual([]);
       expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
     } finally {
       delete process.env.OPDESK_SHADOW;
@@ -837,7 +842,7 @@ describe('sidecar tier selection', () => {
     expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     expect(fileText()).toBe(text);
     // Only the astdb keys were read; nothing was reloaded.
-    expect(mocked(amiAction).mock.calls.map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']);
+    expect(writes().map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']);
   });
 
   test('Issabel rewrote the device list: the next config request repairs it with one write', async () => {
@@ -847,8 +852,8 @@ describe('sidecar tier selection', () => {
     readiness.resetProvisioningState();
     mocked(amiAction).mockClear();
     expect(await ensure()).toMatchObject({ webrtc_ready: true, provisioning: 'sidecar' });
-    expect(mocked(amiAction).mock.calls.filter((c) => c[0] === 'DBPut')).toEqual([['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2&2w' }]]);
+    expect(writes().filter((c) => c[0] === 'DBPut')).toEqual([['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2&2w' }]]);
     expect(astdb.get('AMPUSER/2/device')).toBe('2&2w');
-    expect(mocked(amiAction).mock.calls.some((c) => c[0] === 'Command')).toBe(false);
+    expect(writes().some((c) => c[0] === 'Command')).toBe(false);
   });
 });

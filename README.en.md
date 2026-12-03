@@ -29,6 +29,9 @@ MytelDesk is a web operator desk for an existing Issabel PBX: a browser softphon
 - 🗣 **Speech analysis:** speech and silence detection on the server's own CPU, with no external service.
 - 👥 **Sign-in with the Issabel account:** panel users sign in with their own account; the extensions and their live status are read from Issabel directly.
 - 🔑 **Every extension signs in with its own password:** an extension number with the extension's own SIP password opens that extension's desk; the operator account is created at the first sign-in, so nobody has to add it by hand.
+- 📱 **Extensions on the old SIP driver:** extensions created on chan_sip get browser calls too; the installer hands the SIP WebSocket to PJSIP itself and the health check shows it.
+- 🎵 **Wideband audio:** on the browser's path the wideband codecs (Opus, G.722) come first; browser-to-browser calls connect in wideband, and wherever the other side has no wideband codec the PBX converts.
+- ⏸ **No configuration applied under a live call:** the Desk never applies the PBX configuration while a call is up; it waits for the calls to end, then applies.
 - 🔐 **Three roles:** administrator, supervisor and operator, each with its own access.
 - 🛠 **Simple installation and maintenance:** one-command install, update, rollback, health check and removal.
 

@@ -1,7 +1,8 @@
 """MytelDesk standalone installer. Python 3.6+, standard library only.
 
 Code is immutable and root-owned; the service runs as the PBX asterisk user.
-The installer owns one database/account, AMI include, Apache prefix and unit.
+The installer owns one database/account, AMI include, Apache prefix and unit, and one block in
+chan_sip's custom file that leaves the SIP WebSocket to PJSIP (a chan_sip reload, never a restart).
 It does not restart Asterisk, rewrite trunks, or replace the PBX runtime.
 """
 import argparse
@@ -29,6 +30,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from host import detect_platform, read_key_values, render_apache, render_legacy_apache, render_systemd, validate_public_url, missing_grants
 from host import http_server_bound, transport_protocols, ami_write_classes
+from host import module_show_status, websocket_disabled_block, without_websocket_disabled_block, chan_sip_websocket_phone_count, chan_sip_jitter_warning
 from vad import ensure_vad, doctor_vad
 from recording import prepare as prepare_recording_module, from_intent as recording_from_intent, apply_native as apply_native_recording, for_restore as recording_for_restore
 
@@ -53,6 +55,17 @@ LEGACY_KEEP = ('JWT_SECRET', 'OPDESK_BRIDGE_PW', 'PORT', 'OPDESK_BIND_HOST', 'AS
 SIDECAR_BEGIN = b'; BEGIN MytellDesk browser sidecar (do not edit inside this block)'
 SIDECAR_END = b'; END MytellDesk browser sidecar'
 SIDECAR_HEADING = re.compile(rb'^; ([0-9]{1,16})w$')
+# The PJSIP module that serves the SIP WebSocket the browser phone registers over, and chan_sip, the
+# old SIP driver Issabel 5 loads beside it: with websocket_enabled=yes (the line Issabel writes) it
+# registers the same `sip` sub-protocol, and whichever module is loaded first keeps it.
+PJSIP_WEBSOCKET_MODULE = 'res_pjsip_transport_websocket'
+CHAN_SIP_MODULE = 'chan_sip'
+# The note on the journal entry of a run that moved the SIP WebSocket from chan_sip to PJSIP. Undoing such a
+# run gives the WebSocket back (the transport is unloaded, chan_sip is reloaded). Undoing a run that only wrote
+# the block for the next Asterisk start restores the file and changes nothing live.
+WEBSOCKET_TAKEOVER = 'chan_sip gave the SIP WebSocket to PJSIP in this run'
+# The chan_sip files a peer with a WebSocket transport can be written in, besides Issabel's sip table.
+CHAN_SIP_CUSTOM_FILES = ('sip_custom.conf', 'sip_additional.conf', 'sip_custom_post.conf', 'sip_registrations_custom.conf')
 
 
 def digest(path):
@@ -213,7 +226,7 @@ class Transaction:
         self.directory = Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S-'), dir=str(parent)))
         self.entries = []
 
-    def write(self, path, data, mode=0o644, uid=0, gid=0):
+    def write(self, path, data, mode=0o644, uid=0, gid=0, note=None):
         path = Path(path)
         if path.is_symlink(): raise ValueError('Configuration symlink refused')
         entry = {'path': str(path), 'before': None}
@@ -223,6 +236,8 @@ class Transaction:
             entry.update(before=str(backup), mode=stat.S_IMODE(info.st_mode), uid=info.st_uid, gid=info.st_gid)
         content = data.encode('utf-8') if isinstance(data, str) else data
         entry['after'] = hashlib.sha256(content).hexdigest()
+        # Why the file was written. Only a path that undoes more than files reads it back (undo_pjsip_websocket).
+        if note is not None: entry['note'] = note
         self.entries.append(entry)
         # Journal before replacing the target, so termination can be recovered.
         atomic(self.directory / 'journal.json', json.dumps(self.entries, indent=2))
@@ -300,6 +315,9 @@ def recover_pending(state):
     # disappears from Asterisk together with its file.
     if legacy and any(entry['path'] == str(AMI) for entry in entries):
         run(['asterisk', '-rx', 'manager reload'], check=False)
+    # A run that was interrupted after it moved the SIP WebSocket from chan_sip to PJSIP is undone as a whole:
+    # the block is out of the file again, so the transport goes and chan_sip registers the WebSocket.
+    undo_pjsip_websocket(entries)
     if recording:
         recording.after_restore()
         apply_native_recording(recording.release, run)
@@ -335,6 +353,9 @@ def check_managed_files(state):
         # Environment is operator configuration. Upgrades merge its current
         # values; transaction/rollback journals still guard concurrent changes.
         if path == ENV:
+            continue
+        # So is chan_sip's custom file: the installer only ever appends its own block to what is there.
+        if path == sip_general_custom():
             continue
         if path.is_symlink() or not path.is_file() or digest(path) != expected:
             raise RuntimeError('Managed configuration changed; reconcile shared include/service/proxy changes before upgrading')
@@ -628,7 +649,7 @@ def ensure_runtime(bundle, fetch=None):
     return runtime / 'bin/node'
 
 
-def progress(number, message, total=9):
+def progress(number, message, total=10):
     print('[{}/{}] {}'.format(number, total, message), flush=True)
 
 
@@ -972,7 +993,7 @@ def restore_legacy(legacy):
     wait_health()
 
 
-def return_to_legacy(legacy, entries, recording, previous_current):
+def return_to_legacy(legacy, entries, recording, previous_current, websocket_taken=False):
     # The automatic return of a failed adoption: the installer's own files go, the
     # 1.1.0-era unit, environment and Apache configuration come back and the previous unit
     # serves again. Mirrors the rollback of a failed install.
@@ -987,6 +1008,8 @@ def return_to_legacy(legacy, entries, recording, previous_current):
     # then disappears from Asterisk together with its file.
     if any(entry['path'] == str(AMI) for entry in entries):
         run(['asterisk', '-rx', 'manager reload'], check=False)
+    # The SIP WebSocket is what it was before the adoption, the file first.
+    undo_pjsip_websocket(entries, websocket_taken)
     recording.after_restore()
     apply_native_recording(recording.release, run)
     restore_current(previous_current)
@@ -1042,6 +1065,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
                    pending_journal=str(transaction.directory / 'journal.json'), pending_current=previous_current,
                    pending_recording=recording.intent, pending_legacy=legacy)
     save_state(pending)
+    websocket_taken = False
     try:
         def recording_started():
             # The record must say that writes began before the first one does, or a crash right
@@ -1061,6 +1085,8 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
         # runs. Its include comes from manager.conf itself, so the file of the legacy
         # account stays as it is; the legacy account keeps serving the legacy unit.
         configure_ami(transaction, values, account, group, parent=Path('/etc/asterisk/manager.conf'))
+        # An adopted Desk has the browser phone too: its host may keep the SIP WebSocket with chan_sip.
+        websocket_taken = ensure_pjsip_websocket(transaction, password)
         progress(6, 'Starting MytelDesk and checking database/AMI readiness', total=7)
         run(['systemctl', 'enable', 'myteldesk']); run(['systemctl', 'restart', 'myteldesk']); wait_health()
         verify_app(password, release, database)
@@ -1072,11 +1098,13 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
                      owned_hashes={entry['path']: entry['after'] for entry in transaction.entries},
                      adopted_from={'unit': legacy['unit'], 'env': legacy['env'], 'release': legacy['release']},
                      previous={'legacy': legacy, 'release': legacy['release'], 'node': legacy['node'], 'version': legacy['version']})
+        # The Desk owns the WebSocket switch for as long as its block is in chan_sip's custom file, as after install().
+        if websocket_disabled_block(sip_general_custom_text()) is None: state['sip_websocket'] = 'pjsip'
         state['uninstall_journal'] = state['last_journal']; save_state(state)
     except BaseException as error:
         if recording.started:
             try:
-                return_to_legacy(legacy, transaction.entries, recording, previous_current)
+                return_to_legacy(legacy, transaction.entries, recording, previous_current, websocket_taken)
             except Exception as restore_error:
                 # The record stays: the next run recovers the host from it.
                 raise RuntimeError('Legacy adoption failed ({}); the automatic return to the previous unit failed too ({}); restore it from {}'.format(error, restore_error, transaction.directory))
@@ -1162,6 +1190,9 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
             doctor_vad(release, existing_values, run, service_user='asterisk')
             recording.doctor()
             wait_health(20); verify_app(password, release, existing_values.get('DB_OpDesk', 'myteldesk')); verify_proxy(public_url)
+            # The same release can still have to make PJSIP the server of the SIP WebSocket (the doctor says so);
+            # it is done before the host is called healthy.
+            ensure_pjsip_websocket_standalone(state, password)
             print('Already installed and healthy. URL: ' + public_url)
             return
     progress(4, 'Preparing dedicated secrets and database grants')
@@ -1215,6 +1246,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     state.update(pending_journal=str(transaction.directory / 'journal.json'), pending_current=previous_current,
                  pending_recording=recording.intent)
     save_state(state)
+    websocket_taken = False
     try:
         def recording_started():
             state['pending_recording'] = recording.intent
@@ -1226,7 +1258,9 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         progress(5, 'Adding isolated loopback-only AMI account')
         # An adopted installation includes the account from manager.conf itself, as adopt_legacy() did.
         configure_ami(transaction, values, account, group, parent=Path('/etc/asterisk/manager.conf') if adopted else None)
-        progress(6, 'Configuring unprivileged service and scoped Apache proxy')
+        progress(6, 'Making PJSIP the server of the SIP WebSocket')
+        websocket_taken = ensure_pjsip_websocket(transaction, password)
+        progress(7, 'Configuring unprivileged service and scoped Apache proxy')
         transaction.write(UNIT, service_unit(node, release))
         # An adopted host keeps serving the routes of its 1.1.0-era Apache file.
         transaction.write(PROXY, render_apache() + (render_legacy_apache() if adopted else ''))
@@ -1235,7 +1269,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         # SELinux state and firewall policy stay owned by the PBX administrator.
         # Default Issabel policy permits proxying; enforcing hosts must authorize it.
         run(['systemctl', 'daemon-reload'])
-        progress(7, 'Starting MytelDesk and checking database/AMI readiness')
+        progress(8, 'Starting MytelDesk and checking database/AMI readiness')
         run(['systemctl', 'enable', 'myteldesk'])
         run(['systemctl', 'restart', 'myteldesk'])
         # A cold first boot can spend several minutes loading Node modules and
@@ -1247,7 +1281,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         doctor_vad(release, values, run, service_user='asterisk')
         apply_native_recording(release, run)
         recording.doctor()
-        progress(8, 'Activating Apache configuration')
+        progress(9, 'Activating Apache configuration')
         run(['systemctl', 'reload', 'httpd'])
         wait_proxy_after_reload(public_url)
         activate_current(release)
@@ -1255,6 +1289,11 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
             state['previous'] = {k: previous[k] for k in ('version', 'tree', 'release', 'node', 'recording_module') if k in previous}
         state.update(status='ready', version=manifest['version'], tree=manifest['source_tree'], release=str(release), node=str(node), public_url=public_url,
                      last_journal=str(transaction.directory / 'journal.json'), recording_module=recording.record)
+        # The Desk owns the WebSocket switch for as long as its block is in chan_sip's custom file: read, not guessed.
+        if websocket_disabled_block(sip_general_custom_text()) is None:
+            state['sip_websocket'] = 'pjsip'
+        else:
+            state.pop('sip_websocket', None)
         if not state.get('uninstall_journal'):
             state['uninstall_journal'] = state['last_journal']
         state['owned_hashes'] = {entry['path']: entry['after'] for entry in transaction.entries}
@@ -1268,6 +1307,9 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         recording.before_restore()
         transaction.rollback()
         recording.after_restore()
+        # The SIP WebSocket is what it was before the run, the file first: chan_sip gets it back when this
+        # run moved it to PJSIP, or the transport goes when this run only loaded it.
+        undo_pjsip_websocket(transaction.entries, websocket_taken)
         apply_native_recording(release, run)
         restore_current(previous_current)
         save_state(previous)
@@ -1277,7 +1319,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         if was_active: run(['systemctl', 'start', 'myteldesk'], check=False)
         else: run(['systemctl', 'disable', 'myteldesk'], check=False)
         raise
-    progress(9, 'Installation verified: backend, database, Asterisk AMI and CPU voice analysis')
+    progress(10, 'Installation verified: backend, database, Asterisk AMI and CPU voice analysis')
     print('URL: ' + public_url)
     if admin_password:
         print('Administrator credentials: /etc/myteldesk/initial-admin.txt (root only). Read once and store securely.')
@@ -1333,6 +1375,8 @@ def doctor():
     report('recording', recording_doctor)
     report('webrtc_http', check_webrtc_http)
     report('webrtc_transport', check_webrtc_transport)
+    report('sip_websocket_server', check_sip_websocket_server)
+    report('chan_sip_jitterbuffer', check_chan_sip_jitterbuffer)
     report('sip_ws_upgrade', check_sip_ws_upgrade, state['public_url'])
     report('dtls_certificate', certificates)
     report('pjsip_custom_writable', check_pjsip_custom_writable)
@@ -1340,7 +1384,7 @@ def doctor():
     report('db_grants', check_db_grants, values)
     if failures:
         raise RuntimeError('{} doctor check(s) failed: '.format(len(failures)) + '; '.join(failures))
-    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate, PJSIP sidecar access and database grants. ' + state['public_url'])
+    emit('OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, SIP WebSocket server, DTLS certificate, PJSIP sidecar access and database grants. ' + state['public_url'])
 
 
 def release_has_sidecars(version):
@@ -1478,6 +1522,260 @@ def remove_browser_sidecars():
     return not problems
 
 
+# ---- The SIP WebSocket: PJSIP serves it, chan_sip gives it up ----
+
+def asterisk_module_status(module):
+    """"running", "not-running" or "missing": what Asterisk's module table says about one module."""
+    return module_show_status(asterisk_cli('module show like ' + module + '.so'), module)
+
+
+def sip_general_custom():
+    # Built here and not as a module constant, like the paths in configure_ami(): the tests map
+    # /etc/asterisk into a tree of their own.
+    return Path('/etc/asterisk/sip_general_custom.conf')
+
+
+def sip_general_custom_text():
+    """The content of /etc/asterisk/sip_general_custom.conf, '' when there is no file.
+
+    Decoded with surrogateescape and encoded back the same way, so bytes that are not UTF-8 (an
+    operator's comment in another encoding) survive the Desk's block byte for byte.
+    """
+    path = sip_general_custom()
+    return (path.read_bytes() if path.is_file() else b'').decode('utf-8', 'surrogateescape')
+
+
+def websocket_block_written(entries):
+    """True when a transaction journal has an entry for the Desk's chan_sip block file: that run wrote the block."""
+    return any(entry['path'] == str(sip_general_custom()) for entry in entries)
+
+
+def websocket_taken_over(entries):
+    """True when a transaction journal holds the block entry of a run that moved the SIP WebSocket from chan_sip to PJSIP."""
+    return any(entry['path'] == str(sip_general_custom()) and entry.get('note') == WEBSOCKET_TAKEOVER for entry in entries)
+
+
+def undo_pjsip_websocket(entries, taken=False):
+    """After the files of a failed or undone run were restored, the SIP WebSocket is what it was before that run.
+
+    A run that moved it from chan_sip to PJSIP (its block entry says so) gives it back: the transport is
+    unloaded and chan_sip reloads; a command that fails is one WARN line, never an error. A run that only
+    loaded the transport (`taken`) unloads it again: chan_sip is not loaded there, so nothing is reloaded.
+    A run that only wrote the block for the next Asterisk start changed nothing live: its file is back, and
+    that is all.
+    """
+    if websocket_taken_over(entries):
+        warn_websocket_hand_back(restore_chan_sip_websocket())
+    elif taken:
+        run(['asterisk', '-rx', 'module unload ' + PJSIP_WEBSOCKET_MODULE + '.so'], check=False)
+
+
+def count_chan_sip_websocket_phones(password):
+    """How many chan_sip peers register over a WebSocket: Issabel's sip table and chan_sip's own files."""
+    rows = mysql("SELECT id, data FROM asterisk.sip WHERE keyword='transport';", password)
+    texts = []
+    for name in CHAN_SIP_CUSTOM_FILES:
+        path = Path('/etc/asterisk') / name
+        if path.is_file(): texts.append(path.read_text(errors='replace'))
+    return chan_sip_websocket_phone_count(rows, texts)
+
+
+def write_websocket_block(transaction, content, note=None):
+    """Put the Desk's chan_sip block into /etc/asterisk/sip_general_custom.conf through `transaction`.
+
+    chan_sip reads the setting only through an include of that file. Without the include the block would be
+    written for nothing, so nothing is written at all and the file is not created. The file keeps its mode
+    and owner; one the Desk creates is asterisk:asterisk 0644, the identity of the AMI account file.
+    `note` is kept with the journal entry (see WEBSOCKET_TAKEOVER).
+    """
+    path = sip_general_custom()
+    main = Path('/etc/asterisk/sip.conf')
+    if not main.is_file() or not has_include(main.read_text(errors='replace'), path.name):
+        raise RuntimeError('/etc/asterisk/sip.conf does not include sip_general_custom.conf; chan_sip cannot be told to leave the SIP WebSocket to PJSIP')
+    import pwd, grp
+    account = pwd.getpwnam('asterisk'); group = grp.getgrnam('asterisk')
+    oldinfo = path.stat() if path.exists() else None
+    transaction.write(path, content.encode('utf-8', 'surrogateescape'), stat.S_IMODE(oldinfo.st_mode) if oldinfo else 0o644,
+                      oldinfo.st_uid if oldinfo else account.pw_uid, oldinfo.st_gid if oldinfo else group.gr_gid, note)
+
+
+def ensure_pjsip_websocket(transaction, password):
+    """Make PJSIP the server of the `sip` WebSocket the browser phone registers over (step 6 of install()).
+
+    The browser phone's endpoint is a PJSIP one; when chan_sip serves the WebSocket instead, every REGISTER
+    is answered 403 although the password is right. Returns True when this run changed the host live (the
+    transport was loaded, or chan_sip was reloaded to hand the WebSocket over) and False when the WebSocket
+    was PJSIP's before the run as it is after, whether or not the block was written for the next start.
+
+    - chan_sip is not running: nothing competes for the WebSocket. The transport is only loaded when it
+      does not run; with chan_sip gone the block would change nothing, so none is written.
+    - chan_sip is running and the transport is not: chan_sip owns the WebSocket. chan_sip phones that
+      register over it would lose their transport, so such a host is left as it is, with a warning.
+      Otherwise the Desk's block (websocket_enabled=no) goes into /etc/asterisk/sip_general_custom.conf
+      through `transaction`, `sip reload` makes chan_sip release the WebSocket (a configuration reload:
+      its phones stay registered) and the transport is loaded.
+    - chan_sip is running and the transport is: PJSIP owns the WebSocket now, but whichever module is
+      loaded first after the next Asterisk start owns it then. With no chan_sip phone on a WebSocket the
+      block goes in the same way, so that start keeps it with PJSIP; nothing is reloaded, nothing is
+      loaded, and the block only decides the next start.
+    With the block in the file chan_sip never asks for the WebSocket again at start, so the state survives
+    an Asterisk restart.
+    """
+    module = PJSIP_WEBSOCKET_MODULE
+    running = asterisk_module_status(module) == 'running'
+    if asterisk_module_status(CHAN_SIP_MODULE) != 'running':
+        if running:
+            return False
+        asterisk_cli('module load ' + module + '.so')
+        if asterisk_module_status(module) != 'running':
+            raise RuntimeError('res_pjsip_transport_websocket could not be loaded; the browser phone cannot register')
+        emit('Loaded the PJSIP WebSocket transport')
+        return True
+    # chan_sip is loaded. None means the block is already in the file.
+    content = websocket_disabled_block(sip_general_custom_text())
+    if running and content is None:
+        return False
+    phones = count_chan_sip_websocket_phones(password)
+    if phones:
+        if running:
+            emit('WARN: chan_sip WebSocket phones exist ({}); websocket_enabled=no was not written, so the next Asterisk restart may give the SIP WebSocket back to chan_sip. PJSIP serves it now.'.format(phones))
+        else:
+            emit('WARN: chan_sip WebSocket phones exist ({}); the SIP WebSocket was left with chan_sip and the browser phone cannot register until they are moved to PJSIP'.format(phones))
+        return False
+    if content is not None:
+        write_websocket_block(transaction, content, None if running else WEBSOCKET_TAKEOVER)
+    if running:
+        emit('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, so the next Asterisk restart keeps it with PJSIP. Nothing was reloaded.')
+        return False
+    # The order matters: chan_sip releases the `sip` sub-protocol first, then the transport takes it.
+    asterisk_cli('sip reload')
+    asterisk_cli('module load ' + module + '.so')
+    if asterisk_module_status(module) != 'running':
+        raise RuntimeError('PJSIP could not take over the SIP WebSocket; chan_sip still serves it (websocket_enabled)')
+    emit('PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no {} /etc/asterisk/sip_general_custom.conf)'.format('added to' if content is not None else 'was already in'))
+    # Said where it happened: the closing line of install() promises that Asterisk was not restarted, and
+    # this reload is not a restart.
+    emit('chan_sip was reloaded to hand the WebSocket to PJSIP: a configuration reload, not a restart; its phones stayed registered.')
+    return True
+
+
+def ensure_pjsip_websocket_standalone(state, password):
+    """ensure_pjsip_websocket() for a run that installs nothing: the same release is already healthy.
+
+    The doctor answers "run the installer again" when chan_sip has the SIP WebSocket, so the same release
+    must be able to move it to PJSIP too. The block goes through a transaction of its own; when nothing is
+    written its empty directory goes again, so a run with nothing to do leaves no backup behind. The state
+    key `sip_websocket` follows the block. A failure rolls the transaction back exactly like install() does,
+    WebSocket included, and raises: the host is not called healthy then.
+    """
+    transaction = Transaction()
+    taken = False
+    try:
+        taken = ensure_pjsip_websocket(transaction, password)
+    except BaseException:
+        transaction.rollback()
+        undo_pjsip_websocket(transaction.entries, taken)
+        raise
+    if not transaction.entries:
+        shutil.rmtree(str(transaction.directory), ignore_errors=True)
+    owned = websocket_disabled_block(sip_general_custom_text()) is None
+    if owned != (state.get('sip_websocket') == 'pjsip'):
+        if owned: state['sip_websocket'] = 'pjsip'
+        else: state.pop('sip_websocket', None)
+        save_state(state)
+
+
+def restore_chan_sip_websocket():
+    """The SIP WebSocket is chan_sip's again once the Desk's block left sip_general_custom.conf.
+
+    The PJSIP WebSocket transport is unloaded first; then `sip reload` makes chan_sip re-read
+    websocket_enabled=yes and register the `sip` sub-protocol PJSIP just released. The reload keeps the
+    registrations of its phones. Nothing is raised: each command that failed comes back in the list.
+    """
+    problems = []
+    for command in ('module unload ' + PJSIP_WEBSOCKET_MODULE + '.so', 'sip reload'):
+        try:
+            asterisk_cli(command)
+        except Exception as error:
+            problems.append(str(error))
+    return problems
+
+
+def warn_websocket_hand_back(problems):
+    """One WARN line for every command that kept chan_sip from getting the SIP WebSocket back."""
+    for problem in problems:
+        emit('WARN: chan_sip was not given the SIP WebSocket back: ' + problem + '. chan_sip serves it again only after "asterisk -rx \'module unload '
+             + PJSIP_WEBSOCKET_MODULE + '.so\'" and then "asterisk -rx \'sip reload\'" ran.')
+
+
+def remove_websocket_switch(created=False):
+    """Take the Desk's chan_sip block out of /etc/asterisk/sip_general_custom.conf and give chan_sip the WebSocket back.
+
+    Returns (removed, reloaded, problems). Nothing is written or run when the file has no block. Only
+    the block goes: the file is replaced atomically and keeps its mode and owner; `created` (the
+    journal says the Desk created the file) removes the file when nothing else is left in it. The
+    WebSocket goes back to chan_sip only while the PJSIP transport is running: that transport is
+    unloaded and chan_sip reloaded, as restore_chan_sip_websocket() does, and `reloaded` says whether
+    it was tried.
+    """
+    path = sip_general_custom()
+    if path.is_symlink():
+        raise RuntimeError('/etc/asterisk/sip_general_custom.conf is a symlink and was not replaced')
+    if not path.is_file(): return False, False, []
+    cleaned = without_websocket_disabled_block(sip_general_custom_text())
+    if cleaned is None: return False, False, []
+    if not cleaned and created:
+        path.unlink()
+    else:
+        # A file that was empty before the Desk stays, empty: it is the operator's.
+        info = path.stat()
+        atomic(path, cleaned.encode('utf-8', 'surrogateescape'), stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid)
+    problems, reloaded = [], False
+    if asterisk_module_status(PJSIP_WEBSOCKET_MODULE) == 'running':
+        reloaded = True
+        problems = restore_chan_sip_websocket()
+    return True, reloaded, problems
+
+
+def remove_websocket_switch_reported(created=False):
+    """remove_websocket_switch() for uninstall(): what became of it is one line, each problem one WARN line."""
+    try:
+        removed, reloaded, problems = remove_websocket_switch(created)
+    except Exception as error:
+        removed, reloaded, problems = False, False, ['the chan_sip WebSocket block in /etc/asterisk/sip_general_custom.conf was not removed (' + str(error) + ')']
+    if removed:
+        if reloaded:
+            emit('Removed the Desk\'s chan_sip block from /etc/asterisk/sip_general_custom.conf; the PJSIP WebSocket transport was unloaded and chan_sip reloaded, so chan_sip serves the SIP WebSocket again.')
+        else:
+            emit('Removed the Desk\'s chan_sip block from /etc/asterisk/sip_general_custom.conf; the PJSIP WebSocket transport was not running, so nothing was handed back to chan_sip.')
+    for problem in problems:
+        emit('WARN: chan_sip WebSocket hand-back incomplete: ' + problem + '. Check /etc/asterisk/sip_general_custom.conf and run "asterisk -rx \'module unload '
+             + PJSIP_WEBSOCKET_MODULE + '.so\'" and then "asterisk -rx \'sip reload\'" by hand.')
+    return not problems
+
+
+def check_sip_websocket_server():
+    # Read-only: the PJSIP WebSocket transport must be the module that serves the `sip` sub-protocol.
+    # A 101 on the WebSocket path (check_sip_ws_upgrade) does not tell which module answered it.
+    if asterisk_module_status(PJSIP_WEBSOCKET_MODULE) == 'running':
+        return None
+    if asterisk_module_status(CHAN_SIP_MODULE) == 'running':
+        raise RuntimeError('chan_sip (the old SIP driver) serves the SIP WebSocket; the browser phone cannot register. Run the MytelDesk installer again: it hands the WebSocket to PJSIP')
+    raise RuntimeError('res_pjsip_transport_websocket is not loaded; the browser phone cannot register over the WebSocket')
+
+
+def check_chan_sip_jitterbuffer():
+    # Read-only: the jitter buffer of the old SIP driver is the administrator's setting, and a doctor that
+    # looks for choppy audio names it when it is forced on every call, fixed and a few packets deep. A console
+    # that does not answer is a warning here: this check advises and never keeps an installation from running.
+    if asterisk_module_status(CHAN_SIP_MODULE) != 'running':
+        return None
+    try:
+        return chan_sip_jitter_warning(asterisk_cli('sip show settings'))
+    except RuntimeError as error:
+        return 'not read: ' + str(error)
+
+
 def uninstall():
     state = read_state()
     if not state: raise RuntimeError('No installer ownership record found')
@@ -1485,6 +1783,12 @@ def uninstall():
     # Only generated own files are removed. Shared include edits are restored from
     # the first journal only if nobody has edited them since installation.
     entries = json.loads(Path(state['uninstall_journal']).read_text())
+    # The Desk's chan_sip block is the Desk's own part of a file the operator edits freely: it goes
+    # below like the sidecar block, whatever else was written into that file since. Nothing of that
+    # file is validated or restored from here; the journal only tells whether the Desk created it.
+    block = str(sip_general_custom())
+    created = any(entry['path'] == block and not entry['before'] for entry in entries)
+    entries = [entry for entry in entries if entry['path'] != block]
     # Updates replace generated files. Validate against the latest successful
     # install, then restore their original pre-install versions.
     for entry in entries:
@@ -1497,6 +1801,8 @@ def uninstall():
     # With the Desk stopped nothing writes its sidecar block while it is removed. A failure here
     # is reported and does not stop the removal of the Desk itself.
     remove_browser_sidecars()
+    # The Desk's chan_sip block goes the same way, and chan_sip gets the SIP WebSocket back.
+    remove_websocket_switch_reported(created)
     if recording: recording.remove()
     restore_entries(entries)
     if recording: apply_native_recording(recording.release,run)
@@ -1504,7 +1810,7 @@ def uninstall():
     run(['systemctl', 'daemon-reload'])
     run(['httpd', '-t']); run(['systemctl', 'reload', 'httpd'])
     run(['asterisk', '-rx', 'manager reload'])
-    state['status'] = 'removed'; save_state(state)
+    state['status'] = 'removed'; state.pop('sip_websocket', None); save_state(state)
     print('Service/proxy/AMI include removed. Database, accounts, credentials, data and backups retained.')
 
 
@@ -1530,6 +1836,12 @@ def rollback():
     if recording:
         recording.after_restore()
         apply_native_recording(recording.release,run)
+    # An upgrade that moved the SIP WebSocket to PJSIP is undone as a whole: its block is out of the file
+    # again, so the transport goes and chan_sip registers the WebSocket as before the upgrade. An upgrade
+    # that only wrote the block for the next start gets the file back and touches nothing live.
+    undo_pjsip_websocket(entries)
+    if websocket_block_written(entries):
+        state.pop('sip_websocket', None)
     run(['systemctl', 'daemon-reload']); run(['httpd', '-t'])
     run(['systemctl', 'start', 'myteldesk']); wait_health()
     run(['systemctl', 'reload', 'httpd'])

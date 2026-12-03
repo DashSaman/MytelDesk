@@ -41,8 +41,8 @@ jest.mock(
   }));
 jest.mock('../src/core/security', () => ({ principalOf: (req: { principal?: unknown }) => req.principal ?? null }));
 jest.mock('../src/services/dialplan', () => ({
-  reloadAsteriskSip: jest.fn(async () => true),
   reloadAsteriskSipDetail: jest.fn(async () => ({ ok: true, error: null })),
+  applyNotDoneMessage: (outcome: { deferred?: boolean }, fallback: string) => (outcome && outcome.deferred ? 'put off until the line is free' : fallback),
   pbxApplyCommand: jest.fn(() => 'fwconsole reload'),
 }));
 jest.mock('../src/services/sip-push', () => ({
@@ -59,13 +59,18 @@ import * as path from 'path';
 import * as dbm from '../src/db/db-manager';
 import { getLogger } from '../src/core/logger';
 import { amiAction, endpointContacts, liveEndpointDetail, publicHost } from '../src/services/sip-push';
-import { reloadAsteriskSip, reloadAsteriskSipDetail } from '../src/services/dialplan';
+import { reloadAsteriskSipDetail } from '../src/services/dialplan';
 import { resetProvisioningState } from '../src/services/webrtc-readiness';
 import { AUTH_POLICY } from '../src/api/routing';
 import { DEFAULT_STUN_SERVERS, pjsipTransportType, SoftphoneController } from '../src/api/routes/softphone.controller';
 
 const ctl = new SoftphoneController();
 const mocked = (fn: unknown) => fn as jest.Mock;
+/** The two read-only CLI listings the readiness answer starts with (the WebSocket server, the codecs). */
+const READ_COMMANDS = ['module show like res_pjsip_transport_websocket', 'core show codecs audio'];
+/** The AMI calls that change anything: every call but the two read-only listings. */
+const writes = () =>
+  (amiAction as jest.Mock).mock.calls.filter((c) => !(c[0] === 'Command' && READ_COMMANDS.includes(String(c[1]?.Command))));
 const AGENT = { id: 7, username: 'ann', role: 'agent', extension: '100', allowed_agent_extensions: ['100'] };
 const USER_ROW = { id: 7, username: 'ann', extension: '100', name: 'Ann', role: 'agent', is_active: 1, password_hash: 'hash:pw' };
 
@@ -292,7 +297,7 @@ describe('/api/webrtc/config', () => {
     expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
     expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'sidecar');
-    expect(mocked(amiAction).mock.calls[0]).toEqual(['Command', { Command: 'pjsip reload' }, 15]);
+    expect(writes()[0]).toEqual(['Command', { Command: 'pjsip reload' }, 15]);
     expect(astdb.get('AMPUSER/2/device')).toBe('2&2w');
   });
 
@@ -455,7 +460,15 @@ describe('/api/me/sip-password', () => {
       data: { message: 'SIP password changed. Sign your phones in again.' },
     });
     expect(dbm.setExtensionSecretInPbx).toHaveBeenCalledWith('100', 'abc12345');
-    expect(reloadAsteriskSip).toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).toHaveBeenCalled();
+  });
+
+  test('while calls are up the password is saved and the put-off apply is what the user is told', async () => {
+    mocked(reloadAsteriskSipDetail).mockResolvedValueOnce({ ok: false, error: 'calls are active', deferred: true });
+    const err = await call({ current_password: 'pw', new_password: 'abc12345' }).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.message).toBe('put off until the line is free');
+    expect(dbm.setExtensionSecretInPbx).toHaveBeenCalledWith('100', 'abc12345');
   });
 
   test.each([
@@ -748,7 +761,7 @@ describe('extensions and WebRTC', () => {
     expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
     expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
-    expect(amiAction).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
     expect(fs.existsSync(confPath)).toBe(false);
   });
 
@@ -800,7 +813,7 @@ describe('extensions and WebRTC', () => {
     expect(await toggle('100', true, AGENT)).toEqual({ ok: true, extension: '100' });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, null, { fixCodecs: false });
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
-    expect(amiAction).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
     expect(fs.existsSync(confPath)).toBe(false);
   });
 
@@ -827,7 +840,7 @@ describe('extensions and WebRTC', () => {
     await provisionedSidecar();
     expect(await toggle('2', false)).toEqual({ ok: true, extension: '2' });
     expect(fs.readFileSync(confPath, 'utf8')).not.toContain('MytellDesk browser sidecar');
-    expect(mocked(amiAction).mock.calls).toEqual([
+    expect(writes()).toEqual([
       ['Command', { Command: 'pjsip reload' }, 15],
       ['DBDelTree', { Family: 'DEVICE', Key: '2w' }],
       ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
@@ -881,6 +894,6 @@ describe('extensions and WebRTC', () => {
     expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
     expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
-    expect(amiAction).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
   });
 });

@@ -14,7 +14,8 @@ import { env } from '../../core/config';
 import { getLogger } from '../../core/logger';
 import * as dbm from '../../db/db-manager';
 import {
-  disableQos, disableSipTls, enableQos, enableSipTls, pbxApplyCommand, pbxKind, reloadAsteriskSip, settingOn, TLS_PORT,
+  applyNotDoneMessage, disableQos, disableSipTls, enableQos, enableSipTls, pbxApplyCommand, pbxKind, reloadAsteriskSipDetail,
+  settingOn, TLS_PORT,
 } from '../../services/dialplan';
 import { codes } from '../errors';
 import { HttpError } from '../http-error';
@@ -198,8 +199,12 @@ export class PbxController {
     // Said out loud: an unchanged list skips the reload, so a silent failure here could
     // never be fixed by saving again.
     const pbx = await pbxSetting();
-    if (!(await reloadAsteriskSip(pbx))) {
-      throw new HttpError(502, { code: codes.CONFIG_CODECS_FAILED, message: `Codecs saved, but the PBX reload failed. Run '${pbxApplyCommand(pbx)}'.` });
+    const applied = await reloadAsteriskSipDetail(pbx);
+    if (!applied.ok) {
+      throw new HttpError(502, {
+        code: codes.CONFIG_CODECS_FAILED,
+        message: applyNotDoneMessage(applied, `Codecs saved, but the PBX reload failed. Run '${pbxApplyCommand(pbx)}'.`),
+      });
     }
     log.info('PBX codecs set to %s by user %s', wanted.join(','), principal(req).id ?? null);
     return respond({ codecs: wanted, available: [...wanted, ...current.available.filter((c) => !wanted.includes(c))] });

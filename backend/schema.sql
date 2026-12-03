@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS users (
     extension VARCHAR(20) UNIQUE NULL,
     password_hash VARCHAR(255),
     name VARCHAR(255),
-    webrtc ENUM('yes', 'no') DEFAULT 'no',
+    webrtc ENUM('yes', 'no', 'sidecar') DEFAULT 'no',
     role ENUM('admin', 'supervisor','agent') NOT NULL,
     is_active TINYINT(1) DEFAULT 1,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,

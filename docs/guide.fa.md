@@ -67,7 +67,7 @@ Asterisk 16 از **۹ اکتبر ۲۰۲۳** و Asterisk 18 از **۲۰ اکتب�
 
 | فرمان با root | نتیجه |
 |---|---|
-| `myteldesk doctor` | بررسی سرویس، سلامت backend، اتصال AMI، جداول برنامه، مدیر فعال، مسیر HTTPS، اجرای واقعی مدل VAD، مسیر WebSocket تلفن مرورگری، گواهی DTLS و دسترسی نوشتن حساب دیتابیس |
+| `myteldesk doctor` | بررسی سرویس، سلامت backend، اتصال AMI، جداول برنامه، مدیر فعال، مسیر HTTPS، اجرای واقعی مدل VAD، مسیر WebSocket تلفن مرورگری، سرور WebSocket سیپ، بافر jitter رابط قدیمی سیپ، گواهی DTLS و دسترسی نوشتن حساب دیتابیس |
 | `myteldesk rollback` | بازگشت کد و پیکربندی آخرین ارتقا، در صورت وجود نسخهٔ قبلی؛ دادهٔ دیتابیس حفظ می‌شود |
 | `myteldesk uninstall` | توقف سرویس و برداشتن اتصال‌های تحت مدیریت نصاب؛ دیتابیس، حساب‌ها، داده، اطلاعات ورود و پشتیبان‌ها باقی می‌مانند |
 | `journalctl -u myteldesk -n 100 --no-pager` | مشاهدهٔ لاگ اخیر سرویس |
@@ -89,18 +89,22 @@ OK: vad
 OK: recording
 OK: webrtc_http
 OK: webrtc_transport
+OK: sip_websocket_server
+OK: chan_sip_jitterbuffer
 OK: sip_ws_upgrade
 OK: dtls_certificate
 OK: pjsip_custom_writable
 OK: ami_pjsip_reload
 OK: db_grants
-OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, DTLS certificate, PJSIP sidecar access and database grants. https://pbx.example.com/MytellDesk/
+OK: service, local health, AMI, application schema, administrator, CPU voice analysis, WebSocket path, SIP WebSocket server, DTLS certificate, PJSIP sidecar access and database grants. https://pbx.example.com/MytellDesk/
 ```
 
-هفت بررسی آخر مسیر تلفن مرورگری را اثبات می‌کنند:
+نُه بررسی آخر مسیر تلفن مرورگری و کیفیت صدایش را می‌سنجند:
 
 - بررسی `webrtc_http`: سرور HTTP ماژول Asterisk فعال است و روی همان پورتی گوش می‌دهد که پروکسی به آن وصل می‌شود (`127.0.0.1:8088`).
 - بررسی `webrtc_transport`: یک ترنسپورت PJSIP از نوع `ws` یا `wss` وجود دارد؛ ابتدا `/etc/asterisk/pjsip_transport_additional.conf` خوانده می‌شود و در صورت نبود ترنسپورت WebSocket در آن، فهرست زندهٔ Asterisk (`pjsip show transports`).
+- بررسی `sip_websocket_server`: ماژول `res_pjsip_transport_websocket` در فهرست ماژول‌های Asterisk وضعیت `Running` دارد؛ یعنی PJSIP به زیرپروتکل `sip` پاسخ می‌دهد و ثبت‌نام تلفن مرورگری به آن می‌رسد. اگر `chan_sip` این زیرپروتکل را گرفته باشد، هر درخواست ثبت‌نام مرورگر با `403` رد می‌شود، در حالی که بررسی `sip_ws_upgrade` همچنان پاسخ `101` می‌گیرد؛ در این حالت نصاب را دوباره اجرا کنید تا WebSocket را به PJSIP بدهد، مگر اینکه تلفنی از `chan_sip` روی WebSocket ثبت‌نام کند.
+- بررسی `chan_sip_jitterbuffer`: وقتی رابط قدیمی سیپ (`chan_sip`) بارگذاری شده باشد، بافر jitter آن از خروجی `sip show settings` خوانده می‌شود. بافری که روی همهٔ تماس‌ها اجبار شده، اندازه‌اش ثابت است و از ۱۰۰ میلی‌ثانیه کمتر است، بسته‌های دیررسِ یک نرم‌افون، یک ترانک یا یک پای مرورگر را دور می‌ریزد و صدای قطع‌ووصل می‌شود؛ در این حالت یک `WARN:` با همان مقادیر چاپ می‌شود. این تنظیم مال سانترال است و میز کار به آن دست نمی‌زند؛ در ایزابل از صفحهٔ «تنظیمات SIP آستریسک»، بخش بافر jitter، مقدار `jbimpl` را روی `adaptive` یا `jbmaxsize` را روی ۲۰۰ بگذارید و وقتی هیچ تماسی نیست دوباره بارگذاری کنید.
 - بررسی `sip_ws_upgrade`: درخواست ارتقای WebSocket برای `/MytellDesk/sip-ws` از میان Apache با پاسخ `101` برمی‌گردد؛ یعنی همان مسیری که مرورگر برای ثبت‌نام استفاده می‌کند.
 - بررسی `dtls_certificate`: گواهی DTLS داخلی‌های کاربران فعال میز کار برای کاربر `asterisk` خواندنی است. اگر هیچ داخلی گواهی مشخص نکرده باشد، گواهی پیش‌فرض `/etc/asterisk/keys/asterisk.pem` بررسی می‌شود و یک `WARN:` چاپ می‌شود.
 - بررسی `pjsip_custom_writable`: فایل `/etc/asterisk/pjsip_custom.conf` وجود دارد، `/etc/asterisk/pjsip.conf` آن را با `#include pjsip_custom.conf` بارگیری می‌کند و کاربر `asterisk` می‌تواند در آن بنویسد. میز کار endpointهای جانبی مرورگر را در همین فایل می‌نویسد.

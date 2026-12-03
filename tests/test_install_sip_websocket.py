@@ -1,0 +1,854 @@
+"""The SIP WebSocket moves from chan_sip to PJSIP: the installer against an isolated filesystem and a fake Asterisk.
+
+On Issabel 5 both chan_sip (websocket_enabled=yes, the line Issabel writes) and res_pjsip_transport_websocket
+register the `sip` sub-protocol, and the browser phone, whose endpoint is a PJSIP one, only registers when
+PJSIP has it. The fake Asterisk keeps the module table, chan_sip's configuration (read from the files of the
+fixture tree at every reload, as chan_sip does) and the owner of the sub-protocol, so every test proves the
+end state and not only the commands. No host command, database or network is reached.
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+spec = importlib.util.spec_from_file_location('install_sip_websocket', Path(__file__).resolve().parents[1] / 'installer/install.py')
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+PJSIP = 'res_pjsip_transport_websocket'
+SHOW = 'module show like ' + PJSIP + '.so'
+SHOW_CHAN_SIP = 'module show like chan_sip.so'
+LOAD = 'module load ' + PJSIP + '.so'
+UNLOAD = 'module unload ' + PJSIP + '.so'
+SIP_RELOAD = 'sip reload'
+PHONES_SQL = "SELECT id, data FROM asterisk.sip WHERE keyword='transport';"
+MODULE_HEADER = 'Module                         Description                              Use Count    Status      Support Level\n'
+BEGIN = '; BEGIN MytellDesk browser phone (PJSIP serves the SIP WebSocket; do not edit inside this block)'
+END = '; END MytellDesk browser phone'
+BLOCK = BEGIN + '\nwebsocket_enabled=no\n' + END + '\n'
+FOREIGN = '# written by hand\nallowguest=no\n'
+PROMISE = 'No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.'
+MOVED = 'PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no added to /etc/asterisk/sip_general_custom.conf)'
+DURABLE = ('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, '
+           'so the next Asterisk restart keeps it with PJSIP. Nothing was reloaded.')
+HEALTHY = 'Already installed and healthy. URL: https://pbx.example/MytellDesk/'
+# A run of the same release checks the release, the private runtime and the voice analysis before it answers.
+CHECKS = ['[1/10] Verifying MytelDesk release and PBX prerequisites',
+          '[2/10] Installing checksum-pinned private Node runtime',
+          '[3/10] Provisioning and verifying automatic CPU voice analysis']
+RELOADED = 'chan_sip was reloaded to hand the WebSocket to PJSIP: a configuration reload, not a restart; its phones stayed registered.'
+REMOVED = ("Removed the Desk's chan_sip block from /etc/asterisk/sip_general_custom.conf; the PJSIP WebSocket transport was unloaded "
+           "and chan_sip reloaded, so chan_sip serves the SIP WebSocket again.")
+# Issabel's chan_sip layout: the generated general settings first, the operator's custom file after them.
+CHAN_SIP_FILES = {
+    '/etc/asterisk/sip.conf': '[general]\n#include sip_general_additional.conf\n#include sip_general_custom.conf\n'
+                              '#include sip_additional.conf\n#include sip_custom.conf\n#include sip_custom_post.conf\n'
+                              '#include sip_registrations_custom.conf\n#include sip_registrations.conf\n',
+    '/etc/asterisk/sip_general_additional.conf': '; written by Issabel\nwebsocket_enabled=yes\n',
+}
+
+
+def bytes_of(text):
+    """The file content the fixture writes: LF on every platform, as on the PBX."""
+    return text.encode('utf-8')
+
+
+class FakeAsterisk:
+    """The part of Asterisk the installer meets here: the module table, chan_sip's configuration, the `sip` sub-protocol."""
+
+    def __init__(self, asterisk_dir):
+        self.directory = asterisk_dir
+        self.modules = {}             # resource name -> what the module table says
+        self.owner = None             # 'chan_sip' or 'pjsip': who registered the `sip` sub-protocol
+        self.chan_sip_websocket = False   # chan_sip's websocket_enabled as it loaded it
+        self.transport_rows = ''      # the answer to the transport query of Issabel's sip table
+        self.fail = set()             # console commands that fail
+        self.decline = False          # the transport cannot start, whatever chan_sip does
+        self.reloads = []             # sip_general_custom.conf as it was at every `sip reload`
+        self.settings = None          # what `sip show settings` prints; a console line that is not a jitter setting when None
+
+    def chan_sip_serves(self):
+        """The owner's host: chan_sip won the WebSocket; the transport is loaded, but declined, so not running."""
+        self.modules = {PJSIP + '.so': 'Not Running', 'chan_sip.so': 'Running'}
+        self.owner, self.chan_sip_websocket = 'chan_sip', True
+
+    def pjsip_serves(self, chan_sip=True):
+        """A host where PJSIP registered first: chan_sip's attempt is ignored and the block is not needed."""
+        self.modules = {PJSIP + '.so': 'Running'}
+        if chan_sip: self.modules['chan_sip.so'] = 'Running'
+        self.owner, self.chan_sip_websocket = 'pjsip', False
+
+    def nothing_serves(self):
+        """chan_sip is not loaded and the transport is loaded, but declined."""
+        self.modules = {PJSIP + '.so': 'Not Running'}
+        self.owner, self.chan_sip_websocket = None, False
+
+    def custom(self):
+        path = self.directory / 'sip_general_custom.conf'
+        return path.read_bytes().decode('utf-8', 'replace') if path.is_file() else None
+
+    def websocket_enabled(self):
+        """websocket_enabled as chan_sip's files state it: the include that comes later wins."""
+        value = 'no'
+        for name in ('sip_general_additional.conf', 'sip_general_custom.conf'):
+            path = self.directory / name
+            text = path.read_bytes().decode('utf-8', 'replace') if path.is_file() else ''
+            for line in text.splitlines():
+                found = re.match(r'\s*websocket_enabled\s*=\s*(\S+)', line)
+                if found: value = found.group(1).lower()
+        return value == 'yes'
+
+    def answer(self, command):
+        """(stdout, exit code) of `asterisk -rx <command>`."""
+        if command in self.fail: return 'fixture: the command failed\n', 1
+        if command.startswith('module show like '):
+            pattern = command[len('module show like '):]
+            names = sorted(name for name in self.modules if pattern in name)
+            table = ''.join('{:<30} {:<40} {:<8} {:<11} core\n'.format(name, 'Fixture module description', 0, self.modules[name]) for name in names)
+            return MODULE_HEADER + table + '{} modules loaded\n'.format(len(names)), 0
+        if command == LOAD:
+            # Another module holds the sub-protocol: the transport declines and stays in the table, not running.
+            if self.decline or self.owner == 'chan_sip':
+                if PJSIP + '.so' in self.modules: self.modules[PJSIP + '.so'] = 'Not Running'
+                return '', 0
+            self.modules[PJSIP + '.so'], self.owner = 'Running', 'pjsip'
+            return '', 0
+        if command == UNLOAD:
+            self.modules.pop(PJSIP + '.so', None)
+            if self.owner == 'pjsip': self.owner = None
+            return '', 0
+        if command == SIP_RELOAD:
+            self.reloads.append(self.custom())
+            if 'chan_sip.so' not in self.modules:
+                return "No such command 'sip reload' (type 'core show help sip reload' for other possible commands)\n", 1
+            enabled = self.websocket_enabled()
+            if enabled and not self.chan_sip_websocket:
+                # chan_sip registers the sub-protocol unless another module holds it; then the error is ignored.
+                if self.owner != 'pjsip': self.owner = 'chan_sip'
+                self.chan_sip_websocket = True
+            elif not enabled and self.chan_sip_websocket:
+                if self.owner == 'chan_sip': self.owner = None
+                self.chan_sip_websocket = False
+            return '', 0
+        if command == 'sip show settings':
+            return self.settings or 'Manager (AMI): Yes', 0
+        return 'Manager (AMI): Yes', 0
+
+
+class SipWebSocketFlow(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='myteldesk-sip-websocket-'); self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name); self.host = self.home / 'host'; self.root = self.home / 'app'; self.config = self.home / 'config'; self.data = self.home / 'data'
+        self.bundle = self.home / 'bundle'; (self.bundle / 'backend').mkdir(parents=True)
+        (self.bundle / 'backend/schema.sql').write_text('CREATE TABLE IF NOT EXISTS users (id INT);')
+        self.manifest = {'schema': 1, 'version': '1.2.1', 'source_tree': 'a' * 40}
+        self.values = {'DB_PASSWORD': 'd' * 48, 'JWT_SECRET': 'j' * 48, 'AMI_SECRET': 'm' * 48, 'CUSTOM_SETTING': 'preserve'}
+        self.vad = {'VAD_PYTHON': '/opt/myteldesk/runtime/vad/ready/bin/python', 'VAD_MODEL_PATH': '/opt/myteldesk/runtime/vad/model.onnx', 'VAD_MODEL_SHA256': 'b' * 64}
+        real_path = Path
+
+        def translated(value):
+            if isinstance(value, real_path): return value
+            text = os.fspath(value)
+            if text.startswith(('/etc/', '/opt/opdesk', '/opt/OpDesk', '/usr/local/sbin/', '/run/')):
+                return self.host / text.lstrip('/')
+            return real_path(value)
+        self.path = translated
+        files = [('/etc/os-release', 'ID=rocky\nVERSION_ID=8.10\n'), ('/etc/issabel.conf', 'mysqlrootpwd=fake\n'),
+                 ('/etc/asterisk/manager.conf', '[general]\nenabled=yes\n#include manager_custom.conf\n'),
+                 ('/etc/asterisk/manager_custom.conf', '; keep native manager accounts\n')] + sorted(CHAN_SIP_FILES.items())
+        for name, text in files:
+            path = translated(name); path.parent.mkdir(parents=True, exist_ok=True); path.write_bytes(bytes_of(text))
+        translated('/etc/httpd/conf.d').mkdir(parents=True)
+        self.custom = translated('/etc/asterisk/sip_general_custom.conf'); self.custom.write_bytes(bytes_of(FOREIGN))
+        self.unit = translated('/etc/systemd/system/myteldesk.service'); self.proxy = translated('/etc/httpd/conf.d/myteldesk.conf'); self.ami = translated('/etc/asterisk/manager_myteldesk.conf')
+        self.env = self.config / 'myteldesk.env'; self.state_file = self.config / 'installation.json'
+        self.calls = []; self.sql = []
+        self.pbx = FakeAsterisk(translated('/etc/asterisk'))
+
+        def command(argv, *args, **kwargs):
+            self.calls.append(argv)
+            text, code = '', 0
+            if argv[:2] == ['asterisk', '-V']: text = 'Asterisk 18.23.1'
+            elif argv[:2] == ['httpd', '-M']: text = 'proxy_module\nproxy_http_module\nproxy_wstunnel_module'
+            elif argv[:2] == ['asterisk', '-rx']: text, code = self.pbx.answer(argv[2])
+            elif '-e' in argv: text = '$2b$12$' + 'x' * 53
+            return SimpleNamespace(stdout=text, returncode=code, stderr='')
+
+        def database(sql, password, name=None):
+            self.sql.append((sql, password))
+            return self.pbx.transport_rows if sql == PHONES_SQL else ''
+
+        def node(_bundle):
+            path = self.root / 'runtime/node/bin/node'; path.parent.mkdir(parents=True, exist_ok=True); path.write_text('fake-node'); return path
+        patches = [mock.patch.object(mod, 'Path', side_effect=translated), mock.patch.object(mod, 'ROOT', self.root),
+                   mock.patch.object(mod, 'CONFIG', self.config), mock.patch.object(mod, 'DATA', self.data),
+                   mock.patch.object(mod, 'UNIT', self.unit), mock.patch.object(mod, 'PROXY', self.proxy), mock.patch.object(mod, 'AMI', self.ami),
+                   mock.patch.object(mod, 'ENV', self.env), mock.patch.object(mod, 'STATE', self.state_file),
+                   mock.patch.object(mod, 'verify_bundle', return_value=self.manifest), mock.patch.object(mod, 'root_owned'),
+                   mock.patch.object(mod, 'ensure_runtime', side_effect=node), mock.patch.object(mod, 'run', side_effect=command),
+                   mock.patch.object(mod, 'mysql', side_effect=database), mock.patch.object(mod, 'root_database_password', return_value='fake'),
+                   mock.patch.object(mod, 'wait_health', return_value={'status': 'ok', 'ami_connected': True}),
+                   mock.patch.object(mod, 'verify_app'), mock.patch.object(mod, 'verify_proxy'), mock.patch.object(mod, 'backup_database'),
+                   mock.patch.object(mod, 'render_systemd', return_value='[Service]\nUser=asterisk\n'),
+                   mock.patch.object(mod, 'render_apache', return_value='# own prefix only\n'),
+                   mock.patch.object(mod, 'render_env', side_effect=lambda d: ''.join(k + '=' + str(v) + '\n' for k, v in sorted(d.items()))),
+                   mock.patch.object(mod, 'read_state', side_effect=lambda: json.loads(self.state_file.read_text()) if self.state_file.exists() else None),
+                   mock.patch.object(mod.os, 'chown', create=True),
+                   mock.patch.object(mod.os, 'uname', return_value=SimpleNamespace(machine='x86_64'), create=True),
+                   mock.patch.dict(sys.modules, {'pwd': SimpleNamespace(getpwnam=lambda _: SimpleNamespace(pw_uid=1000)),
+                                                 'grp': SimpleNamespace(getgrnam=lambda _: SimpleNamespace(gr_gid=1000))})]
+        if os.name == 'nt': patches.append(mock.patch.object(Path, 'symlink_to', lambda p, target, *a, **k: p.write_text(str(target))))
+        for patch in patches: patch.start(); self.addCleanup(patch.stop)
+        # Every doctor check but the new one is its own function; none of them reaches the host here.
+        self.checks = {}
+        for name in ('check_webrtc_http', 'check_webrtc_transport', 'check_sip_ws_upgrade', 'check_dtls_certificate', 'check_pjsip_custom_writable', 'check_ami_pjsip_reload', 'check_db_grants'):
+            patch = mock.patch.object(mod, name, return_value=None, create=True)
+            self.checks[name] = patch.start(); self.addCleanup(patch.stop)
+        for name, value in [('ensure_vad', mock.Mock(return_value=self.vad)), ('doctor_vad', mock.Mock(return_value={'status': 'ok', 'engine': 'silero'}))]:
+            patch = mock.patch.object(mod, name, value, create=True); patch.start(); self.addCleanup(patch.stop)
+        self.recording = SimpleNamespace(record={'schema': 1, 'fixture': 'owned-module'}, intent={'fixture': 'module-intent'}, release='<fixture-release>',
+                                         started=False, activate=mock.Mock(), doctor=mock.Mock(), before_restore=mock.Mock(), after_restore=mock.Mock(),
+                                         remove=mock.Mock(), untouched=mock.Mock())
+
+        def activate(_transaction, on_begin=None):
+            self.recording.started = True
+            self.recording.intent['started'] = True
+            if on_begin: on_begin()
+        self.recording.activate.side_effect = activate
+        for name, value in [('prepare_recording_module', mock.Mock(return_value=self.recording)),
+                            ('recording_from_intent', mock.Mock(return_value=self.recording)),
+                            ('recording_for_restore', mock.Mock(return_value=self.recording)),
+                            ('apply_native_recording', mock.Mock())]:
+            patch = mock.patch.object(mod, name, value, create=True); patch.start(); self.addCleanup(patch.stop)
+
+    # ---- what the tests look at ----
+
+    def put(self, text):
+        self.custom.write_bytes(bytes_of(text))
+
+    def text(self):
+        return self.custom.read_bytes().decode('utf-8')
+
+    @contextlib.contextmanager
+    def written(self):
+        """Every atomic write of the run, as calls of atomic() with (path, content, mode, uid, gid)."""
+        with mock.patch.object(mod, 'atomic', wraps=mod.atomic) as atomic:
+            yield atomic
+
+    def block_writes(self, atomic):
+        return [call for call in atomic.call_args_list if call[0][0] == self.custom]
+
+    def run_install(self):
+        """The installer's output; the error it stopped with, when it did, reaches the test."""
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output):
+            try: mod.install(self.bundle, 'https://pbx.example')
+            except BaseException as error:
+                error.output = output.getvalue()
+                raise
+        return output.getvalue()
+
+    def run_uninstall(self):
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output): mod.uninstall()
+        return output.getvalue()
+
+    def run_rollback(self):
+        output = io.StringIO()
+        with mock.patch('sys.stdout', output): mod.rollback()
+        return output.getvalue()
+
+    def run_doctor(self):
+        """The doctor's output, and the error it ended with (None when every check passed)."""
+        output, error = io.StringIO(), None
+        with mock.patch('sys.stdout', output):
+            try: mod.doctor()
+            except RuntimeError as failure: error = failure
+        return output.getvalue(), error
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def asterisk(self):
+        return [argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']]
+
+    def position(self, argv):
+        return next(index for index, call in enumerate(self.calls) if call == argv)
+
+    def upgrade(self, version='1.2.2'):
+        mod.verify_bundle.return_value = {'schema': 1, 'version': version, 'source_tree': 'c' * 40}
+
+    def existing(self, version='1.2.0', tree='c' * 40):
+        """An installed, running release that knows the browser phone: what an upgrade starts from."""
+        self.config.mkdir(); self.root.mkdir(); self.data.mkdir()
+        self.env.write_text(''.join(k + '=' + v + '\n' for k, v in self.values.items()))
+        hashes = {}
+        for path in [self.unit, self.proxy, self.ami, self.path('/usr/local/sbin/myteldesk')]:
+            path.parent.mkdir(parents=True, exist_ok=True); path.write_text('original ' + path.name); hashes[str(path)] = mod.digest(path)
+        release = self.root / 'releases/previous'; release.mkdir(parents=True)
+        state = {'owner': 'MytelDesk', 'schema': 1, 'status': 'ready', 'version': version, 'tree': tree, 'release': str(release), 'node': '/private/node',
+                 'public_url': 'https://pbx.example/MytellDesk/', 'owned_hashes': hashes}
+        self.state_file.write_text(json.dumps(state)); return state
+
+    def journal(self, key='last_journal'):
+        return json.loads(Path(self.state()[key]).read_text())
+
+    def backups(self):
+        """The transaction directories the runs have left under /etc/myteldesk/backups."""
+        parent = self.config / 'backups'
+        return sorted(path.name for path in parent.iterdir()) if parent.is_dir() else []
+
+    def ready_for_a_rerun(self):
+        """An installed release that is the bundle's own, healthy: a run of the installer has nothing to install."""
+        self.existing('1.2.1', 'a' * 40)
+        with self.env.open('a') as stream:
+            stream.write(''.join(key + '=' + value + '\n' for key, value in self.vad.items()))
+
+    def no_websocket_report(self, output):
+        """No line of the installer's report about the WebSocket: nothing was reloaded, loaded, written or warned."""
+        return [line for line in output.splitlines() if line.startswith(('WARN', 'PJSIP now', 'PJSIP already', 'chan_sip was reloaded', 'Loaded the PJSIP'))]
+
+    # ---- the install flow ----
+
+    def test_the_steps_are_numbered_out_of_ten_and_the_run_ends_with_its_promise(self):
+        self.pbx.chan_sip_serves()
+        lines = self.run_install().splitlines()
+        self.assertEqual(re.findall(r'^\[(\d+)/(\d+)\] (.+)$', '\n'.join(lines), re.M), [
+            ('1', '10', 'Verifying MytelDesk release and PBX prerequisites'), ('2', '10', 'Installing checksum-pinned private Node runtime'),
+            ('3', '10', 'Provisioning and verifying automatic CPU voice analysis'), ('4', '10', 'Preparing dedicated secrets and database grants'),
+            ('5', '10', 'Adding isolated loopback-only AMI account'), ('6', '10', 'Making PJSIP the server of the SIP WebSocket'),
+            ('7', '10', 'Configuring unprivileged service and scoped Apache proxy'), ('8', '10', 'Starting MytelDesk and checking database/AMI readiness'),
+            ('9', '10', 'Activating Apache configuration'), ('10', '10', 'Installation verified: backend, database, Asterisk AMI and CPU voice analysis')])
+        # The WebSocket step reports between its own step and the next; the closing lines stay as they were.
+        self.assertEqual(lines[lines.index('[6/10] Making PJSIP the server of the SIP WebSocket') + 1:lines.index('[7/10] Configuring unprivileged service and scoped Apache proxy')],
+                         [MOVED, RELOADED])
+        # The closing lines stay as they were: the verified step, the URL, the credentials of a first install, the promise.
+        self.assertEqual(lines[-4:], ['[10/10] Installation verified: backend, database, Asterisk AMI and CPU voice analysis',
+                                      'URL: https://pbx.example/MytellDesk/',
+                                      'Administrator credentials: /etc/myteldesk/initial-admin.txt (root only). Read once and store securely.',
+                                      PROMISE])
+
+    def test_a_running_transport_with_chan_sip_loaded_gets_the_block_once_for_the_next_start(self):
+        # PJSIP won the WebSocket this time and chan_sip failed to take the sub-protocol at load. The next
+        # start loads whichever module comes first, so the block goes in; in memory nothing changes.
+        self.pbx.pjsip_serves(); before = self.custom.stat()
+        with self.written() as atomic:
+            output = self.run_install()
+        self.assertEqual(self.custom.read_bytes(), bytes_of(FOREIGN + BLOCK))
+        self.assertEqual(self.block_writes(atomic)[0][0][1:], (bytes_of(FOREIGN + BLOCK), stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid))
+        # Two looks at the module table and one at the sip table; no reload, no load.
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.pbx.reloads, [])
+        self.assertEqual((self.pbx.modules, self.pbx.owner, self.pbx.chan_sip_websocket), ({PJSIP + '.so': 'Running', 'chan_sip.so': 'Running'}, 'pjsip', False))
+        self.assertEqual(self.sql[-1], (PHONES_SQL, 'fake'))
+        # A block that changed nothing live carries no takeover note; the state key follows the block.
+        entry = next(entry for entry in self.journal() if entry['path'] == str(self.custom))
+        self.assertNotIn('note', entry)
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        self.assertIn(DURABLE, output.splitlines())
+        for absent in ('WARN', 'PJSIP now serves', 'chan_sip was reloaded', 'Loaded the PJSIP'):
+            self.assertNotIn(absent, output)
+        # The same release again: the block is there, and nothing at all happens.
+        self.calls.clear(); content, stamp, backups = self.custom.read_bytes(), self.custom.stat().st_mtime_ns, self.backups()
+        output = self.run_install()
+        self.assertEqual(self.custom.read_bytes(), content); self.assertEqual(self.custom.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.asterisk(), ['manager show settings', SHOW, SHOW_CHAN_SIP])
+        self.assertNotIn(DURABLE, output); self.assertEqual(self.backups(), backups)
+
+    def test_a_running_transport_with_the_block_already_there_does_nothing_at_all(self):
+        self.put(FOREIGN + BLOCK); self.pbx.pjsip_serves()
+        before, stamp = self.custom.read_bytes(), self.custom.stat().st_mtime_ns
+        output = self.run_install()
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.custom.stat().st_mtime_ns, stamp)
+        # The block answers before the sip table is asked.
+        self.assertEqual([sql for sql, _ in self.sql if sql == PHONES_SQL], [])
+        self.assertEqual(self.no_websocket_report(output), [])
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+
+    def test_a_running_transport_without_chan_sip_writes_nothing(self):
+        # Nothing competes for the WebSocket once chan_sip is not loaded: a block would change nothing.
+        self.pbx.pjsip_serves(chan_sip=False)
+        output = self.run_install()
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertEqual([sql for sql, _ in self.sql if sql == PHONES_SQL], [])
+        self.assertEqual(self.no_websocket_report(output), [])
+        self.assertNotIn('sip_websocket', self.state())
+
+    def test_a_chan_sip_phone_on_a_websocket_keeps_the_block_from_being_written_for_the_next_start(self):
+        self.pbx.pjsip_serves(); self.pbx.transport_rows = '6001\tws\n'
+        output = self.run_install()
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertEqual(self.pbx.reloads, []); self.assertEqual(self.pbx.owner, 'pjsip')
+        self.assertIn('WARN: chan_sip WebSocket phones exist (1); websocket_enabled=no was not written, so the next Asterisk restart may give '
+                      'the SIP WebSocket back to chan_sip. PJSIP serves it now.', output.splitlines())
+        self.assertNotIn('sip_websocket', self.state()); self.assertEqual(self.state()['status'], 'ready')
+
+    def test_chan_sip_websocket_is_handed_to_pjsip(self):
+        self.pbx.chan_sip_serves(); before = self.custom.stat()
+        with self.written() as atomic:
+            output = self.run_install()
+        # The block is appended to what the file had, with the file's own mode and owner.
+        self.assertEqual(self.custom.read_bytes(), bytes_of(FOREIGN + BLOCK))
+        self.assertEqual(self.block_writes(atomic)[0][0][1:], (bytes_of(FOREIGN + BLOCK), stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid))
+        # chan_sip was looked at, released the WebSocket, and the transport took it: in that order.
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, SIP_RELOAD, LOAD, SHOW])
+        self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK])
+        self.assertEqual((self.pbx.modules, self.pbx.owner, self.pbx.chan_sip_websocket), ({PJSIP + '.so': 'Running', 'chan_sip.so': 'Running'}, 'pjsip', False))
+        # chan_sip's phones were looked for in the table and in its files, through the installer's database access.
+        self.assertEqual(self.sql[-1], (PHONES_SQL, 'fake')); self.assertEqual([sql for sql, _ in self.sql].count(PHONES_SQL), 1)
+        # The state, the journal and the report of the run.
+        state = self.state()
+        self.assertEqual(state['sip_websocket'], 'pjsip'); self.assertEqual(state['status'], 'ready')
+        self.assertEqual(state['owned_hashes'][str(self.custom)], mod.digest(self.custom))
+        entry = next(entry for entry in self.journal() if entry['path'] == str(self.custom))
+        self.assertEqual((Path(entry['before']).read_bytes(), entry['after']), (bytes_of(FOREIGN), mod.digest(self.custom)))
+        self.assertEqual([line for line in output.splitlines() if line.startswith(('PJSIP now', 'chan_sip was'))], [MOVED, RELOADED])
+        self.assertIn(PROMISE, output.splitlines()); self.assertNotIn('WARN', output)
+        for secret in ('d' * 48, 'j' * 48, 'm' * 48): self.assertNotIn(secret, output)
+
+    def test_a_file_without_a_final_newline_gets_one_in_front_of_the_block(self):
+        self.custom.write_bytes(b'# written by hand\nallowguest=no'); self.pbx.chan_sip_serves()
+        self.run_install()
+        self.assertEqual(self.custom.read_bytes(), b'# written by hand\nallowguest=no\n' + bytes_of(BLOCK))
+        self.run_uninstall()
+        # The newline stays: the last line of the file is complete either way.
+        self.assertEqual(self.custom.read_bytes(), b'# written by hand\nallowguest=no\n')
+
+    def test_a_block_that_is_already_there_is_not_written_again(self):
+        # The block is in the file, but chan_sip was never reloaded since and still has the WebSocket.
+        self.put(FOREIGN + BLOCK); self.pbx.chan_sip_serves()
+        with self.written() as atomic:
+            output = self.run_install()
+        self.assertEqual(self.block_writes(atomic), [])
+        self.assertEqual(self.asterisk()[-4:], [SHOW_CHAN_SIP, SIP_RELOAD, LOAD, SHOW])
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('pjsip', False))
+        self.assertIn('PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no was already in /etc/asterisk/sip_general_custom.conf)', output.splitlines())
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+
+    def test_chan_sip_websocket_phones_stop_the_move(self):
+        self.pbx.chan_sip_serves(); self.pbx.transport_rows = '6001\tws\n6002\tudp\n6003\tWSS\n'
+        self.path('/etc/asterisk/sip_custom_post.conf').write_bytes(bytes_of('[ws-trunk]\ntype=peer\ntransport=wss\n'))
+        self.path('/etc/asterisk/sip_custom.conf').write_bytes(bytes_of('; transport=ws is only a comment here\n[phone]\ntype=peer\ntransport=udp\n'))
+        before = self.custom.read_bytes()
+        output = self.run_install()
+        # Three phones: two rows of the table and one line of a file. Nothing changed; the rest of the install went on.
+        self.assertIn('WARN: chan_sip WebSocket phones exist (3); the SIP WebSocket was left with chan_sip and the browser phone cannot register until they are moved to PJSIP', output.splitlines())
+        self.assertEqual(self.custom.read_bytes(), before)
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner, self.pbx.chan_sip_websocket), ('Not Running', 'chan_sip', True))
+        self.assertNotIn('sip_websocket', self.state()); self.assertEqual(self.state()['status'], 'ready')
+        self.assertNotIn(str(self.custom), [entry['path'] for entry in self.journal()])
+
+    def test_sip_conf_without_the_include_refuses_before_writing(self):
+        self.path('/etc/asterisk/sip.conf').write_bytes(bytes_of('[general]\n#include sip_general_additional.conf\n#include sip_custom_post.conf\n'))
+        before = self.custom.read_bytes(); self.pbx.chan_sip_serves()
+        with self.assertRaisesRegex(RuntimeError, re.escape('/etc/asterisk/sip.conf does not include sip_general_custom.conf; chan_sip cannot be told to leave the SIP WebSocket to PJSIP')):
+            self.run_install()
+        self.assertEqual(self.custom.read_bytes(), before)
+        self.assertEqual([command for command in (SIP_RELOAD, LOAD) if command in self.asterisk()], [])
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('chan_sip', True))
+        # Without sip.conf at all the answer is the same, and a file that does not exist is not created.
+        self.path('/etc/asterisk/sip.conf').unlink(); self.custom.unlink(); self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, 'does not include sip_general_custom.conf'):
+            self.run_install()
+        self.assertFalse(self.custom.exists()); self.assertEqual(self.pbx.reloads, [])
+
+    def test_an_optional_include_is_enough_for_the_block(self):
+        # The optional-include spelling loads the file as long as it is there.
+        self.path('/etc/asterisk/sip.conf').write_bytes(bytes_of('[general]\n#try include "/etc/asterisk/sip_general_custom.conf"\n'))
+        self.pbx.chan_sip_serves(); self.run_install()
+        self.assertEqual(self.text(), FOREIGN + BLOCK); self.assertEqual(self.pbx.owner, 'pjsip')
+
+    def test_a_failed_takeover_raises_and_rolls_everything_back(self):
+        # The transport does not start however chan_sip is reloaded: the verification answers no.
+        self.pbx.chan_sip_serves(); self.pbx.decline = True; before = self.custom.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, r'PJSIP could not take over the SIP WebSocket; chan_sip still serves it \(websocket_enabled\)'):
+            self.run_install()
+        self.assertEqual(self.custom.read_bytes(), before)
+        commands = self.asterisk()
+        self.assertLess(commands.index(LOAD), commands.index(UNLOAD))
+        self.assertLess(commands.index(UNLOAD), commands.index(SIP_RELOAD, commands.index(SIP_RELOAD) + 1))
+        # The file was restored before chan_sip was reloaded: that reload saw no block, so chan_sip has the WebSocket again.
+        self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK, FOREIGN])
+        self.assertNotEqual(self.pbx.modules.get(PJSIP + '.so'), 'Running')
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('chan_sip', True))
+        state = self.state()
+        self.assertEqual(state['status'], 'prepared'); self.assertNotIn('sip_websocket', state)
+
+    def test_a_failure_after_the_takeover_gives_chan_sip_the_websocket_back(self):
+        self.pbx.chan_sip_serves(); before = self.custom.read_bytes()
+        mod.wait_health.side_effect = RuntimeError('backend failed')
+        with self.assertRaisesRegex(RuntimeError, 'backend failed'):
+            self.run_install()
+        self.assertEqual(self.custom.read_bytes(), before)
+        self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK, FOREIGN])
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('chan_sip', True))
+        self.assertEqual(self.state()['status'], 'prepared')
+
+    def test_a_failure_after_the_block_was_written_for_the_next_start_only_restores_the_file(self):
+        # PJSIP served the WebSocket before the run and still does: the transport stays, chan_sip is not reloaded.
+        self.pbx.pjsip_serves()
+        mod.wait_health.side_effect = RuntimeError('backend failed')
+        with self.assertRaisesRegex(RuntimeError, 'backend failed') as raised:
+            self.run_install()
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertNotIn(UNLOAD, self.asterisk()); self.assertEqual(self.pbx.reloads, [])
+        self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner), ('Running', 'pjsip'))
+        self.assertNotIn('WARN', raised.exception.output)
+        self.assertEqual(self.state()['status'], 'prepared')
+
+    def test_without_chan_sip_only_the_transport_is_loaded(self):
+        self.pbx.nothing_serves(); before = self.custom.read_bytes()
+        output = self.run_install()
+        self.assertEqual(self.asterisk()[-4:], [SHOW, SHOW_CHAN_SIP, LOAD, SHOW])
+        self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner), ('Running', 'pjsip'))
+        self.assertEqual(self.custom.read_bytes(), before)
+        self.assertIn('Loaded the PJSIP WebSocket transport', output.splitlines())
+        self.assertNotIn('sip_websocket', self.state())
+
+    def test_without_chan_sip_an_unloadable_transport_stops_the_install(self):
+        self.pbx.nothing_serves(); self.pbx.decline = True; before = self.custom.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'res_pjsip_transport_websocket could not be loaded; the browser phone cannot register'):
+            self.run_install()
+        self.assertEqual(self.custom.read_bytes(), before)
+        # Nothing live changed, so nothing is handed back: no chan_sip reload, no unload.
+        self.assertNotIn(SIP_RELOAD, self.asterisk()); self.assertNotIn(UNLOAD, self.asterisk())
+
+    def test_a_failure_after_loading_the_transport_unloads_it_again(self):
+        self.pbx.nothing_serves()
+        mod.wait_health.side_effect = RuntimeError('backend failed')
+        with self.assertRaisesRegex(RuntimeError, 'backend failed') as raised:
+            self.run_install()
+        self.assertNotIn(PJSIP + '.so', self.pbx.modules)
+        # chan_sip is not there to reload: the transport alone goes, and nothing is warned about a reload.
+        self.assertIn(UNLOAD, self.asterisk()); self.assertNotIn(SIP_RELOAD, self.asterisk())
+        self.assertNotIn('WARN', raised.exception.output)
+
+    def test_a_failure_after_chan_sip_was_reloaded_once_unloads_the_transport_only(self):
+        # The block was already in the file, so nothing of it is restored: chan_sip stays without the WebSocket, as the file says.
+        self.put(FOREIGN + BLOCK); self.pbx.chan_sip_serves()
+        mod.wait_health.side_effect = RuntimeError('backend failed')
+        with self.assertRaisesRegex(RuntimeError, 'backend failed') as raised:
+            self.run_install()
+        self.assertEqual(self.text(), FOREIGN + BLOCK)
+        # One reload only, the one of the takeover: the hand-back unloads the transport and reloads nothing.
+        commands = self.asterisk()
+        self.assertEqual(commands.count(SIP_RELOAD), 1); self.assertLess(commands.index(SIP_RELOAD), commands.index(UNLOAD))
+        self.assertNotIn(PJSIP + '.so', self.pbx.modules); self.assertIsNone(self.pbx.owner)
+        self.assertNotIn('WARN', raised.exception.output)
+        self.assertEqual(self.state()['status'], 'prepared')
+
+    def test_a_later_install_writes_nothing_and_uninstall_still_works_after_it(self):
+        self.pbx.chan_sip_serves(); self.run_install()
+        self.calls.clear(); before, stamp = self.custom.read_bytes(), self.custom.stat().st_mtime_ns
+        self.upgrade(); output = self.run_install()
+        # The transport runs: nothing is reloaded, written or warned; the file was not even touched.
+        self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.custom.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertNotIn('WARN', output); self.assertNotIn('PJSIP now serves', output)
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        # The block is not in the journal of that upgrade: rolling the upgrade back leaves the WebSocket with PJSIP.
+        self.assertNotIn(str(self.custom), [entry['path'] for entry in self.journal()])
+        self.calls.clear(); self.run_rollback()
+        self.assertNotIn(UNLOAD, self.asterisk()); self.assertNotIn(SIP_RELOAD, self.asterisk())
+        self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.pbx.owner, 'pjsip')
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        # Uninstall after all that: the file is no longer among the hashes of the latest install, and its block still goes.
+        self.calls.clear(); output = self.run_uninstall()
+        self.assertEqual(self.custom.read_bytes(), bytes_of(FOREIGN))
+        self.assertEqual(self.pbx.owner, 'chan_sip')
+        self.assertIn(REMOVED, output.splitlines())
+        self.assertNotIn('WARN', output); self.assertEqual(self.state()['status'], 'removed')
+
+    def test_bytes_that_are_not_utf8_survive_the_block(self):
+        raw = b'# caf\xe9 written by hand\nallowguest=no\n'
+        self.custom.write_bytes(raw); self.pbx.chan_sip_serves()
+        self.run_install()
+        self.assertEqual(self.custom.read_bytes(), raw + bytes_of(BLOCK))
+        self.run_uninstall()
+        self.assertEqual(self.custom.read_bytes(), raw)
+
+    def test_an_edited_custom_file_never_stops_a_later_install(self):
+        self.pbx.chan_sip_serves(); self.run_install()
+        # The operator adds a setting of their own in front of the Desk's block: the file is theirs, not a managed one.
+        edited = FOREIGN + 'tcpenable=yes\n' + BLOCK
+        self.put(edited)
+        self.upgrade(); self.run_install()
+        self.assertEqual(self.text(), edited); self.assertEqual(self.state()['version'], '1.2.2')
+
+    # ---- the same release again: "Already installed and healthy" must still be able to move the WebSocket ----
+
+    def test_a_same_release_rerun_on_a_chan_sip_host_moves_the_websocket_and_stays_healthy(self):
+        # The doctor tells the operator to run the installer again: the release on the host is the one in hand.
+        self.ready_for_a_rerun(); self.pbx.chan_sip_serves(); before = self.state()
+        output = self.run_install()
+        self.assertEqual(output.splitlines(), CHECKS + [MOVED, RELOADED, HEALTHY])
+        self.assertEqual(self.text(), FOREIGN + BLOCK)
+        self.assertEqual(self.asterisk(), ['manager show settings', SHOW, SHOW_CHAN_SIP, SIP_RELOAD, LOAD, SHOW])
+        # The running Desk is not touched: no service is stopped, restarted or enabled, and the release is the same.
+        changes = ('stop', 'restart', 'start', 'disable', 'enable')
+        self.assertFalse([argv for argv in self.calls if argv[0] == 'systemctl' and argv[1] in changes], self.calls)
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('pjsip', False))
+        mod.wait_health.assert_called_once_with(20)
+        state = self.state()
+        self.assertEqual(state, dict(before, sip_websocket='pjsip'))
+
+    def test_a_same_release_rerun_on_a_healthy_host_changes_nothing(self):
+        self.ready_for_a_rerun(); self.pbx.pjsip_serves(); self.put(FOREIGN + BLOCK)
+        state = self.state(); state['sip_websocket'] = 'pjsip'; self.state_file.write_text(json.dumps(state))
+        before, stamp, backups, recorded = self.custom.read_bytes(), self.custom.stat().st_mtime_ns, self.backups(), self.state_file.read_bytes()
+        output = self.run_install()
+        self.assertEqual(output.splitlines(), CHECKS + [HEALTHY])
+        self.assertEqual(self.asterisk(), ['manager show settings', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.custom.stat().st_mtime_ns, stamp)
+        self.assertEqual(self.pbx.reloads, []); self.assertEqual(self.pbx.owner, 'pjsip')
+        # Nothing to roll back later either: the state is as it was and no backup directory is left behind.
+        self.assertEqual(self.state_file.read_bytes(), recorded); self.assertEqual(self.backups(), backups)
+
+    def test_a_same_release_rerun_makes_the_websocket_durable_when_pjsip_already_serves(self):
+        self.ready_for_a_rerun(); self.pbx.pjsip_serves()
+        output = self.run_install()
+        self.assertEqual(output.splitlines(), CHECKS + [DURABLE, HEALTHY])
+        self.assertEqual(self.text(), FOREIGN + BLOCK)
+        self.assertEqual(self.asterisk(), ['manager show settings', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual((self.pbx.reloads, self.pbx.owner), ([], 'pjsip'))
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        # Once is enough: the next run finds the block and does nothing at all.
+        content, stamp = self.custom.read_bytes(), self.custom.stat().st_mtime_ns
+        self.calls.clear(); output = self.run_install()
+        self.assertEqual(self.custom.read_bytes(), content); self.assertEqual(self.custom.stat().st_mtime_ns, stamp)
+        self.assertNotIn(DURABLE, output); self.assertIn(HEALTHY, output.splitlines())
+
+    def test_a_failed_takeover_on_a_same_release_rerun_rolls_back_and_is_not_called_healthy(self):
+        self.ready_for_a_rerun(); self.pbx.chan_sip_serves(); self.pbx.decline = True
+        before, recorded = self.custom.read_bytes(), self.state_file.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, r'PJSIP could not take over the SIP WebSocket') as raised:
+            self.run_install()
+        self.assertNotIn('Already installed', raised.exception.output)
+        self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.state_file.read_bytes(), recorded)
+        commands = self.asterisk()
+        self.assertLess(commands.index(UNLOAD), commands.index(SIP_RELOAD, commands.index(SIP_RELOAD) + 1))
+        self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK, FOREIGN])
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('chan_sip', True))
+        # The Desk kept running throughout.
+        self.assertFalse([argv for argv in self.calls if argv[0] == 'systemctl' and argv[1] in ('stop', 'restart', 'disable')], self.calls)
+
+    def test_a_same_release_rerun_without_the_include_stops_instead_of_writing_for_nothing(self):
+        self.ready_for_a_rerun(); self.pbx.pjsip_serves()
+        self.path('/etc/asterisk/sip.conf').write_bytes(bytes_of('[general]\n#include sip_general_additional.conf\n'))
+        before, recorded = self.custom.read_bytes(), self.state_file.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, re.escape('/etc/asterisk/sip.conf does not include sip_general_custom.conf; chan_sip cannot be told to leave the SIP WebSocket to PJSIP')) as raised:
+            self.run_install()
+        self.assertNotIn('Already installed', raised.exception.output)
+        self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.state_file.read_bytes(), recorded)
+        self.assertEqual(self.pbx.owner, 'pjsip')
+
+    # ---- the doctor ----
+
+    def test_doctor_names_the_server_of_the_sip_websocket(self):
+        self.pbx.chan_sip_serves(); self.run_install()
+        self.calls.clear(); output, error = self.run_doctor()
+        lines = output.splitlines()
+        self.assertIsNone(error); self.assertIn('OK: sip_websocket_server', lines)
+        self.assertEqual(lines[lines.index('OK: webrtc_transport') + 1], 'OK: sip_websocket_server')
+        self.assertFalse([line for line in lines if line.startswith('FAIL:')], lines)
+        self.assertIn('WebSocket path, SIP WebSocket server, DTLS certificate', lines[-1])
+        # chan_sip runs on this host, so the doctor reads its jitter buffer as well: one warning to the administrator.
+        self.assertEqual(self.asterisk(), [SHOW, SHOW_CHAN_SIP, 'sip show settings'])
+        self.assertEqual(lines[lines.index('OK: sip_websocket_server') + 1], 'OK: chan_sip_jitterbuffer')
+        # The owner's values: a fixed buffer of 20 ms, forced on every call. A warning, never a failed check.
+        self.pbx.settings = ('Jitterbuffer enabled:   Yes\nJitterbuffer forced:    Yes\nJitterbuffer max size:  20\n'
+                             'Jitterbuffer impl:      fixed\n')
+        self.calls.clear(); output, error = self.run_doctor()
+        lines = output.splitlines()
+        self.assertIsNone(error)
+        self.assertTrue(any(line.startswith('WARN: chan_sip_jitterbuffer \u2014 chan_sip forces a fixed jitter buffer of 20 ms on every call') for line in lines), lines)
+        self.assertFalse([line for line in lines if line.startswith('FAIL:')], lines)
+        chan_sip_line = 'FAIL: sip_websocket_server \u2014 chan_sip (the old SIP driver) serves the SIP WebSocket; the browser phone cannot register. Run the MytelDesk installer again: it hands the WebSocket to PJSIP'
+        not_loaded_line = 'FAIL: sip_websocket_server \u2014 res_pjsip_transport_websocket is not loaded; the browser phone cannot register over the WebSocket'
+        # chan_sip has the WebSocket again and the transport is loaded but declined: the check says what to run.
+        self.pbx.chan_sip_serves(); self.calls.clear()
+        output, error = self.run_doctor()
+        self.assertIn(chan_sip_line, output.splitlines())
+        self.assertEqual(self.asterisk(), [SHOW, SHOW_CHAN_SIP, SHOW_CHAN_SIP, 'sip show settings'])
+        self.assertRegex(str(error), r'1 doctor check\(s\) failed: sip_websocket_server \u2014 chan_sip \(the old SIP driver\) serves the SIP WebSocket')
+        # The transport is not in the module table at all while chan_sip is loaded: Issabel writes websocket_enabled=yes, so chan_sip answers.
+        self.pbx.chan_sip_serves(); self.pbx.modules.pop(PJSIP + '.so')
+        output, error = self.run_doctor()
+        self.assertIn(chan_sip_line, output.splitlines()); self.assertIsNotNone(error)
+        # Without chan_sip nothing serves the WebSocket: loaded but declined, or not in the module table at all.
+        for case in ('loaded but declined', 'not in the module table'):
+            with self.subTest(case=case):
+                self.pbx.nothing_serves()
+                if case == 'not in the module table': self.pbx.modules.pop(PJSIP + '.so')
+                self.calls.clear()
+                output, error = self.run_doctor()
+                # The jitter check looks at chan_sip's module row as well and reads no settings without it.
+                self.assertIn(not_loaded_line, output.splitlines()); self.assertEqual(self.asterisk(), [SHOW, SHOW_CHAN_SIP, SHOW_CHAN_SIP])
+                self.assertRegex(str(error), r'1 doctor check\(s\) failed: sip_websocket_server \u2014 res_pjsip_transport_websocket is not loaded')
+
+    # ---- uninstall ----
+
+    def test_uninstall_removes_the_block_and_hands_the_websocket_back(self):
+        self.pbx.chan_sip_serves(); self.run_install()
+        self.calls.clear(); before = self.custom.stat()
+        with self.written() as atomic:
+            output = self.run_uninstall()
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertEqual(self.block_writes(atomic)[0][0][1:], (bytes_of(FOREIGN), stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid))
+        # With the Desk stopped, the transport goes first and chan_sip is reloaded after it, before the Desk is disabled.
+        at = lambda command: self.position(['asterisk', '-rx', command])
+        self.assertLess(self.position(['systemctl', 'stop', 'myteldesk']), at(SHOW))
+        self.assertLess(at(UNLOAD), at(SIP_RELOAD))
+        self.assertLess(at(SIP_RELOAD), self.position(['systemctl', 'disable', 'myteldesk']))
+        self.assertEqual((self.pbx.modules, self.pbx.owner, self.pbx.chan_sip_websocket), ({'chan_sip.so': 'Running'}, 'chan_sip', True))
+        self.assertEqual([line for line in output.splitlines() if 'chan_sip' in line or line.startswith('WARN')], [REMOVED])
+        self.assertIn('Service/proxy/AMI include removed. Database, accounts, credentials, data and backups retained.', output)
+        state = self.state()
+        self.assertEqual(state['status'], 'removed'); self.assertNotIn('sip_websocket', state)
+
+    def test_uninstall_without_a_running_transport_hands_nothing_back(self):
+        self.pbx.chan_sip_serves(); self.run_install()
+        # Asterisk restarted without its WebSocket transport since: nothing of PJSIP holds the WebSocket.
+        self.pbx.modules.pop(PJSIP + '.so'); self.pbx.owner = None
+        self.calls.clear(); output = self.run_uninstall()
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertEqual(self.asterisk(), [SHOW, 'manager reload'])
+        self.assertIn("Removed the Desk's chan_sip block from /etc/asterisk/sip_general_custom.conf; the PJSIP WebSocket transport was not running, so nothing was handed back to chan_sip.", output.splitlines())
+        self.assertEqual(self.state()['status'], 'removed')
+
+    def test_a_failed_hand_back_is_a_warning_and_the_desk_is_still_uninstalled(self):
+        self.pbx.chan_sip_serves(); self.run_install()
+        self.pbx.fail = {SIP_RELOAD}; self.calls.clear()
+        output = self.run_uninstall()
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertIn(UNLOAD, self.asterisk())
+        self.assertEqual([line for line in output.splitlines() if line.startswith('WARN')],
+                         ['WARN: chan_sip WebSocket hand-back incomplete: "asterisk -rx \'sip reload\'" failed (exit 1). Check /etc/asterisk/sip_general_custom.conf and run "asterisk -rx \'module unload res_pjsip_transport_websocket.so\'" and then "asterisk -rx \'sip reload\'" by hand.'])
+        self.assertIn(REMOVED, output)
+        self.assertIn('Service/proxy/AMI include removed.', output); self.assertEqual(self.state()['status'], 'removed')
+
+    def test_an_unreadable_file_is_reported_and_the_desk_is_still_uninstalled(self):
+        self.pbx.chan_sip_serves(); self.run_install(); self.calls.clear()
+        with mock.patch.object(mod, 'sip_general_custom_text', side_effect=OSError('fixture read failure')):
+            output = self.run_uninstall()
+        self.assertEqual([line for line in output.splitlines() if line.startswith('WARN')],
+                         ['WARN: chan_sip WebSocket hand-back incomplete: the chan_sip WebSocket block in /etc/asterisk/sip_general_custom.conf was not removed (fixture read failure). Check /etc/asterisk/sip_general_custom.conf and run "asterisk -rx \'module unload res_pjsip_transport_websocket.so\'" and then "asterisk -rx \'sip reload\'" by hand.'])
+        self.assertEqual(self.text(), FOREIGN + BLOCK)
+        self.assertEqual(self.state()['status'], 'removed')
+
+    def test_uninstall_without_the_block_touches_nothing(self):
+        # PJSIP had the WebSocket before the Desk came and chan_sip is not loaded: there was never a block to own.
+        self.pbx.pjsip_serves(chan_sip=False); self.run_install(); self.calls.clear()
+        output = self.run_uninstall()
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertEqual(self.asterisk(), ['manager reload'])
+        self.assertNotIn('chan_sip', output); self.assertNotIn('WARN', output)
+        self.assertEqual(self.pbx.owner, 'pjsip')
+
+    def test_uninstall_removes_a_file_the_desk_created(self):
+        self.custom.unlink(); self.pbx.chan_sip_serves()
+        with self.written() as atomic:
+            self.run_install()
+        self.assertEqual(self.text(), BLOCK)
+        # Created as asterisk:asterisk 0644, the identity of the AMI account file.
+        self.assertEqual(self.block_writes(atomic)[0][0][2:], (0o644, 1000, 1000))
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        self.run_uninstall()
+        self.assertFalse(self.custom.exists()); self.assertEqual(self.pbx.owner, 'chan_sip')
+
+    def test_uninstall_keeps_what_the_operator_wrote_after_the_takeover(self):
+        self.pbx.chan_sip_serves(); self.run_install()
+        self.put(FOREIGN + BLOCK + 'tcpenable=yes\n')
+        self.calls.clear(); output = self.run_uninstall()
+        self.assertEqual(self.text(), FOREIGN + 'tcpenable=yes\n')
+        self.assertNotIn('WARN', output); self.assertEqual(self.state()['status'], 'removed')
+
+    # ---- rollback and recovery ----
+
+    def test_rollback_of_the_upgrade_that_moved_the_websocket_gives_it_back_to_chan_sip(self):
+        self.existing(); self.pbx.chan_sip_serves()
+        self.run_install()
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        self.calls.clear(); output = self.run_rollback()
+        self.assertEqual(self.text(), FOREIGN)
+        commands = self.asterisk()
+        self.assertLess(commands.index(UNLOAD), commands.index(SIP_RELOAD))
+        self.assertEqual((self.pbx.modules, self.pbx.owner, self.pbx.chan_sip_websocket), ({'chan_sip.so': 'Running'}, 'chan_sip', True))
+        self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK, FOREIGN])
+        state = self.state()
+        self.assertEqual(state['version'], '1.2.0'); self.assertNotIn('sip_websocket', state)
+        self.assertIn('Previous code/config restored and healthy.', output); self.assertNotIn('WARN', output)
+
+    def test_rollback_of_an_upgrade_that_only_wrote_the_block_touches_nothing_live(self):
+        # PJSIP served the WebSocket before the upgrade; the upgrade only wrote the block for the next start.
+        self.existing(); self.pbx.pjsip_serves()
+        self.run_install()
+        self.assertEqual(self.state()['sip_websocket'], 'pjsip')
+        self.calls.clear(); self.run_rollback()
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertEqual(self.asterisk(), [])
+        self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner), ('Running', 'pjsip'))
+        self.assertNotIn('sip_websocket', self.state()); self.assertEqual(self.state()['version'], '1.2.0')
+
+    def test_the_recovery_of_an_interrupted_run_that_only_wrote_the_block_touches_nothing_live(self):
+        previous = self.existing(); self.pbx.pjsip_serves()
+        transaction = mod.Transaction(); transaction.write(self.custom, FOREIGN + BLOCK)
+        directory = transaction.directory
+        (directory / 'previous-state.json').write_text(json.dumps(previous))
+        self.recording.started = True; self.recording.intent['started'] = True
+        state = dict(previous, pending_journal=str(directory / 'journal.json'), pending_current=None, pending_recording=self.recording.intent)
+        self.calls.clear()
+        with mock.patch('sys.stdout', io.StringIO()):
+            mod.recover_pending(state)
+        self.assertEqual(self.text(), FOREIGN)
+        self.assertNotIn(UNLOAD, self.asterisk()); self.assertNotIn(SIP_RELOAD, self.asterisk())
+        self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner), ('Running', 'pjsip'))
+
+    def test_the_recovery_of_an_interrupted_run_gives_the_websocket_back_to_chan_sip(self):
+        previous = self.existing(); self.pbx.chan_sip_serves()
+        # What an upgrade killed right after its takeover left: the block in the file, noted as the takeover it
+        # is, and the WebSocket with PJSIP.
+        transaction = mod.Transaction(); transaction.write(self.custom, FOREIGN + BLOCK, note=mod.WEBSOCKET_TAKEOVER)
+        self.pbx.answer(SIP_RELOAD); self.pbx.answer(LOAD)
+        directory = transaction.directory
+        (directory / 'previous-state.json').write_text(json.dumps(previous))
+        self.recording.started = True; self.recording.intent['started'] = True
+        state = dict(previous, pending_journal=str(directory / 'journal.json'), pending_current=None, pending_recording=self.recording.intent)
+        self.calls.clear()
+        with mock.patch('sys.stdout', io.StringIO()) as output:
+            self.assertEqual(mod.recover_pending(state), previous)
+        self.assertEqual(self.text(), FOREIGN)
+        commands = self.asterisk()
+        self.assertLess(commands.index(UNLOAD), commands.index(SIP_RELOAD))
+        # The file was restored before chan_sip was reloaded: the reload of the hand-back saw no block.
+        self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK, FOREIGN])
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('chan_sip', True))
+        self.assertNotIn('WARN', output.getvalue()); self.assertIn('Recovered the interrupted configuration transaction', output.getvalue())
+
+    def test_the_recovery_of_an_interrupted_run_without_the_block_runs_no_websocket_command(self):
+        previous = self.existing(); self.pbx.pjsip_serves()
+        transaction = mod.Transaction(); transaction.write(self.unit, 'half-written unit\n')
+        directory = transaction.directory
+        (directory / 'previous-state.json').write_text(json.dumps(previous))
+        self.recording.started = True; self.recording.intent['started'] = True
+        state = dict(previous, pending_journal=str(directory / 'journal.json'), pending_current=None, pending_recording=self.recording.intent)
+        self.calls.clear()
+        with mock.patch('sys.stdout', io.StringIO()):
+            mod.recover_pending(state)
+        self.assertNotIn(UNLOAD, self.asterisk()); self.assertNotIn(SIP_RELOAD, self.asterisk())
+
+
+if __name__ == '__main__':
+    unittest.main()

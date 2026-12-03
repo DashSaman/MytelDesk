@@ -536,6 +536,17 @@ export async function setExtensionUsernameInPbx(extension: string, username: str
   return upsertSipKeyword(extension, 'username', username);
 }
 
+/**
+ * The codec list of an extension's endpoint (`allow`, in priority order): what a browser-only
+ * endpoint gets wideband first (services/webrtc-readiness widebandFirst). Issabel reads one
+ * comma-separated row; an empty value is refused, since it would leave the endpoint without a codec.
+ */
+export async function setExtensionCodecsInPbx(extension: string, codecs: string): Promise<boolean> {
+  const list = String(codecs ?? '').trim();
+  if (!list) return false;
+  return upsertSipKeyword(extension, 'allow', list);
+}
+
 // How many devices may hold a registration on one extension at the same time. FreePBX and
 // Issabel provision every AOR with max_contacts=1 and remove_existing=yes, so the second
 // client to REGISTER evicts the first: a user signed in on the web softphone and the mobile
@@ -712,9 +723,10 @@ export function dtlsCertificateAvailable(): boolean {
  *
  * With `certificate` the rows name Issabel's certificate file; without it (unreadable here)
  * Asterisk generates one. `allow` is written only with `fixCodecs`, when the endpoint has no
- * codec a browser can offer.
+ * codec a browser can offer or its codecs are not in the order that gives the widest audio: the
+ * list is `codecs` (services/webrtc-readiness), else BROWSER_CODEC_LIST.
  */
-export function issabelWebrtcOnKeywords(opts: { certificate: boolean; fixCodecs: boolean }): [string, string][] {
+export function issabelWebrtcOnKeywords(opts: { certificate: boolean; fixCodecs: boolean; codecs?: string }): [string, string][] {
   const keywords: [string, string][] = [
     ['media_encryption', 'dtls'],
     ['ice_support', 'yes'],
@@ -728,7 +740,7 @@ export function issabelWebrtcOnKeywords(opts: { certificate: boolean; fixCodecs:
     keywords.push(['dtls_auto_generate_cert', 'yes']);
   }
   keywords.push(['transport', '']);
-  if (opts.fixCodecs) keywords.push(['allow', BROWSER_CODEC_LIST]);
+  if (opts.fixCodecs) keywords.push(['allow', opts.codecs && opts.codecs.trim() ? opts.codecs.trim() : BROWSER_CODEC_LIST]);
   return keywords;
 }
 
@@ -774,7 +786,7 @@ export async function writeExtensionWebrtc(
   extension: string,
   enabled: boolean,
   pbx: string | null,
-  opts: { certificate?: boolean; fixCodecs?: boolean } = {},
+  opts: { certificate?: boolean; fixCodecs?: boolean; codecs?: string } = {},
 ): Promise<WebrtcWriteResult> {
   const ext = pyStr(extension ?? '').trim();
   if (!ext || extension === null || extension === undefined) return { ok: false, error: 'extension required' };
@@ -785,7 +797,7 @@ export async function writeExtensionWebrtc(
   try {
     await withTransaction(async (conn) => {
       if (isIssabel) {
-        targets = enabled ? issabelWebrtcOnKeywords({ certificate, fixCodecs }) : ISSABEL_WEBRTC_OFF;
+        targets = enabled ? issabelWebrtcOnKeywords({ certificate, fixCodecs, codecs: opts.codecs }) : ISSABEL_WEBRTC_OFF;
         for (const [keyword, value] of targets) await setSipKeywordRow(conn, ext, keyword, value, true);
       } else {
         const flag = enabled ? 'yes' : 'no';
