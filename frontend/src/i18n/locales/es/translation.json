@@ -455,6 +455,8 @@
     "multiDeviceLabel": "Navegador y teléfono a la vez",
     "multiDeviceHint": "Permite que esta extensión siga conectada en el softphone web y en la app móvil a la vez (máximo de contactos 2 en lugar de 1). Suenan los dos, y contestar en uno detiene el otro. Si está desactivado, iniciar sesión en uno cierra la sesión del otro.",
     "multiDeviceSaveFailed": "Usuario guardado, pero no se pudo actualizar el límite de dispositivos.",
+    "webrtcSaveDeferred": "Usuario guardado. El cambio de WebRTC también se guardó y se aplica en cuanto no haya llamadas.",
+    "multiDeviceSaveDeferred": "Usuario guardado. El límite de dispositivos también se guardó y se aplica en cuanto no haya llamadas.",
     "role": "Rol",
     "monitorModes": "Modos de monitorización (selecciona uno o más)",
     "groupsLabel": "Grupos (el usuario obtiene acceso a agentes y colas de los grupos seleccionados)",

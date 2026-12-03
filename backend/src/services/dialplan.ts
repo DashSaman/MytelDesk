@@ -32,7 +32,7 @@ import { env } from '../core/config';
 import { getLogger, pyStr } from '../core/logger';
 import { pyFloat, truthy } from '../core/py';
 import * as dbm from '../db/db-manager';
-import { commandAllowed, refused } from '../core/shadow';
+import { commandAllowed, refused, shadowMode } from '../core/shadow';
 import { amiAction } from './sip-push';
 
 const log = getLogger('services.dialplan');
@@ -326,9 +326,13 @@ export interface ReloadOutcome {
 export const QUIET_LINE_WAIT_SECONDS = 45;
 /** Seconds between two looks at the line while an apply waits. */
 export const QUIET_LINE_POLL_SECONDS = 5;
-/** How often a put-off apply looks for a free line, and after how long it gives up (seconds). */
+/**
+ * How often a put-off apply looks for a free line, and after how long it gives up (seconds). A
+ * whole day: a PBX whose line is rarely free must not lose a saved change, a rotated SIP secret
+ * of a deactivated user say, after half an hour. The timer never keeps the process alive.
+ */
 export const DEFERRED_APPLY_POLL_SECONDS = 15;
-export const DEFERRED_APPLY_MAX_SECONDS = 30 * 60;
+export const DEFERRED_APPLY_MAX_SECONDS = 24 * 60 * 60;
 
 /**
  * The channel count of `core show channels count` ("12 active channels"), or null when the
@@ -370,7 +374,9 @@ function sleepSeconds(seconds: number): Promise<void> {
 
 /**
  * Wait for a line without calls, looking again every `pollSeconds` until `waitSeconds` have
- * passed. Quiet at once when the count cannot be told: nothing was read that could judge the line.
+ * passed. Quiet at once when the count cannot be told: nothing was read that could judge the line,
+ * and a Manager interface that does not answer must not hold back every change. That is said in
+ * one warning line, because the apply then runs under whatever calls are up.
  */
 export async function waitForQuietLine(
   waitSeconds: number = QUIET_LINE_WAIT_SECONDS,
@@ -379,8 +385,13 @@ export async function waitForQuietLine(
   const started = Date.now();
   for (;;) {
     const channels = await activeChannelCount();
-    if (channels === null || channels === 0) return { quiet: true, waitedSeconds: (Date.now() - started) / 1000, channels };
-    if ((Date.now() - started) / 1000 >= waitSeconds) return { quiet: false, waitedSeconds: (Date.now() - started) / 1000, channels };
+    const waitedSeconds = (Date.now() - started) / 1000;
+    if (channels === null) {
+      log.warning('The number of active channels could not be read, so the line counts as free and the configuration is applied now');
+      return { quiet: true, waitedSeconds, channels };
+    }
+    if (channels === 0) return { quiet: true, waitedSeconds, channels };
+    if (waitedSeconds >= waitSeconds) return { quiet: false, waitedSeconds, channels };
     await sleepSeconds(pollSeconds);
   }
 }
@@ -394,35 +405,101 @@ export function applyNotDoneMessage(outcome: ReloadOutcome, fallback: string): s
   return outcome.deferred ? DEFERRED_APPLY_MESSAGE : fallback;
 }
 
-/** One put-off apply per PBX flavour: since when, and the timer that looks for a free line. */
-const deferredApplies = new Map<string, { since: number; timer: NodeJS.Timeout | null }>();
+/** One put-off apply of one PBX flavour, as long as it waits for a free line. */
+interface DeferredApply {
+  /** When the apply was put off first (epoch milliseconds): the give-up window counts from here. */
+  since: number;
+  /**
+   * How many applies had been called (applySerial) when the latest change was put off. Only an
+   * apply called after it has that change in what it applies (covered).
+   */
+  putOff: number;
+  /** The timer that looks for a free line; null while it looks. */
+  timer: NodeJS.Timeout | null;
+}
+
+/** One put-off apply per PBX flavour. */
+const deferredApplies = new Map<string, DeferredApply>();
+
+/** How many applies were called so far (applyNow): the order of an apply and of a change put off. */
+let applySerial = 0;
 
 /** The PBX flavours with a put-off apply (diagnostics and tests). */
 export function deferredApplyKinds(): string[] {
   return [...deferredApplies.keys()];
 }
 
-/** Forget every put-off apply (tests). */
+/** Forget every put-off apply (tests). The settings that remember them are left to the tests too. */
 export function clearDeferredApplies(): void {
   for (const entry of deferredApplies.values()) if (entry.timer) clearTimeout(entry.timer);
   deferredApplies.clear();
 }
 
 /**
+ * The Desk setting that keeps a put-off apply across a restart of the Desk (OpDesk_settings): one
+ * per PBX flavour, holding the time the apply was put off (epoch milliseconds). It is written when
+ * an apply is put off, removed when the apply ran or was given up, and read when the Desk starts
+ * (resumeDeferredApplies): a change that stays saved must not depend on one process living on.
+ */
+export function deferredApplySetting(kind: string): string {
+  return `PBX_APPLY_PENDING_${String(kind).toUpperCase()}`;
+}
+
+/** Remember a put-off apply in the Desk's settings, with the time it was put off. */
+async function rememberDeferredApply(kind: PbxKind, since: number): Promise<void> {
+  // setSetting says why it could not; this says what that costs.
+  if (!(await dbm.setSetting(deferredApplySetting(kind), String(since)))) {
+    log.error('The put-off %s apply is not remembered in the settings: a Desk restart before the line is free loses it', kind);
+  }
+}
+
+/** Remove the setting of a put-off apply: it ran, or it was given up. */
+async function forgetDeferredApply(kind: PbxKind): Promise<void> {
+  await dbm.setSetting(deferredApplySetting(kind), null);
+}
+
+/**
+ * Whether the successful apply number `serial` covers the put-off apply of `kind`: it does when it
+ * was called after the latest change was put off, and the entry is then forgotten (its timer, the
+ * map, the setting). It does not when a change was put off while that apply already ran -- that
+ * change is not in what it applied -- or when nothing is put off: the entry then stays and keeps
+ * looking for a free line.
+ */
+async function covered(kind: PbxKind, serial: number): Promise<boolean> {
+  const entry = deferredApplies.get(kind);
+  if (!entry || entry.putOff >= serial) return false;
+  if (entry.timer) clearTimeout(entry.timer);
+  deferredApplies.delete(kind);
+  await forgetDeferredApply(kind);
+  return true;
+}
+
+/**
  * Try a put-off apply again once the line is free, every DEFERRED_APPLY_POLL_SECONDS, and give
  * up after DEFERRED_APPLY_MAX_SECONDS (a later request asks for the apply again). One apply per
- * PBX flavour at a time; the timer never keeps the process alive.
+ * PBX flavour at a time; the timer never keeps the process alive. The put-off apply is remembered
+ * in the Desk's settings (deferredApplySetting) and scheduled again by the next startup of the
+ * Desk (resumeDeferredApplies), so a restart inside the window does not lose the saved change.
+ *
+ * Called again while the flavour has a put-off apply, it only notes that a change was put off
+ * now: the apply still to come covers it -- unless one is running at this moment, which began
+ * before the change was saved; the entry then outlives that apply (covered).
  */
-export function scheduleDeferredApply(pbxType: string | null = null): void {
+export async function scheduleDeferredApply(pbxType: string | null = null, since: number = Date.now()): Promise<void> {
   const kind = pbxKind(pbxType);
-  if (deferredApplies.has(kind)) return;
-  const entry: { since: number; timer: NodeJS.Timeout | null } = { since: Date.now(), timer: null };
+  const waiting = deferredApplies.get(kind);
+  if (waiting) {
+    waiting.putOff = applySerial;
+    return;
+  }
+  const entry: DeferredApply = { since, putOff: applySerial, timer: null };
   deferredApplies.set(kind, entry);
   const look = async (): Promise<void> => {
     entry.timer = null;
     const waited = (Date.now() - entry.since) / 1000;
     if (waited >= DEFERRED_APPLY_MAX_SECONDS) {
       deferredApplies.delete(kind);
+      await forgetDeferredApply(kind);
       log.warning('The put-off %s apply was not run: the line stayed busy for %d minutes', kind, Math.round(waited / 60));
       return;
     }
@@ -434,15 +511,17 @@ export function scheduleDeferredApply(pbxType: string | null = null): void {
     }
     // An unknown count is not a free line: the background apply only ever runs on a counted zero.
     if (channels === 0) {
-      const outcome = await applyNow(kind);
-      if (outcome.ok) {
-        deferredApplies.delete(kind);
+      const { outcome, serial } = await applyNow(kind);
+      // Only an apply that ran settles anything: a failed one leaves the entry as it was.
+      if (outcome.ok && (await covered(kind, serial))) {
         log.info('The put-off %s apply ran on a free line', kind);
         return;
       }
-      log.warning('The put-off %s apply failed: %s', kind, outcome.error);
+      if (outcome.ok) log.info('The put-off %s apply ran, but a change was put off while it ran: the next free line applies that too', kind);
+      else log.warning('The put-off %s apply failed: %s', kind, outcome.error);
     }
-    if (!deferredApplies.has(kind)) return;
+    // Forgotten meanwhile (a request's apply covered it, or the tests): nothing is left to look for.
+    if (deferredApplies.get(kind) !== entry) return;
     entry.timer = setTimeout(() => {
       void look();
     }, DEFERRED_APPLY_POLL_SECONDS * 1000);
@@ -452,12 +531,37 @@ export function scheduleDeferredApply(pbxType: string | null = null): void {
     void look();
   }, DEFERRED_APPLY_POLL_SECONDS * 1000);
   entry.timer.unref();
+  await rememberDeferredApply(kind, since);
+}
+
+/**
+ * Schedule again the applies that were put off before the Desk was last stopped: each setting of
+ * deferredApplySetting names one, with the time it was put off. The window goes on from that
+ * time, so one given up in the meantime is forgotten like the running Desk would have. Nothing in
+ * shadow mode: that instance never applies anything, and the setting stays for the live one.
+ */
+export async function resumeDeferredApplies(): Promise<void> {
+  if (shadowMode()) return;
+  for (const kind of ['issabel', 'freepbx'] as const) {
+    const stored = await dbm.getSetting(deferredApplySetting(kind), null);
+    if (stored === null || deferredApplies.has(kind)) continue;
+    const since = Number(stored);
+    if (!Number.isFinite(since) || since <= 0) {
+      log.warning('The setting %s names no time an apply was put off: it is forgotten', deferredApplySetting(kind));
+      await forgetDeferredApply(kind);
+      continue;
+    }
+    log.info('A %s apply was put off before the Desk stopped: it is scheduled again', kind);
+    await scheduleDeferredApply(kind, since);
+  }
 }
 
 /**
  * Apply PBX configuration (SIP/WebRTC changes made in the PBX database) and say what came of
  * it -- only when no call is up: the apply waits for a free line (waitForQuietLine) and, when
- * the line stays busy, is put off (`deferred`) and tried again in the background.
+ * the line stays busy, is put off (`deferred`) and tried again in the background, across a
+ * restart of the Desk too (deferredApplySetting, resumeDeferredApplies). Applies never overlap:
+ * each waits for the one before it (applyNow).
  *
  * What the apply runs:
  *   Issabel: standalone uses the native do_reload adapter and verifies completion;
@@ -478,22 +582,42 @@ export async function reloadAsteriskSipDetail(
   const line = await waitForQuietLine(wait.waitSeconds, wait.pollSeconds);
   if (!line.quiet) {
     log.warning('Not applying the %s configuration: %d channels are up after %d seconds; put off', kind, line.channels, Math.round(line.waitedSeconds));
-    scheduleDeferredApply(kind);
+    await scheduleDeferredApply(kind);
     return { ok: false, error: DEFERRED_APPLY_MESSAGE, deferred: true };
   }
   if (line.waitedSeconds > 0) log.info('Waited %d seconds for a free line before applying the %s configuration', Math.round(line.waitedSeconds), kind);
-  const outcome = await applyNow(kind);
-  // Another request may have put the same apply off while this one waited; it has run now.
-  if (outcome.ok && deferredApplies.has(kind)) {
-    const entry = deferredApplies.get(kind);
-    if (entry?.timer) clearTimeout(entry.timer);
-    deferredApplies.delete(kind);
-  }
+  const { outcome, serial } = await applyNow(kind);
+  // This apply was called after every change that was put off before, so the put-off apply of the
+  // same flavour is settled; one put off while this apply already ran keeps waiting (covered).
+  if (outcome.ok && (await covered(kind, serial))) log.info('The %s apply another request put off ran with this one', kind);
   return outcome;
 }
 
-/** The apply itself, without the wait: one run of the PBX flavour's command. */
-async function applyNow(kind: PbxKind): Promise<ReloadOutcome> {
+/** The tail of the queue of applies: the next one waits for it, so two never run at once. */
+let applyQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * The apply itself, without the wait: one run of the PBX flavour's command, after every apply
+ * called before it has ended. Never two at once, whatever asked for them -- a request that found
+ * the line free while the put-off apply of the background was still running, say: two
+ * `amportal a r` regenerate the PBX configuration into the same files. `serial` is the apply's
+ * number (applySerial), which says which changes put off it covers (covered).
+ */
+async function applyNow(kind: PbxKind): Promise<{ outcome: ReloadOutcome; serial: number }> {
+  const serial = ++applySerial;
+  const run = applyQueue.then(
+    () => applyAlone(kind),
+    () => applyAlone(kind),
+  );
+  applyQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run.then((outcome) => ({ outcome, serial }));
+}
+
+/** One run of the PBX flavour's command, alone (applyNow). */
+async function applyAlone(kind: PbxKind): Promise<ReloadOutcome> {
   try {
     let result: CompletedProcess;
     if (kind === 'issabel') {

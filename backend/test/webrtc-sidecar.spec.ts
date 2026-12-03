@@ -38,6 +38,14 @@ import * as sidecar from '../src/services/webrtc-sidecar';
 const mocked = (fn: unknown) => fn as jest.Mock;
 /** The two read-only CLI listings the readiness answer starts with (the WebSocket server, the codecs). */
 const READ_COMMANDS = ['module show like res_pjsip_transport_websocket', 'core show codecs audio'];
+/**
+ * `core show codecs audio` as Asterisk 18.23.1 on the owner's Issabel prints it (format, type,
+ * name, codec name, description). The fake AMI answers it unless a test makes the listing
+ * unreadable: a Manager interface that answers knows Asterisk's codecs.
+ */
+const CODEC_LISTING = ['alaw', 'g722', 'opus', 'ulaw'].map(
+  (codec, index) => `${String(index + 2).padStart(8)} audio ${codec.padEnd(12)} ${codec.padEnd(16)} (${codec})`,
+);
 /** The AMI calls that change anything: every call but the two read-only listings. */
 const writes = () =>
   (amiAction as jest.Mock).mock.calls.filter((c) => !(c[0] === 'Command' && READ_COMMANDS.includes(String(c[1]?.Command))));
@@ -53,7 +61,7 @@ const SECRET_24 = expect.stringMatching(/^[A-Za-z0-9]{24}$/);
 /** astdb behind the AMI mock: `${Family}/${Key}` -> Val */
 const astdb = new Map<string, string>();
 
-type AmiResult = { response: Record<string, string>; events: Array<Record<string, string>> };
+type AmiResult = { response: Record<string, string | string[]>; events: Array<Record<string, string>> };
 
 function fakeAmi(name: string, params: Record<string, string>): AmiResult {
   const id = '1';
@@ -75,7 +83,12 @@ function fakeAmi(name: string, params: Record<string, string>): AmiResult {
   }
   if (name === 'Command') {
     return {
-      response: { Response: 'Success', ActionID: id, Message: 'Command output follows' },
+      response: {
+        Response: 'Success',
+        ActionID: id,
+        Message: 'Command output follows',
+        ...(params.Command === READ_COMMANDS[1] ? { Output: CODEC_LISTING } : {}),
+      },
       events: [{ Event: 'CommandOutput', ActionID: id, Output: params.Command }],
     };
   }
@@ -855,5 +868,62 @@ describe('sidecar tier selection', () => {
     expect(writes().filter((c) => c[0] === 'DBPut')).toEqual([['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2&2w' }]]);
     expect(astdb.get('AMPUSER/2/device')).toBe('2&2w');
     expect(writes().some((c) => c[0] === 'Command')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The codec list of a sidecar that exists already, while Asterisk's codecs are unknown
+// ---------------------------------------------------------------------------
+
+describe('the codecs of an existing sidecar', () => {
+  // Last in the file: it tells the module a codec list, which the tests before it do not expect.
+  const NARROW = 'ulaw,alaw,g722,opus';
+  const WIDE = 'opus,g722,ulaw,alaw';
+
+  test('while the codecs cannot be read an existing sidecar keeps its list: nothing written, nothing reloaded', async () => {
+    sidecar.setSidecarCodecs(['opus', 'g722', 'ulaw', 'alaw']);
+    await sidecar.provisionSidecar('2', OPTS);
+    const written = fileText();
+    expect(written).toContain(`allow=${WIDE}\n`);
+    // The Manager interface does not answer `core show codecs audio` (services/webrtc-readiness).
+    sidecar.setSidecarCodecs(null);
+    expect(sidecar.sidecarCodecList()).toBe(WIDE);
+    mocked(amiAction).mockClear();
+    const again = await sidecar.provisionSidecar('2', OPTS);
+    expect(again).toMatchObject({ ok: true, written: false });
+    expect(fileText()).toBe(written);
+    expect(writes().map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']);
+    // Written again for another reason (the caller id name): with the list it has, not the list of before.
+    const renamed = await sidecar.provisionSidecar('2', { ...OPTS, displayName: 'Anna' });
+    expect(renamed).toMatchObject({ ok: true, written: true });
+    expect(fileText()).toContain('callerid=Anna <2>\n');
+    expect(fileText()).toContain(`allow=${WIDE}\n`);
+    expect(fileText()).not.toContain(`allow=${NARROW}\n`);
+  });
+
+  test('one with the list of before keeps that too while nothing is known, and gets the wideband-first list once something is', async () => {
+    sidecar.setSidecarCodecs(['ulaw', 'alaw', 'g722', 'opus']);
+    await sidecar.provisionSidecar('2', OPTS);
+    const written = fileText();
+    sidecar.setSidecarCodecs(null);
+    mocked(amiAction).mockClear();
+    expect(await sidecar.provisionSidecar('2', OPTS)).toMatchObject({ ok: true, written: false });
+    expect(fileText()).toBe(written);
+    expect(writes().map((c) => c[0])).toEqual(['DBGet', 'DBGet', 'DBGet', 'DBGet', 'DBGet']); // the astdb keys only
+    // Asterisk's codecs are read: the list is not the one the Desk writes, so it is rewritten. Once.
+    sidecar.setSidecarCodecs(['opus', 'g722', 'ulaw', 'alaw']);
+    expect(await sidecar.provisionSidecar('2', OPTS)).toMatchObject({ ok: true, written: true });
+    expect(fileText()).toContain(`allow=${WIDE}\n`);
+    expect(fileText()).not.toContain(`allow=${NARROW}\n`);
+    expect(writes().filter((c) => c[0] === 'Command')).toEqual([['Command', { Command: 'pjsip reload' }, 15]]);
+    expect(await sidecar.provisionSidecar('2', OPTS)).toMatchObject({ ok: true, written: false });
+  });
+
+  test('a list that is not codec names changes nothing; an unknown one leaves the list of the others as it was', () => {
+    sidecar.setSidecarCodecs(['opus', 'g722', 'ulaw', 'alaw']);
+    sidecar.setSidecarCodecs([]);
+    expect(sidecar.sidecarCodecList()).toBe(WIDE);
+    sidecar.setSidecarCodecs(null);
+    expect(sidecar.sidecarCodecList()).toBe(WIDE);
   });
 });

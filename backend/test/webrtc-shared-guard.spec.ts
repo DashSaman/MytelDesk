@@ -61,6 +61,7 @@ jest.mock('../src/services/webrtc-sidecar', () => ({
 }));
 jest.mock('../src/services/dialplan', () => ({
   reloadAsteriskSipDetail: jest.fn(),
+  resumeDeferredApplies: jest.fn(),
   pbxApplyCommand: jest.fn(() => 'amportal a r'),
   enableMobileWake: jest.fn(),
   enableQos: jest.fn(),
@@ -87,7 +88,7 @@ import * as fs from 'fs';
 import { getLogger, setLogLevel } from '../src/core/logger';
 import * as lifespan from '../src/core/lifespan';
 import * as dbm from '../src/db/db-manager';
-import { reloadAsteriskSipDetail } from '../src/services/dialplan';
+import { reloadAsteriskSipDetail, resumeDeferredApplies } from '../src/services/dialplan';
 import * as sipPush from '../src/services/sip-push';
 import { endpointContacts, liveEndpointDetail, setContactStatusListener } from '../src/services/sip-push';
 import * as readiness from '../src/services/webrtc-readiness';
@@ -181,7 +182,7 @@ function registeredListener(): Listener {
 }
 
 /** A log method of a module, spied on: it counts the lines whatever LOG_LEVEL is. */
-function spyLog(module: string, level: 'info' | 'error'): jest.SpyInstance {
+function spyLog(module: string, level: 'info' | 'error' | 'warning'): jest.SpyInstance {
   return jest.spyOn(getLogger(module), level);
 }
 
@@ -744,5 +745,30 @@ describe('lifespan wiring of the two WebRTC guards', () => {
     } finally {
       runtimeMock.monitor = monitorFake;
     }
+  });
+
+  test('startup asks for a put-off PBX apply again, last of all: a change saved before the Desk stopped still has to reach the PBX', async () => {
+    await lifespan.startup();
+    expect(resumeDeferredApplies).toHaveBeenCalledTimes(1);
+    // After every service: the guards it starts after are up.
+    expect(mocked(sipPush.start).mock.invocationCallOrder[0]).toBeLessThan(mocked(resumeDeferredApplies).mock.invocationCallOrder[0]);
+    expect(mocked(setContactStatusListener).mock.invocationCallOrder[0]).toBeLessThan(mocked(resumeDeferredApplies).mock.invocationCallOrder[0]);
+    expect(jest.getTimerCount()).toBe(2); // the sweeps of the guards; the apply itself is mocked here
+  });
+
+  test('not on a boot where a startup step failed: nothing is applied on its own then, and it is said', async () => {
+    jest.spyOn(guard, 'startSharedGuard').mockImplementationOnce(() => {
+      throw new Error('AMI down');
+    });
+    const error = spyLog('core.lifespan', 'error');
+    const warning = spyLog('core.lifespan', 'warning');
+    await lifespan.startup();
+    expect(resumeDeferredApplies).not.toHaveBeenCalled();
+    expect(error.mock.calls.filter((c) => c[0] === 'Startup step %s failed: %s')).toHaveLength(1);
+    expect(warning.mock.calls.map((c) => c[0])).toEqual(['A put-off PBX apply is not scheduled: %d startup step(s) failed']);
+    // The next healthy start asks for it.
+    jest.clearAllMocks();
+    await lifespan.startup();
+    expect(resumeDeferredApplies).toHaveBeenCalledTimes(1);
   });
 });

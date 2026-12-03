@@ -1,8 +1,9 @@
 /**
- * The codec list of an endpoint the Desk makes ready for a browser (1.3.0): the rows db-manager
- * writes for a converted endpoint, and what the browser sidecar is rendered with. An endpoint that
- * is a WebSocket endpoint already is not touched, so it has no rows here. Pool boundary: no
- * database, no AMI.
+ * The codec list of an endpoint the Desk makes ready for a browser (1.3.0): the keyword rows behind
+ * the write for a converted endpoint (issabelWebrtcOnKeywords, the pure list db-manager's
+ * writeExtensionWebrtc writes -- the write itself, at the pool, is test/db-manager.spec.ts), and
+ * what the browser sidecar is rendered with. An endpoint that is a WebSocket endpoint already is
+ * not touched, so it has no rows here. Pool boundary: no database, no AMI.
  */
 jest.mock('../src/services/sip-push', () => ({ amiAction: jest.fn() }));
 

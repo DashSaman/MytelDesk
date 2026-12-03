@@ -405,7 +405,7 @@ export function parseAudioCodecs(text: string): string[] {
 
 /** How long the codec list of Asterisk is reused before it is read again (seconds). */
 export const CODEC_CACHE_SECONDS = 60;
-let codecsRead: { at: number; codecs: string[] | null } | null = null;
+let codecsRead: { at: number; codecs: string[] } | null = null;
 
 /** Forget the codec list read from Asterisk (the tests call it). */
 export function resetCodecCache(): void {
@@ -415,15 +415,17 @@ export function resetCodecCache(): void {
 /**
  * Which audio codecs Asterisk has (lowercase names), read over AMI and reused for
  * CODEC_CACHE_SECONDS; null when it cannot be told (no AMI, a late answer, a reply without the
- * listing). The browser endpoints are then written with the list of before 1.3.0.
+ * listing). A reading that told nothing is not kept -- the next request reads again -- and until
+ * one tells, nothing is written for the codecs: an existing sidecar keeps its list
+ * (provisionSidecarTier) and no endpoint is converted (ensureExtensionWebrtc).
  */
 export async function asteriskAudioCodecs(): Promise<string[] | null> {
   if (codecsRead && monotonic() - codecsRead.at < CODEC_CACHE_SECONDS) return codecsRead.codecs;
   const res = await amiAction('Command', { Command: 'core show codecs audio' }, 8);
   const output = commandOutput(res);
-  const codecs = output.length ? parseAudioCodecs(output.join('\n')) : null;
-  codecsRead = { at: monotonic(), codecs: codecs && codecs.length ? codecs : null };
-  return codecsRead.codecs;
+  const codecs = output.length ? parseAudioCodecs(output.join('\n')) : [];
+  if (codecs.length) codecsRead = { at: monotonic(), codecs };
+  return codecs.length ? codecs : null;
 }
 
 /** The lines of a CLI reply over AMI: `Output` once (one line) or several times; nothing when there is none. */
@@ -598,7 +600,12 @@ export async function provisionExtensionWebrtc(
   await dbm.setUsersWebrtcFlag(extension, enabled ? 'yes' : 'no');
   const applied = await reloadAsteriskSipDetail(pbx);
   if (!applied.ok) {
-    log.error('WebRTC settings for extension %s were written but the PBX did not apply them: %s', extension, applied.error);
+    // Put off because calls were up is said as that -- the Desk applies it itself -- never as a failure.
+    if (applied.deferred) {
+      log.warning('WebRTC settings for extension %s were written; calls are active, so they are applied as soon as the line is free', extension);
+    } else {
+      log.error('WebRTC settings for extension %s were written but the PBX did not apply them: %s', extension, applied.error);
+    }
     return { ok: false, stage: 'apply', error: applied.error ?? 'no details', ...(applied.deferred ? { deferred: true } : {}) };
   }
   log.info('WebRTC settings for extension %s written and applied', extension);
@@ -831,9 +838,14 @@ async function provisionSidecarTier(
   actor: EnsureInput['actor'],
   trigger: Trigger = 'webrtc-config',
 ): Promise<EnsureResult> {
-  // The companion endpoint offers the wideband codecs first once the Desk knows which codecs
-  // Asterisk has; a sidecar written with another list is written again with this one.
-  setSidecarCodecs(browserCodecList(await asteriskAudioCodecs()));
+  // The companion endpoint offers the wideband codecs Asterisk has first; a sidecar written with
+  // another list is written again with this one. While the listing cannot be read (a Manager
+  // interface that does not answer, right after an Asterisk restart) nothing says the list in the
+  // file is wrong: an existing sidecar keeps it -- no write, no reload -- and one written new gets
+  // the list the Desk has (the one of before until it read the listing), and is written again
+  // once the listing says another.
+  const available = await asteriskAudioCodecs();
+  setSidecarCodecs(available ? browserCodecList(available) : null);
   // The companion endpoint copies the dial plan context and the mailboxes of the main endpoint,
   // and shows the Desk user's display name (else the number) as its caller id name.
   const dial = (await dbm.getExtensionDialContext(ext)) ?? { context: null, mailboxes: null };
@@ -882,6 +894,8 @@ async function provisionSidecarTier(
 
 const SHARED_RESTORE_FAILURE =
   'The extension is shared with a desk phone or a mobile app, and its plain media profile could not be restored.';
+const SHARED_RESTORE_DEFERRED =
+  'The plain media profile of the extension was saved. Calls are active on the PBX, so it is applied as soon as the line is free.';
 const SHARED_RESTORE_PENDING = 'The plain media profile was saved, but Asterisk has not loaded it yet.';
 
 /**
@@ -930,8 +944,10 @@ export interface SharedReconcile {
  * DTLS) and have to be moved later. The re-check judges the media, not whether the browser can
  * use the endpoint: one still behind a non-WebSocket transport is not usable, but as long as
  * it is DTLS the desk phone is still broken, and the companion waits. An endpoint Asterisk
- * will not show is not proven plain, so it waits like an apply that has not landed. Every
- * exit is recorded like any other attempt: one log line, one audit row, the retry memory.
+ * will not show is not proven plain, so it waits like an apply that has not landed. An apply put
+ * off because calls were up is just that: `pending_apply` with webrtc.busyLine, never a failure --
+ * the Desk applies the plain profile itself once the line is free. Every exit is recorded like
+ * any other attempt: one log line, one audit row, the retry memory.
  */
 export async function restoreSharedExtension(
   ext: string,
@@ -941,6 +957,11 @@ export async function restoreSharedExtension(
   trigger: Trigger,
 ): Promise<EnsureResult> {
   const outcome = await provisionExtensionWebrtc(ext, false, pbx, { fixCodecs: false });
+  if (!outcome.ok && outcome.deferred) {
+    // Saved, and applied by the Desk itself once no call is up (dialplan scheduleDeferredApply):
+    // put off, not failed. The endpoint stays on the DTLS media until then, so the companion waits.
+    return recordAttempt(ext, notReady('pending_apply', notice(NOTICE.busyLine, SHARED_RESTORE_DEFERRED), source), source, actor, trigger);
+  }
   if (!outcome.ok) {
     const failed = notReady('failed', notice(NOTICE.provisionFailed, SHARED_RESTORE_FAILURE, sanitizeError(outcome.error)), source);
     return recordAttempt(ext, failed, source, actor, trigger);
@@ -1015,8 +1036,10 @@ export async function reconcileSharedExtension(
  * webrtc.provisionFailed and the sanitized reason -- never a success.
  *
  *   off  an extension with a sidecar loses it completely (group, reload, astdb keys, the device
- *       list, the Desk's flag back to no); any other endpoint gets its WebRTC profile written
- *       off (tier 1).
+ *       list, the Desk's flag back to no); a chan_sip device is never written, on the way out
+ *       either (Issabel's WebRTC-off rows would blank its codecs and pin it to UDP): it loses
+ *       the companion endpoint the same way and the Desk's flag goes back to no; any other
+ *       endpoint gets its WebRTC profile written off (tier 1).
  *   on   an extension that has a sidecar keeps it; an endpoint that is already ready answers
  *       ready without a write -- unless a desk phone or mobile app is registered on it: then
  *       its plain profile is written back and the browser gets the sidecar (the same repair as
@@ -1048,7 +1071,11 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
   const hasSidecar = (await listSidecars()).some((g) => g.extension === ext);
 
   if (!enabled) {
-    if (hasSidecar) {
+    // A chan_sip device has no WebRTC profile to write off: its rows are chan_sip options and are
+    // never written (legacySipDevice). What it can have is the companion endpoint, which goes the
+    // way of every sidecar -- idempotently, so a retry after a failed astdb step finishes it.
+    const legacy = !hasSidecar && (await legacySipDevice(ext));
+    if (hasSidecar || legacy) {
       const removal = await removeSidecar(ext);
       if (!removal.ok) {
         return notReady('failed', notice(NOTICE.provisionFailed, SIDECAR_REMOVAL_FAILURES[removal.stage], sanitizeError(removal.error)), 'none');
@@ -1071,7 +1098,7 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
     }
     // A remembered failure of the extension says nothing about its state now.
     remembered.delete(ext);
-    log.info('WebRTC disabled for extension %s (%s)', ext, hasSidecar ? 'sidecar removed' : 'profile written off');
+    log.info('WebRTC disabled for extension %s (%s)', ext, hasSidecar || legacy ? 'sidecar removed' : 'profile written off');
     return { webrtc_ready: false, provisioning: 'none', notice: null, source: 'none', sidecar: null };
   }
 
@@ -1159,7 +1186,10 @@ async function readyEndpoint(ext: string, pbx: string | null, actor: EnsureInput
  *     transport, say: the sidecar tier alone would never write the main endpoint, and the DTLS
  *     media is what breaks the phone), and the sidecar once Asterisk shows it plain. Any other
  *     desk phone or mobile app that is registered gets the browser sidecar, and its own endpoint
- *     is never written; anything else is converted itself (tier 1).
+ *     is never written; anything else is converted itself (tier 1) -- but not while Asterisk's
+ *     codecs are unknown (the Manager interface did not answer `core show codecs audio`): the
+ *     write could not put the wideband codecs first, and a ready endpoint is never rewritten, so
+ *     the answer is then `unknown` and nothing is written; the next config request asks again.
  *  9./10./11. Retry memory, one run per extension, then the write, the apply and the re-check
  *     (which judges the transport too: `provisioned` only once Asterisk shows it usable).
  */
@@ -1251,9 +1281,15 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   if (needsSharedRepair({ sidecar: hasSidecar, dtlsMedia: dtlsMedia(liveFacts), contacts })) {
     return runAttempt(ext, source, input.actor, () => restoreSharedExtension(ext, pbx, source, input.actor, 'webrtc-config'));
   }
-  return runAttempt(ext, source, input.actor, () =>
-    legacy || hasSidecar || classifyContacts(contacts) === 'mixed'
-      ? provisionSidecarTier(ext, source, input.actor)
-      : provision(ext, pbx, source, liveCodecs, profile, input.actor),
-  );
+  const sidecarTier = legacy || hasSidecar || classifyContacts(contacts) === 'mixed';
+  return runAttempt(ext, source, input.actor, async () => {
+    // A conversion is not started while Asterisk's codecs are unknown: its list could not be put
+    // wideband first, and a ready endpoint is never rewritten. The state of the other Manager
+    // reads that told nothing (steps 2 and 7): `unknown`, written nowhere, remembered nowhere, so
+    // the browser phone's next config request asks again.
+    if (!sidecarTier && (await asteriskAudioCodecs()) === null) {
+      return notReady('unknown', notice(NOTICE.unknown, 'The audio codecs of Asterisk could not be read, so WebRTC was not enabled automatically.'), source);
+    }
+    return sidecarTier ? provisionSidecarTier(ext, source, input.actor) : provision(ext, pbx, source, liveCodecs, profile, input.actor);
+  });
 }

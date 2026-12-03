@@ -35,6 +35,12 @@ export const log = getLogger('api.routes.softphone');
 // The key scope of /api/extension-config/lookup.
 export const EXTENSION_CONFIG_READ = 'extension-config:read';
 
+// The code of the max-contacts switch's 502s, like config.codecs.update_failed of the codec
+// route: the device limit is saved, but the PBX did not apply it -- or will, once the line is
+// free. A code of its own, because a bare 502 text is replaced on the wire by the generic
+// upstream message (api/respond.ts fromHttpError).
+const MAX_CONTACTS_FAILED = 'config.max_contacts.update_failed';
+
 // ---------------------------------------------------------------------------
 // URL helpers
 // ---------------------------------------------------------------------------
@@ -604,7 +610,9 @@ export class SoftphoneController {
     const pbx = await pbxSetting();
     const applied = await reloadAsteriskSipDetail(pbx);
     if (!applied.ok) {
-      throw new HttpError(502, applyNotDoneMessage(applied, `The SIP password was saved but the PBX did not apply it. Ask an admin to run '${pbxApplyCommand(pbx)}'.`));
+      // With a code the message reaches the client (a bare 502 text is replaced on the wire); a put-off apply says so.
+      throw new HttpError(502, { code: applied.deferred ? NOTICE.busyLine : 'config.apply_failed',
+        message: applyNotDoneMessage(applied, `The SIP password was saved but the PBX did not apply it. Ask an admin to run '${pbxApplyCommand(pbx)}'.`) });
     }
     setRedactedAuditDetail(req, { extension: ext, secret: 'changed' });
     return respond({ message: 'SIP password changed. Sign your phones in again.' });
@@ -727,7 +735,8 @@ export class SoftphoneController {
     const pbx = await pbxSetting();
     const applied = await reloadAsteriskSipDetail(pbx);
     if (!applied.ok) {
-      throw new HttpError(502, applyNotDoneMessage(applied, `The SIP secret was saved but the PBX did not apply it. Run '${pbxApplyCommand(pbx)}'.`));
+      throw new HttpError(502, { code: applied.deferred ? NOTICE.busyLine : 'config.apply_failed',
+        message: applyNotDoneMessage(applied, `The SIP secret was saved but the PBX did not apply it. Run '${pbxApplyCommand(pbx)}'.`) });
     }
     setRedactedAuditDetail(req, { extension: ext, secret: 'changed', regenerated: body.regenerate });
     log.info('SIP secret changed for extension %s by user %s', ext, principal(req).id ?? null);
@@ -741,7 +750,9 @@ export class SoftphoneController {
    * automatic provisioning: an extension shared with a desk phone or a mobile app gets its
    * browser sidecar, and disabling removes that sidecar completely. A PBX write or apply that
    * fails is a 502 with the code webrtc.provision_failed, never a success, and the Desk's own
-   * WebRTC flag follows only a successful write.
+   * WebRTC flag follows only a successful write. An apply put off because calls were up is a 502
+   * with the code webrtc.busyLine that says so: the change is saved, and the Desk applies it once
+   * the line is free.
    */
   @Put('/api/settings/extensions/:extension/webrtc')
   @Auth('user')
@@ -768,6 +779,11 @@ export class SoftphoneController {
       const websocket = outcome.notice && outcome.notice.code === NOTICE.websocketServer ? outcome.notice.message : null;
       throw new HttpError(503, websocket ?? 'WebRTC cannot be changed from a shadow instance');
     }
+    if (outcome.provisioning === 'pending_apply' && outcome.notice && outcome.notice.code === NOTICE.busyLine) {
+      // Saved, and put off because calls are up: said like every other write that ends in an apply.
+      // Answered ok, the switch would claim a change Asterisk does not have yet.
+      throw new HttpError(502, { code: NOTICE.busyLine, message: outcome.notice.message });
+    }
     log.info('WebRTC enabled/disabled for extension: %s - %s', ext, enabled);
     setRedactedAuditDetail(req, { extension: ext, webrtc: enabled });
     return { ok: true, extension: ext };
@@ -778,7 +794,8 @@ export class SoftphoneController {
    * same time. At 1 (the PBX default) the second client to REGISTER evicts the first; at 2
    * Asterisk forks the call to both and the first answer wins. A value an admin set by hand
    * above 2 is left alone when enabling: the toggle already reads on, and writing 2 would
-   * take a device away. Same permission rule as the WebRTC switch.
+   * take a device away. Same permission rule as the WebRTC switch. Like every write that ends in
+   * an apply, a put-off or failed apply is a `502` whose message says so, never an ok.
    */
   @Put('/api/settings/extensions/:extension/max-contacts')
   @Auth('user')
@@ -793,8 +810,18 @@ export class SoftphoneController {
     if (enabled && current >= dbm.MULTI_DEVICE_MAX_CONTACTS) return { ok: true, extension: ext, max_contacts: current };
     const target = enabled ? dbm.MULTI_DEVICE_MAX_CONTACTS : dbm.SINGLE_DEVICE_MAX_CONTACTS;
     if (current === target) return { ok: true, extension: ext, max_contacts: current };
-    if (!(await dbm.setExtensionMaxContacts(ext, target, { pbx: await pbxSetting() }))) {
+    const pbx = await pbxSetting();
+    // The write without the db-manager's own reload: that one says nothing of what the apply came
+    // to. The apply is asked for here, so its outcome is this route's answer.
+    if (!(await dbm.setExtensionMaxContacts(ext, target, { pbx, reload: false }))) {
       throw new HttpError(502, 'Could not update the extension in the PBX');
+    }
+    const applied = await reloadAsteriskSipDetail(pbx);
+    if (!applied.ok) {
+      throw new HttpError(502, {
+        code: MAX_CONTACTS_FAILED,
+        message: applyNotDoneMessage(applied, `The device limit was saved, but the PBX did not apply it. Run '${pbxApplyCommand(pbx)}'.`),
+      });
     }
     setRedactedAuditDetail(req, { extension: ext, max_contacts: target, previous: current });
     log.info('Multi-device %s for extension %s (max_contacts=%s)', enabled ? 'enabled' : 'disabled', ext, target);

@@ -254,9 +254,31 @@ describe('multi-device (max_contacts)', () => {
     settings.PBX = 'Issabel';
     let r = await put('100', true);
     expect(r.body).toEqual({ ok: true, extension: '100', max_contacts: 2 });
-    expect(dbm.setExtensionMaxContacts).toHaveBeenCalledWith('100', 2, { pbx: 'Issabel' });
+    // The db-manager writes alone; the route asks for the apply itself, so that it can say what the apply came to.
+    expect(dbm.setExtensionMaxContacts).toHaveBeenCalledWith('100', 2, { pbx: 'Issabel', reload: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
     r = await put('100', false);
     expect(r.body).toEqual({ ok: true, extension: '100', max_contacts: 1 });
+  });
+
+  test('while calls are up: saved, and said as put off rather than failed; a failed apply is a 502 naming the command', async () => {
+    settings.PBX = 'Issabel';
+    mocked(reloadAsteriskSipDetail).mockResolvedValueOnce({ ok: false, error: 'calls are active', deferred: true });
+    let r = await put('100', true);
+    expect(r.status).toBe(502);
+    // Over HTTP, the message reaches the client: the code is the route's own, so the generic
+    // text of a bare 502 does not replace it.
+    expect(r.body.error).toMatchObject({ code: 'config.max_contacts.update_failed', message: 'put off until the line is free' });
+    expect(dbm.setExtensionMaxContacts).toHaveBeenCalledTimes(1);
+    // The limit is 2 since that write: disabling it is the next change, and its apply fails.
+    mocked(reloadAsteriskSipDetail).mockResolvedValueOnce({ ok: false, error: 'reload failed' });
+    r = await put('100', false);
+    expect(r.status).toBe(502);
+    expect(r.body.error).toMatchObject({
+      code: 'config.max_contacts.update_failed',
+      message: "The device limit was saved, but the PBX did not apply it. Run 'amportal a r'.",
+    });
   });
 
   test('an unchanged value, or a hand-set value above 2, is left alone', async () => {

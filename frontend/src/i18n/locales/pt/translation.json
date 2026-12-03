@@ -455,6 +455,8 @@
     "multiDeviceLabel": "Navegador e telefone ao mesmo tempo",
     "multiDeviceHint": "Permite que este ramal fique conectado no softphone web e no app móvel ao mesmo tempo (máximo de contatos 2 em vez de 1). Os dois tocam, e atender em um para o outro. Desativado, entrar em um desconecta o outro.",
     "multiDeviceSaveFailed": "Usuário salvo, mas a atualização do limite de dispositivos falhou.",
+    "webrtcSaveDeferred": "Usuário salvo. A alteração do WebRTC também foi salva e será aplicada assim que não houver chamadas.",
+    "multiDeviceSaveDeferred": "Usuário salvo. O limite de dispositivos também foi salvo e será aplicado assim que não houver chamadas.",
     "role": "Função",
     "monitorModes": "Modos de monitoramento (selecione um ou mais)",
     "groupsLabel": "Grupos (o usuário terá acesso a agentes e filas dos grupos selecionados)",

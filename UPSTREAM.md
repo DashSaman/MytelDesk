@@ -136,17 +136,22 @@ and `backend/src/api/routes/auth.controller.ts`: an extension signs in with its 
 `issabel-extension`); a wrong secret is refused with 401, the operator account is created at the first sign-in, and an
 account with a wider role keeps its own password. `backend/src/services/webrtc-readiness.ts` and
 `backend/src/services/webrtc-sidecar.ts`: an extension whose device is on chan_sip gets the companion endpoint
-`<extension>w` in `/etc/asterisk/pjsip_custom.conf` and never a write to its chan_sip rows; the endpoints the Desk
-writes offer Opus and G.722 first, each only when Asterisk has it, while a WebSocket endpoint that is ready already
-is left as it is. `backend/src/services/dialplan.ts`: no apply of the PBX configuration while a call is up — up to
-45 seconds of waiting, then `pending_apply` with `webrtc.busyLine` and a background apply. `installer/install.py` and
+`<extension>w` in `/etc/asterisk/pjsip_custom.conf` and never a write to its chan_sip rows, not when WebRTC is
+switched off either; the endpoints the Desk writes offer Opus and G.722 first, each only when Asterisk has it, while
+a WebSocket endpoint that is ready already is left as it is, and while Asterisk's codec list cannot be read an existing
+companion endpoint keeps its list and no endpoint is converted. `backend/src/services/dialplan.ts`: no apply of the
+PBX configuration while a call is up — up to 45 seconds of waiting, then `pending_apply` with `webrtc.busyLine` and a
+background apply that is recorded in the Desk's settings, followed up after a restart of the Desk and retried for a
+day, and applies never overlap. `installer/install.py` and
 `installer/host.py`: step 6 hands the SIP WebSocket from chan_sip to PJSIP (the Desk's block in
 `/etc/asterisk/sip_general_custom.conf`, `sip reload` once no call is up, the transport loaded again until chan_sip's
 monitor thread has released the sub-protocol, and `core restart when convenient` when the module had run before in
 that Asterisk), Issabel's apply that ends every run (the recording module's) only once no call is up as well, the
-doctor's `sip_websocket_server` and `chan_sip_jitterbuffer` checks, and the hand-back on removal
-and rollback. `frontend/src/hooks/useWebPhone.ts` keeps the first remote stream at answer, and
-`frontend/src/hooks/useAudioLevels.ts` repaints at most ten times a second.
+doctor's `sip_websocket_server` and `chan_sip_jitterbuffer` checks, the hand-back on removal and rollback — only for an
+installation that moved the WebSocket, and with the same wait for a free line — and the install command after an
+uninstall, which installs again on the retained database. `frontend/src/hooks/useWebPhone.ts` keeps the first remote
+stream at answer, `frontend/src/hooks/useAudioLevels.ts` repaints at most ten times a second, and
+`frontend/src/components/UsersPanel.tsx` answers a put-off apply as a warning that says so.
 
 `frontend/src/lib/webPhone.ts` reports why the microphone could not be obtained (permission refused, no
 device, busy device, or a page without `getUserMedia`), the log line carries the error's name, and

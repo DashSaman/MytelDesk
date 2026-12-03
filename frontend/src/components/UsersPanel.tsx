@@ -7,12 +7,17 @@ import { generateSipPassword } from './ChangePasswordModal';
 import { useTranslation } from 'react-i18next';
 import { fetchWithAuth, getUser } from '../auth';
 import type { PendingUserFormSnapshot } from '../App';
-import { raiseFor } from '../lib/api';
+import { codeFrom, raiseFor } from '../lib/api';
 import {
   Dropdown, SearchInput, matches, prepareQuery, Alert, Page, Toolbar, EmptyState, Badge, Table, Modal, Loading,
   FormSection, FormRow, FormField, Toggle, useConfirm,
 } from './ui';
 import type { BadgeTone } from './ui';
+
+/** Whether a refused answer of the WebRTC or device-limit write says its change is saved and only put off: calls are up. */
+async function outcomeOf(res: Response): Promise<boolean> {
+  try { return codeFrom(await res.json()) === 'webrtc.busyLine'; } catch { return false; }
+}
 
 export interface OpDeskUser {
   id: number;
@@ -108,7 +113,7 @@ export function UsersPanel(props: UsersPanelProps = {}) {
   const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [message, setMessage] = useState<{ type: 'success' | 'error' | 'warning'; text: string } | null>(null);
   const [editingUser, setEditingUser] = useState<OpDeskUser | null>(null);
   /** The add/edit form is a Modal over the list, which is always the page. */
   const [formOpen, setFormOpen] = useState(false);
@@ -320,8 +325,9 @@ export function UsersPanel(props: UsersPanelProps = {}) {
         }
       }
       // Persist the WebRTC toggle for the linked extension (best-effort; the user save already
-      // succeeded), only when it is known and changed: each write reloads the PBX.
-      let webrtcFailed = false;
+      // succeeded), only when it is known and changed: each write reloads the PBX. A reload that was
+      // put off because calls are up is saved work, not a failure: the server says so with its code.
+      let webrtcOutcome: 'ok' | 'failed' | 'deferred' = 'ok';
       if (form.extension && form.webrtc !== null && form.webrtc !== form.loaded.webrtc) {
         try {
           const wr = await fetchWithAuth(`/api/settings/extensions/${form.extension}/webrtc`, {
@@ -329,14 +335,14 @@ export function UsersPanel(props: UsersPanelProps = {}) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ enabled: form.webrtc }),
           });
-          if (!wr.ok) webrtcFailed = true;
+          if (!wr.ok) webrtcOutcome = (await outcomeOf(wr)) ? 'deferred' : 'failed';
         } catch {
-          webrtcFailed = true;
+          webrtcOutcome = 'failed';
         }
       }
       // The device limit, sent after WebRTC rather than with it: both end in a PBX reload,
       // and only when the form knows the current value and it changed (see EMPTY_FORM).
-      let multiDeviceFailed = false;
+      let multiDeviceOutcome: 'ok' | 'failed' | 'deferred' = 'ok';
       if (form.extension && form.multiDevice !== null && form.multiDevice !== form.loaded.multiDevice) {
         try {
           const md = await fetchWithAuth(`/api/settings/extensions/${form.extension}/max-contacts`, {
@@ -344,20 +350,25 @@ export function UsersPanel(props: UsersPanelProps = {}) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ enabled: form.multiDevice }),
           });
-          if (!md.ok) multiDeviceFailed = true;
+          if (!md.ok) multiDeviceOutcome = (await outcomeOf(md)) ? 'deferred' : 'failed';
         } catch {
-          multiDeviceFailed = true;
+          multiDeviceOutcome = 'failed';
         }
       }
       resetForm();
       loadData({ keepMessage: true });
+      const webrtcFailed = webrtcOutcome === 'failed', multiDeviceFailed = multiDeviceOutcome === 'failed';
       setMessage(sipFailed
         ? { type: 'error', text: t('users.sipSaveFailed', 'User saved, but changing the SIP password failed.') }
         : webrtcFailed
         ? { type: 'error', text: t('users.webrtcSaveFailed') }
         : multiDeviceFailed
           ? { type: 'error', text: t('users.multiDeviceSaveFailed', 'User saved, but updating the device limit failed.') }
-          : { type: 'success', text: saved });
+          : webrtcOutcome === 'deferred'
+            ? { type: 'warning', text: t('users.webrtcSaveDeferred') }
+            : multiDeviceOutcome === 'deferred'
+              ? { type: 'warning', text: t('users.multiDeviceSaveDeferred') }
+              : { type: 'success', text: saved });
     } catch (err: unknown) {
       setMessage({ type: 'error', text: err instanceof Error ? err.message : t('common.requestFailed', 'Request failed') });
     } finally {
@@ -478,7 +489,7 @@ export function UsersPanel(props: UsersPanelProps = {}) {
     >
       {/* Messages land on the list once the Modal is closed; while it is open
           they belong to the form and show at the top of its body. */}
-      {!formOpen && <Alert tone={message?.type === 'success' ? 'success' : 'error'} action={loadFailed ? <button type="button" className="btn" onClick={() => void loadData()}>{t('common.retry')}</button> : undefined}>{message?.text}</Alert>}
+      {!formOpen && <Alert tone={message?.type === 'success' ? 'success' : message?.type === 'warning' ? 'warning' : 'error'} action={loadFailed ? <button type="button" className="btn" onClick={() => void loadData()}>{t('common.retry')}</button> : undefined}>{message?.text}</Alert>}
 
       <Table
         framed
@@ -597,7 +608,7 @@ export function UsersPanel(props: UsersPanelProps = {}) {
         }
       >
         <form id="user-form" onSubmit={handleCreateOrUpdate}>
-          <Alert tone={message?.type === 'success' ? 'success' : 'error'} className="u-mb-4">{message?.text}</Alert>
+          <Alert tone={message?.type === 'success' ? 'success' : message?.type === 'warning' ? 'warning' : 'error'} className="u-mb-4">{message?.text}</Alert>
           <FormSection title={t('common.account')} first>
             <FormRow>
               <FormField label={t('fields.username')} htmlFor="up-user-username" required>

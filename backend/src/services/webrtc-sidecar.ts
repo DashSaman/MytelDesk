@@ -66,6 +66,12 @@ const SECRET_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
  */
 const SIDECAR_CODECS = 'ulaw,alaw,g722,opus';
 let sidecarCodecs = SIDECAR_CODECS;
+/**
+ * Whether the list is one Asterisk's codecs were known for: false until the Desk says so
+ * (setSidecarCodecs), and again while they cannot be read. Nothing then says that the list of a
+ * sidecar already in the block is not the right one, so that sidecar keeps its own.
+ */
+let codecsKnown = false;
 /** The comment line in front of every group of the block: `; 2w`. */
 const GROUP_HEADING = /^; (\d+)w$/;
 
@@ -79,6 +85,12 @@ export interface SidecarGroup {
   calleridName: string;
   context: string;
   mailboxes: string;
+  /**
+   * The codec list (`allow`) this one group is written with, when it keeps its own: that of an
+   * existing sidecar while Asterisk's codecs are unknown (provisionSidecar). Absent, the list
+   * every sidecar is written with (sidecarCodecList).
+   */
+  codecs?: string;
 }
 
 /** A parsed configuration file: the foreign parts byte for byte, and the Desk's groups. */
@@ -178,11 +190,20 @@ export function sidecarCallerId(extension: string, name: string): string {
 /**
  * The codec list every sidecar endpoint is written with (browserCodecList in
  * services/webrtc-readiness). Only lowercase codec names separated by commas reach the file:
- * anything else keeps the list as it is.
+ * anything else keeps the list as it is. `null` says that Asterisk's codecs could not be read:
+ * the list stays what it was for a sidecar written new, and a sidecar already in the block keeps
+ * its own (provisionSidecar) -- never a narrowband-first list over a wideband-first one.
  */
-export function setSidecarCodecs(codecs: readonly string[]): void {
+export function setSidecarCodecs(codecs: readonly string[] | null): void {
+  if (codecs === null) {
+    codecsKnown = false;
+    return;
+  }
   const names = codecs.map((codec) => String(codec ?? '').trim().toLowerCase()).filter((codec) => /^[a-z0-9_]+$/.test(codec));
-  if (names.length) sidecarCodecs = names.join(',');
+  if (names.length) {
+    sidecarCodecs = names.join(',');
+    codecsKnown = true;
+  }
 }
 
 /** The codec list sidecar endpoints are written with now. */
@@ -203,7 +224,7 @@ export function renderSidecarGroup(group: SidecarGroup): string {
     'type=endpoint',
     `context=${group.context}`,
     'disallow=all',
-    `allow=${sidecarCodecs}`,
+    `allow=${group.codecs || sidecarCodecs}`,
     'ice_support=yes',
     'use_avpf=yes',
     'rtcp_mux=yes',
@@ -289,6 +310,11 @@ function parseGroup(extension: string, body: string): SidecarGroup {
     context: endpoint.context ?? '',
     mailboxes: endpoint.mailboxes ?? '',
   };
+}
+
+/** The codec list (`allow`) of a sidecar's endpoint as its group's text has it; undefined without the line. */
+function groupCodecs(extension: string, body: string): string | undefined {
+  return parseSections(body).get(sidecarName(extension))?.allow;
 }
 
 /**
@@ -697,8 +723,9 @@ async function loadConf(): Promise<{ text: string; refused: SidecarOutcome | nul
 /**
  * Create or refresh the sidecar of `ext`, in this order:
  *
- *   1. the group goes into the block (an existing group keeps its secret, and its caller id name
- *      when the display name is empty); an unchanged file is not written;
+ *   1. the group goes into the block (an existing group keeps its secret, its caller id name
+ *      when the display name is empty, and its codec list while Asterisk's codecs are unknown);
+ *      an unchanged file is not written;
  *   2. after a write, `pjsip reload` (a failure is stage `reload`);
  *   3. the astdb keys are asserted, written or not (a failure is stage `astdb`).
  *
@@ -722,12 +749,17 @@ async function provisionSidecarAlone(ext: string, opts: { displayName: string; c
 
   const { text, refused } = await loadConf();
   if (refused) return refused;
-  const existing = locate(text).spans.find((s) => s.extension === ext)?.group;
+  const span = locate(text).spans.find((s) => s.extension === ext);
+  const existing = span?.group;
   const group: SidecarGroup = {
     extension: ext,
     // An existing secret is kept, so the browsers already registered stay registered.
     secret: existing && existing.secret ? existing.secret : generateSidecarSecret(),
     calleridName: callerIdText(opts.displayName) || (existing ? existing.calleridName : ''),
+    // While Asterisk's codecs are unknown (setSidecarCodecs) an existing sidecar keeps the list
+    // it has: nothing was read that says another order is the right one, and a narrowband-first
+    // list must not go over a wideband-first one. Without the line, the list of the others.
+    codecs: span && !codecsKnown ? groupCodecs(ext, text.slice(span.start, span.end)) : undefined,
     context: opts.context || DEFAULT_CONTEXT,
     mailboxes: opts.mailboxes || `${ext}@device`,
   };

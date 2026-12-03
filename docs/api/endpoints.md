@@ -701,9 +701,9 @@ the admin role. None are key-reachable.
 | Users, groups, agents, queues | `/api/settings/users*`, `/api/settings/groups*`, `/api/settings/agents`, `/api/settings/queues`. A username, extension or group name already in use is `409`. A user's `password` (8+ characters) is the OpDesk sign-in password only and never changes the extension's SIP secret; that is `PUT /api/settings/extensions/{extension}/credentials`. Unlinking or moving a user off an extension, deactivating them, or deleting them gives that extension a fresh random SIP secret (its phones sign out), so the person can no longer register with the one they knew. A save that landed in OpDesk but not in the PBX (name, secret or reload) is a `502` that says what did not apply. |
 | Contacts phonebook | `GET /api/contacts?search=&limit=&cursor=`, `GET /api/contacts/{id}` (any role; key: `contacts:read`), `POST /api/contacts`, `POST /api/contacts/bulk` (admin; key: `contacts:write`, upsert with precedence manual > api > crm, max 500 per request), `PUT|DELETE /api/contacts/{id}` (admin) — see [contact-lookup.md](contact-lookup.md) |
 | Raw settings key/value store | `GET|POST /api/settings`, `GET /api/settings/{key}` — secrets read back as `"********"`, and posting the mask keeps the stored value |
-| WebRTC provisioning | `GET /api/webrtc/config`, `GET /api/settings/extensions/webrtc`, `GET /api/settings/extensions/{extension}/credentials` (admin; includes `max_contacts`, `null` when the PBX database cannot be read), `PUT /api/settings/extensions/{extension}/webrtc`. `GET /api/webrtc/config` also answers the WebRTC readiness of the signed-in agent's extension (`webrtc_ready`, `provisioning`, `notice`, `ice_servers`) and provisions a browser-only extension automatically unless the setting `WEBRTC_AUTO_PROVISION` is `false`, `0` or `no` or the instance runs in shadow mode. An extension that is also used by a desk phone or a mobile app is never changed: its browser gets a companion endpoint on the same number (a *browser sidecar*), and the response then carries `extension` with the sidecar's name, `extension_secret` with its secret and `display_extension` with the real number; `provisioning` is `sidecar`. The toggle answers `502` with the code `webrtc.provision_failed` when the PBX write or apply fails, and flips the Desk's WebRTC flag only after a successful write; switching it off removes the sidecar. Details: [WebRTC readiness](#webrtc-readiness-of-get-apiwebrtcconfig) below. |
+| WebRTC provisioning | `GET /api/webrtc/config`, `GET /api/settings/extensions/webrtc`, `GET /api/settings/extensions/{extension}/credentials` (admin; includes `max_contacts`, `null` when the PBX database cannot be read), `PUT /api/settings/extensions/{extension}/webrtc`. `GET /api/webrtc/config` also answers the WebRTC readiness of the signed-in agent's extension (`webrtc_ready`, `provisioning`, `notice`, `ice_servers`) and provisions a browser-only extension automatically unless the setting `WEBRTC_AUTO_PROVISION` is `false`, `0` or `no` or the instance runs in shadow mode. An extension that is also used by a desk phone or a mobile app is never changed: its browser gets a companion endpoint on the same number (a *browser sidecar*), and the response then carries `extension` with the sidecar's name, `extension_secret` with its secret and `display_extension` with the real number; `provisioning` is `sidecar`. The toggle answers `502` with the code `webrtc.provision_failed` when the PBX write or apply fails and `502` `webrtc.busyLine` when the apply was put off until the line is free, and flips the Desk's WebRTC flag only after a successful write; switching it off removes the sidecar, and never writes a chan_sip device. Details: [WebRTC readiness](#webrtc-readiness-of-get-apiwebrtcconfig) below. |
 | Extension SIP secret | `PUT /api/settings/extensions/{extension}/credentials` (admin): `{"regenerate": true}` for a random 16-character secret, or `{"password": "<8+ characters>"}` for an exact one. Separate from the user's OpDesk sign-in password; applies the PBX config and answers the same shape as the `GET`. `404` unknown extension, `503` PBX database unreachable, `502` write failed |
-| Multi-device registration | `PUT /api/settings/extensions/{extension}/max-contacts` `{"enabled": bool}` (admin, or the extension's own user / a supervisor allowed on it): PJSIP `max_contacts` 2 (browser and phone at once) or 1. A value above 2 set by hand in the PBX is left alone when enabling. Answers `{ok, extension, max_contacts}` |
+| Multi-device registration | `PUT /api/settings/extensions/{extension}/max-contacts` `{"enabled": bool}` (admin, or the extension's own user / a supervisor allowed on it): PJSIP `max_contacts` 2 (browser and phone at once) or 1. A value above 2 set by hand in the PBX is left alone when enabling. Answers `{ok, extension, max_contacts}`; `502` `config.max_contacts.update_failed` when the apply failed or was put off until the line is free, with a message that says which |
 | Audio codecs | `GET|PUT /api/codecs` (admin, FreePBX only — `404` on Issabel, which keeps codecs per peer): `{codecs: [...], available: [...]}`, first = preferred. `PUT {"codecs": [...]}` accepts only codecs from `available`, rejects an empty or repeated list (`400`), and reloads the PBX unless the list is unchanged (`502` when the reload fails) |
 | CRM configuration | `GET|POST /api/crm/config`, `POST /api/crm/test` — `call_outcomes` lists the 10 outcome values. The save validates the whole body first and writes it in one transaction (a `400` changes nothing); it refuses an enabled CRM it cannot build, any `endpoint_path` / `sync_endpoint` / `lookup_url` that is not a plain path (no `@`, `://`, backslash or spaces), an SSRF-unsafe server or OAuth2 token URL, and an enabled lookup without a name template. Answers `{success, reload_ok, active, warnings, message}`; `active: false` means it saved but is not live. Push timing and retries: `sync_trigger` (`hangup` / `wrapup`), `sync_wrapup_timeout`, `sync_retry_enabled`, `sync_retry_max_attempts`, `sync_retry_delays` — see [webhooks.md](webhooks.md) |
 | Telephony features | `/api/qos/*`, `/api/sip-tls/*`, `/api/mobile-wake/*`. `GET /api/sip-tls/status` also carries `udp_tcp_public`, the `SIP_UDP_TCP_PUBLIC` setting (default off, written through `POST /api/settings`): whether plain 5060 UDP/TCP is reachable from outside and may be offered to apps by `/api/extension-config` |
@@ -731,7 +731,8 @@ meaning and adds five fields (any role):
     PJSIP: `webrtc.websocketServer`, and the installer is the way out)
   - `failed` — a write or the apply failed
   - `disabled` — automatic provisioning is switched off
-  - `unknown` — readiness or the registered devices could not be determined
+  - `unknown` — readiness or the registered devices could not be determined; also while Asterisk's
+    audio codecs cannot be read and the extension would be converted itself
   - `sidecar` — the browser uses the companion endpoint of an extension that is shared with a
     desk phone or a mobile app (created in this request, or already there)
 - `notice` — `null`, or `{code, message, detail?}`: a stable `code` the UI translates, a short
@@ -748,32 +749,42 @@ meaning and adds five fields (any role):
 A not-ready extension is provisioned in the same request only when all of these hold: the
 instance does not run in shadow mode; the setting `WEBRTC_AUTO_PROVISION` (or the environment
 variable of the same name) is not `false`, `0` or `no`; the PBX has a SIP account for the
-number; and the registered devices of the extension are known. The devices then decide how it
-is provisioned. With no registered device, or only WebSocket (browser) contacts, the endpoint
-itself is converted — one strict verified write of the PBX's SIP settings, one apply, one live
-re-check. With a desk phone or a mobile app registered (any other contact, or a registration by
-IP) the browser gets a sidecar instead, described below, and so does an extension whose device
+number; the registered devices of the extension are known; and, for an endpoint that would be
+converted itself, Asterisk's audio codecs could be read (`core show codecs audio`). The devices then
+decide how it is provisioned. With no registered device, or only WebSocket (browser) contacts, the
+endpoint itself is converted — one strict verified write of the PBX's SIP settings, one apply, one
+live re-check. With a desk phone or a mobile app registered (any other contact, or a registration
+by IP) the browser gets a sidecar instead, described below, and so does an extension whose device
 is a chan_sip one (`asterisk.devices.tech = sip`): no browser can register on chan_sip, and its
-rows are not a browser profile. Anything else is left untouched and named in `notice`. A failed
-or not-yet-live attempt is not repeated for 30 seconds, and every attempt is written to the
-audit log.
+rows are not a browser profile — they are never written, not by the automatic provisioning and not
+by the switch. Anything else is left untouched and named in `notice`. A failed or not-yet-live
+attempt is not repeated for 30 seconds, and every attempt is written to the audit log.
 
 **The apply never runs under a live call.** Before any apply of the PBX configuration the Desk
-reads `core show channels count` over AMI and waits up to 45 seconds for a line without calls; a
-count it cannot read is not a reason to wait. When calls stay up the change stays saved, the
-answer is `pending_apply` with `webrtc.busyLine`, and the Desk applies it in the background
-(every 15 seconds, for up to 30 minutes) as soon as no call is up. The same holds for every
-other write that ends in an apply — the SIP password, the SIP secret, the PBX codec list, a
-user's display name — whose message then says the change is applied once the line is free.
+reads `core show channels count` over AMI and waits up to 45 seconds for a line without calls. A
+count it cannot read is not a reason to wait: the Desk applies at once, and says so in one warning
+line in its log. (The installer, at the end of its run, waits 60 seconds and then applies with a
+warning in its own log.) When calls stay up the change stays saved, the answer is `pending_apply`
+with `webrtc.busyLine`, and the Desk applies it in the background (every 15 seconds, for up to 24
+hours) as soon as no call is up. A put-off apply is remembered in the Desk's settings — one
+`PBX_APPLY_PENDING_<pbx>` key per PBX kind, holding the time it was put off — and is scheduled
+again when the Desk starts, so a restart inside the window does not lose the saved change; the key
+goes once the apply ran or was given up. Two applies never run at once: a second one waits for the
+first. The same holds for every other write that ends in an apply — the SIP password, the SIP
+secret, the PBX codec list, the multi-device switch, the WebRTC switch, a user's display name —
+whose message then says the change is applied once the line is free.
 
 **Codecs.** Asterisk answers a browser's offer with the first codec of the endpoint's own list,
 so the endpoint's order decides the width of the audio. Every endpoint the Desk writes for a
 browser — a converted one, a sidecar — offers the wideband codecs first: `opus`, `g722`, then
 `ulaw`, `alaw`, each only when Asterisk has it (`core show codecs audio` over AMI, read again
 every minute); a converted endpoint that already has codecs keeps them all with the wideband ones
-in front. An endpoint that is ready already is left exactly as it is, its codec order included:
-it is the administrator's WebSocket endpoint, and nothing is read of its rows, written or applied
-for it.
+in front. While that listing cannot be read (the Manager interface does not answer, right after an
+Asterisk restart) nothing is written for the codecs: an existing sidecar keeps the list it has, and
+a browser-only extension is not converted — the answer is `unknown` with `webrtc.unknown`, and the
+next config request asks again. An endpoint that is ready already is left exactly as it is, its
+codec order included: it is the administrator's WebSocket endpoint, and nothing is read of its
+rows, written or applied for it.
 
 **Browser sidecar.** One PJSIP endpoint cannot carry both a desk phone's plain media and a
 browser's secure media, so an extension with another device registered keeps that endpoint
@@ -793,13 +804,18 @@ failed step — writing the block, the reload, or the astdb keys — is `failed`
 agent: own; supervisor: own or allowed) chooses the same path as the automatic provisioning and
 does not consult `WEBRTC_AUTO_PROVISION`: enabling gives a shared extension its sidecar (an
 extension whose devices cannot be read gets one too, since creating one never touches the main
-endpoint) and converts a browser-only one with the same strict write; an endpoint that is
-already ready is left alone. Disabling removes a sidecar completely — its group out of the
-block, a `pjsip reload`, the astdb device keys, the device list and the Desk's flag back to
-`no` — and writes a converted endpoint's plain profile back. `403` for a foreign extension,
-`503` from a shadow instance, `404` for an extension no Desk user has, and `502`
-`webrtc.provision_failed` with the sanitized reason when a PBX write, reload or astdb step
-failed. The Desk's WebRTC flag (`users.webrtc`) changes only after a successful change.
+endpoint) and converts a browser-only one with the same strict write — the administrator asked for
+it, so this conversion does not wait for Asterisk's codec listing; an endpoint that is already
+ready is left alone. Disabling removes a sidecar completely — its group out of the block, a
+`pjsip reload`, the astdb device keys, the device list and the Desk's flag back to `no` — and
+writes a converted endpoint's plain profile back. A chan_sip device is never written, on the way
+out either: it has no browser profile, and Issabel's WebRTC-off rows would blank its codecs and pin
+it to UDP. Switching it off removes its companion endpoint the same way, and the Desk's flag goes
+back to `no`. `403` for a foreign extension, `503` from a shadow instance, `404` for an extension
+no Desk user has, `502` `webrtc.provision_failed` with the sanitized reason when a PBX write,
+reload or astdb step failed, and `502` `webrtc.busyLine` when the change was saved but its apply
+was put off because calls were up (the Desk applies it once the line is free). The Desk's WebRTC
+flag (`users.webrtc`) changes only after a successful change.
 
 ### Loopback-only internal hooks
 

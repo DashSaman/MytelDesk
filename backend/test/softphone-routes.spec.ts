@@ -20,6 +20,9 @@ jest.mock(
     getExtensionSecretFromDb: jest.fn(async () => 's3cret'),
     getExtensionNamesFromDb: jest.fn(async () => ({ '100': 'PBX Ann' })),
     getExtensionMaxContacts: jest.fn(async () => 2),
+    setExtensionMaxContacts: jest.fn(async () => true),
+    SINGLE_DEVICE_MAX_CONTACTS: 1,
+    MULTI_DEVICE_MAX_CONTACTS: 2,
     setExtensionSecretInPbx: jest.fn(async () => true),
     getExtensionSipProfile: jest.fn(),
     parseCodecList: (value: string | null | undefined) => [
@@ -68,6 +71,14 @@ const ctl = new SoftphoneController();
 const mocked = (fn: unknown) => fn as jest.Mock;
 /** The two read-only CLI listings the readiness answer starts with (the WebSocket server, the codecs). */
 const READ_COMMANDS = ['module show like res_pjsip_transport_websocket', 'core show codecs audio'];
+/**
+ * `core show codecs audio` as Asterisk 18.23.1 on the owner's Issabel prints it (format, type,
+ * name, codec name, description). The fake AMI answers it unless a test makes the listing
+ * unreadable: a Manager interface that answers knows Asterisk's codecs.
+ */
+const CODEC_LISTING = ['alaw', 'g722', 'opus', 'ulaw'].map(
+  (codec, index) => `${String(index + 2).padStart(8)} audio ${codec.padEnd(12)} ${codec.padEnd(16)} (${codec})`,
+);
 /** The AMI calls that change anything: every call but the two read-only listings. */
 const writes = () =>
   (amiAction as jest.Mock).mock.calls.filter((c) => !(c[0] === 'Command' && READ_COMMANDS.includes(String(c[1]?.Command))));
@@ -112,7 +123,7 @@ const DESK_PHONE_OF_2 = { ...DESK_PHONE, uri: 'sip:2@10.0.0.9:5060;transport=udp
 const astdb = new Map<string, string>();
 
 /** The AMI of Asterisk 20 for the four actions the sidecar uses. */
-function fakeAmi(name: string, params: Record<string, string>): { response: Record<string, string>; events: Array<Record<string, string>> } {
+function fakeAmi(name: string, params: Record<string, string>): { response: Record<string, string | string[]>; events: Array<Record<string, string>> } {
   if (name === 'DBGet') {
     const val = astdb.get(`${params.Family}/${params.Key}`);
     if (val === undefined) return { response: { Response: 'Error', Message: 'Key not found' }, events: [] };
@@ -130,7 +141,14 @@ function fakeAmi(name: string, params: Record<string, string>): { response: Reco
     return { response: { Response: 'Success', Message: 'Key deleted' }, events: [] };
   }
   if (name === 'Command') {
-    return { response: { Response: 'Success', Message: 'Command output follows' }, events: [{ Event: 'CommandOutput', Output: params.Command }] };
+    return {
+      response: {
+        Response: 'Success',
+        Message: 'Command output follows',
+        ...(params.Command === READ_COMMANDS[1] ? { Output: CODEC_LISTING } : {}),
+      },
+      events: [{ Event: 'CommandOutput', Output: params.Command }],
+    };
   }
   return { response: { Response: 'Error', Message: 'Action not found' }, events: [] };
 }
@@ -895,5 +913,115 @@ describe('extensions and WebRTC', () => {
     expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
     expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
     expect(writes()).toEqual([]);
+  });
+
+  test('switch: an apply put off because calls are up is 502 webrtc.busyLine that says so, on and off alike -- never an ok', async () => {
+    plainEndpoint();
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'calls are active', deferred: true });
+    // On: the write landed and the flag follows it; Asterisk does not have the change yet.
+    const on = await toggle('100', true, AGENT).catch((e) => e);
+    expect(on.status).toBe(502);
+    expect(on.detail.code).toBe('webrtc.busyLine');
+    expect(on.message).toBe('The WebRTC settings were saved. Calls are active on the PBX, so they are applied as soon as the line is free.');
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith('100', true, null, { fixCodecs: false });
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('100', 'yes');
+    // Off: the plain profile was saved, and is applied the same way once the line is free.
+    const off = await toggle('100', false, AGENT).catch((e) => e);
+    expect(off.status).toBe(502);
+    expect(off.detail.code).toBe('webrtc.busyLine');
+    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith('100', false, null, { fixCodecs: false });
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenLastCalledWith('100', 'no');
+  });
+
+  test('switch off a chan_sip device: the companion endpoint goes, and the device\'s rows are never written', async () => {
+    // A chan_sip device has no endpoint Asterisk shows; enabling WebRTC gave it the companion endpoint.
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValue('sip');
+    const legacyEndpoint = () =>
+      mocked(liveEndpointDetail).mockImplementation(async (ext: string) => (ext.endsWith('w') ? SIDECAR_DETAIL : null));
+    legacyEndpoint();
+    expect(await toggle('2', true)).toEqual({ ok: true, extension: '2' });
+    expect(fs.readFileSync(confPath, 'utf8')).toContain('; 2w\n[2w]\n');
+    jest.clearAllMocks();
+    legacyEndpoint();
+    expect(await toggle('2', false)).toEqual({ ok: true, extension: '2' });
+    expect(fs.readFileSync(confPath, 'utf8')).not.toContain('MytellDesk browser sidecar');
+    expect(writes()).toEqual([
+      ['Command', { Command: 'pjsip reload' }, 15],
+      ['DBDelTree', { Family: 'DEVICE', Key: '2w' }],
+      ['DBGet', { Family: 'AMPUSER', Key: '2/device' }],
+      ['DBPut', { Family: 'AMPUSER', Key: '2/device', Val: '2' }],
+    ]);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith('2', 'no');
+    // Issabel's WebRTC-off rows would blank the device's codecs and pin it to UDP: never written.
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+
+  // ---- multi-device: the max_contacts switch, which ends in an apply like the others ----
+  const maxContacts = (extension: string, enabled: boolean, principal: unknown = ADMIN) =>
+    ctl.setExtensionMaxContacts(req({ params: { extension }, body: { enabled }, principal }));
+
+  test('max-contacts: the keyword is written without the db-manager\'s own reload, and the apply is the route\'s to judge', async () => {
+    settings.PBX = 'Issabel';
+    mocked(dbm.getExtensionMaxContacts).mockResolvedValue(1);
+    expect(await maxContacts('100', true)).toEqual({ ok: true, extension: '100', max_contacts: 2 });
+    expect(dbm.setExtensionMaxContacts).toHaveBeenCalledWith('100', 2, { pbx: 'Issabel', reload: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
+    // Disabling writes 1: the flavour is the setting's here too.
+    jest.clearAllMocks();
+    mocked(dbm.getExtensionMaxContacts).mockResolvedValue(2);
+    expect(await maxContacts('100', false)).toEqual({ ok: true, extension: '100', max_contacts: 1 });
+    expect(dbm.setExtensionMaxContacts).toHaveBeenCalledWith('100', 1, { pbx: 'Issabel', reload: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith('Issabel');
+    // With no PBX setting, null: the dialplan service then takes the environment's flavour.
+    jest.clearAllMocks();
+    delete settings.PBX;
+    expect(await maxContacts('100', false)).toEqual({ ok: true, extension: '100', max_contacts: 1 });
+    expect(dbm.setExtensionMaxContacts).toHaveBeenCalledWith('100', 1, { pbx: null, reload: false });
+    expect(reloadAsteriskSipDetail).toHaveBeenCalledWith(null);
+  });
+
+  test('max-contacts: already at the target, or above 2 by hand: no write, no apply', async () => {
+    mocked(dbm.getExtensionMaxContacts).mockResolvedValueOnce(2).mockResolvedValueOnce(5);
+    expect(await maxContacts('100', true)).toEqual({ ok: true, extension: '100', max_contacts: 2 });
+    expect(await maxContacts('100', true)).toEqual({ ok: true, extension: '100', max_contacts: 5 });
+    expect(dbm.setExtensionMaxContacts).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+
+  test('max-contacts: an apply put off because calls are up is 502 whose message says the change is applied once the line is free', async () => {
+    mocked(dbm.getExtensionMaxContacts).mockResolvedValue(1);
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'calls are active', deferred: true });
+    const err = await maxContacts('100', true).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.detail.code).toBe('config.max_contacts.update_failed');
+    expect(err.message).toBe('put off until the line is free');
+    expect(dbm.setExtensionMaxContacts).toHaveBeenCalledTimes(1);
+  });
+
+  test('max-contacts: a failed apply is 502 naming the apply command', async () => {
+    mocked(dbm.getExtensionMaxContacts).mockResolvedValue(1);
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'reload failed' });
+    const err = await maxContacts('100', true).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.message).toBe("The device limit was saved, but the PBX did not apply it. Run 'fwconsole reload'.");
+  });
+
+  test('max-contacts: a refused write is 502 and nothing is applied', async () => {
+    mocked(dbm.getExtensionMaxContacts).mockResolvedValue(1);
+    mocked(dbm.setExtensionMaxContacts).mockResolvedValueOnce(false);
+    const err = await maxContacts('100', true).catch((e) => e);
+    expect(err.status).toBe(502);
+    expect(err.message).toBe('Could not update the extension in the PBX');
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+  });
+
+  test('max-contacts: a foreign extension is 403, an unreadable PBX database 503, and neither writes nor applies', async () => {
+    await expect(maxContacts('101', true, AGENT)).rejects.toMatchObject({ status: 403 });
+    mocked(dbm.getExtensionMaxContacts).mockResolvedValueOnce(null);
+    await expect(maxContacts('100', true)).rejects.toMatchObject({ status: 503 });
+    expect(dbm.setExtensionMaxContacts).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
   });
 });

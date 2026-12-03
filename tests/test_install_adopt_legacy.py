@@ -162,7 +162,7 @@ class AdoptLegacyTests(unittest.TestCase):
             # the collision query of a fresh install finds nothing.
             if sql.startswith('SELECT Host FROM mysql.user WHERE User='): return self.hosts
             # The transport rows of Issabel's sip table are read, never written: they are no grant.
-            if sql.startswith('SELECT id, data FROM asterisk.sip WHERE keyword='): return self.transport_rows
+            if sql.startswith('SELECT s.id, s.data FROM asterisk.sip s LEFT JOIN asterisk.devices d ON'): return self.transport_rows
             self.grant_sql.append(sql); return ''
 
         def node(_bundle):
@@ -795,7 +795,8 @@ class AdoptLegacyTests(unittest.TestCase):
         self.calls.clear()
         self.proxy.write_bytes(b'operator edit\n')
         before = {path: path.read_bytes() for path in (self.unit, self.proxy, self.ami, self.env, self.manager, self.state_file)}
-        with self.assertRaisesRegex(RuntimeError, 'Configuration edited since upgrade'):
+        # The error names the file that was edited.
+        with self.assertRaisesRegex(RuntimeError, re.escape('Configuration edited since upgrade; automatic rollback stopped (' + str(self.proxy) + ')')):
             self.rollback()
         self.assertEqual({path: path.read_bytes() for path in before}, before)
         self.assert_no_service_change()
@@ -1057,6 +1058,38 @@ class AdoptLegacyTests(unittest.TestCase):
         self.assertNotIn('WARN: ', output); self.assertNotIn('sidecar', output)
         self.assert_desk_uninstalled()
 
+    # ---- The install command after myteldesk uninstall on an adopted Desk ----
+
+    def test_the_install_command_installs_again_after_the_uninstall_of_an_adopted_desk(self):
+        # The uninstall took the Desk's environment file with it (the adoption wrote it), not the 1.1.0-era one: the
+        # account of the retained database is still named there, and the install builds the environment from it again.
+        self.adopt()
+        self.calls.clear(); self.sql.clear(); self.grant_sql.clear(); self.checks['check_db_grants'].reset_mock()
+        self.uninstall()
+        self.assertEqual(self.state()['status'], 'removed'); self.assertFalse(self.env.exists()); self.assertTrue(self.legacy_env.is_file())
+        # Nothing of a 1.1.0-era Desk is adopted on top of the retained database: the record of it is the installer's.
+        with self.assertRaisesRegex(RuntimeError, 'already owned by the installer'):
+            self.adopt()
+        self.assertEqual(self.state()['status'], 'removed'); self.assertEqual(self.sql, [])
+        mod.verify_app.reset_mock(); mod.backup_database.reset_mock(); self.recording.started = False
+        output = self.install()
+        state = self.state()
+        self.assertEqual((state['status'], state['version']), ('ready', '1.2.0')); self.assertNotIn('previous', state)
+        self.assertIn('adopted_from', state)
+        # The 1.1.0-era account and its database again: the asterisk grant only, no myteldesk account, and that
+        # database backed up before the release starts on it.
+        self.assertEqual(self.grant_sql, ["GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO 'opdesk'@'localhost';\n"])
+        self.assertEqual(self.checks['check_db_grants'].call_args[0][0]['DB_USER'], 'opdesk')
+        mod.backup_database.assert_called_with('fake', mock.ANY, 'OpDesk'); mod.verify_app.assert_called_with('fake', mock.ANY, 'OpDesk')
+        # The service files are there again, with the single include in manager.conf, the legacy account untouched and
+        # the legacy routes served; no administrator was written over the one the database retained.
+        self.assertEqual([path.exists() for path in (self.unit, self.proxy, self.ami, self.wrapper)], [True] * 4)
+        self.assertEqual(self.manager.read_text().count('#include manager_myteldesk.conf'), 1)
+        self.assertEqual(self.custom.read_bytes(), LEGACY_MANAGER_TEXT.encode('utf-8')); self.assertIn(LEGACY_REDIRECT, self.proxy.read_text())
+        self.assertFalse((self.config / 'initial-admin.txt').exists())
+        self.assertIn('Installed again on the database, the users and the secrets the uninstall retained', output)
+        self.assertNotIn('Administrator credentials', output)
+
     # ---- Addition B: a rollback to a release without sidecars removes them ----
 
     def assert_sidecars_removed_before(self, later):
@@ -1194,7 +1227,7 @@ class AdoptLegacyTests(unittest.TestCase):
         self.assertEqual(self.websocket_commands(), [])
         self.assertEqual(self.state()['sip_websocket'], 'pjsip')
         self.assertIn('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, '
-                      'so the next Asterisk restart keeps it with PJSIP. Nothing was reloaded.', self.output.splitlines())
+                      'so the next Asterisk restart keeps it with PJSIP. Nothing was loaded or reloaded for the WebSocket.', self.output.splitlines())
         entries = json.loads(Path(self.state()['last_journal']).read_text())
         self.assertNotIn('note', next(entry for entry in entries if entry['path'] == str(custom)))
         # A second run writes nothing.

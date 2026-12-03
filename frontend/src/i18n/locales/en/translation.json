@@ -469,6 +469,8 @@
     "multiDeviceLabel": "Browser and phone at the same time",
     "multiDeviceHint": "Let this extension stay signed in on the web softphone and the mobile app at once (max contacts 2 instead of 1). Both ring, and answering on one stops the other. With this off, signing in on one signs the other out.",
     "multiDeviceSaveFailed": "User saved, but updating the device limit failed.",
+    "webrtcSaveDeferred": "User saved. The WebRTC change is saved as well and is applied as soon as no call is up.",
+    "multiDeviceSaveDeferred": "User saved. The device limit is saved as well and is applied as soon as no call is up.",
     "role": "Role",
     "monitorModes": "Monitor modes (select one or more)",
     "groupsLabel": "Groups (user gets access to agents and queues from selected groups)",

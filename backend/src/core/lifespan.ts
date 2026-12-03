@@ -10,6 +10,8 @@
  *   6. AMI monitor -> state bridge, agent presence, background jobs (services/realtime.ts)
  *   7. WebRTC zombie guard (hangs up the calls of browser-only extensions that lost their contact)
  *   8. WebRTC shared guard (gives a shared WebRTC-ready endpoint its plain profile back)
+ *   9. An apply of the PBX configuration that was put off before the Desk stopped is scheduled
+ *      again -- last, and only when every optional step above came up
  * Shutdown runs the other way round and never throws.
  *
  * sip-push holds ONE ContactStatus listener: startup registers a dispatcher there that feeds
@@ -27,7 +29,7 @@ import { closeCrmRuntime, initCrmRuntime } from '../integrations/crm-lookup';
 import { loadCrmSyncConfig } from '../integrations/crm';
 import * as pushService from '../integrations/push-service';
 import { setContactNameResolver } from '../services/call-log';
-import { enableMobileWake, enableQos, enableRecording, recordingHookConflicts } from '../services/dialplan';
+import { enableMobileWake, enableQos, enableRecording, recordingHookConflicts, resumeDeferredApplies } from '../services/dialplan';
 import { startRealtime, stopRealtime } from '../services/realtime';
 import * as sipPush from '../services/sip-push';
 import { stopVadWorker } from '../services/vad-runner';
@@ -87,11 +89,15 @@ async function migrateDatabase(): Promise<void> {
 
 const truthy = (v: string | null | undefined): boolean => ['true', '1', 'yes'].includes(String(v ?? '').trim().toLowerCase());
 
+/** The optional startup steps that failed in the startup() that runs or ran last. */
+let failedStartupSteps = 0;
+
 /** Run one optional startup step: a failure is logged and the server keeps booting. */
 async function optional(name: string, fn: StepFn): Promise<void> {
   try {
     await fn();
   } catch (e) {
+    failedStartupSteps += 1;
     log.error('Startup step %s failed: %s', name, e, e);
   }
 }
@@ -100,6 +106,7 @@ async function optional(name: string, fn: StepFn): Promise<void> {
 export async function startup(): Promise<void> {
   log.info('Starting OpDesk server...');
   if (shadowMode()) log.warning('Shadow mode: PBX changes are refused (read-only AMI, no config writes, no file deletes)');
+  failedStartupSteps = 0;
 
   // 1. DB schema. A failure here is fatal: every route needs the tables.
   await migrateDatabase();
@@ -170,6 +177,13 @@ export async function startup(): Promise<void> {
   });
 
   for (const [name, fn] of startupSteps) await optional(name, fn);
+
+  // 9. Last of all. An apply that was put off before the Desk stopped (calls were up) is still a
+  //    saved change that Asterisk does not have, so it is scheduled again -- but only on a boot
+  //    where every optional step came up: a Desk with a subsystem that failed applies nothing on
+  //    its own. The setting stays, and the next healthy start finds it.
+  if (failedStartupSteps === 0) await optional('put-off PBX apply', () => resumeDeferredApplies());
+  else log.warning('A put-off PBX apply is not scheduled: %d startup step(s) failed', failedStartupSteps);
   log.info('Startup complete');
 }
 

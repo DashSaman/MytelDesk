@@ -334,10 +334,11 @@ def _websocket_transport(value):
 def chan_sip_websocket_phone_count(db_rows, config_texts):
     """How many chan_sip peers register over a WebSocket transport.
 
-    ``db_rows`` is what ``SELECT id, data FROM asterisk.sip WHERE keyword='transport'`` printed, one
-    ``id<TAB>data`` line per peer; ``config_texts`` holds the content of chan_sip's configuration
-    files. A peer counts when its transport is ws or wss, in either case, alone or in a comma-separated
-    list. Commented lines never count. Pure parsing: the number the installer reports.
+    ``db_rows`` is what the installer's read of Issabel's sip table printed, the ``transport`` rows of
+    its chan_sip devices, one ``id<TAB>data`` line per peer; ``config_texts`` holds the content of
+    chan_sip's configuration files. A peer counts when its transport is ws or wss, in either case,
+    alone or in a comma-separated list. Commented lines never count. Pure parsing: the number the
+    installer reports.
     """
     peers = set()
     for line in (db_rows if isinstance(db_rows, str) else "").splitlines():

@@ -53,6 +53,16 @@ import * as sidecar from '../src/services/webrtc-sidecar';
 const mocked = (fn: unknown) => fn as jest.Mock;
 /** The two read-only CLI listings the readiness answer starts with (the WebSocket server, the codecs). */
 const READ_COMMANDS = ['module show like res_pjsip_transport_websocket', 'core show codecs audio'];
+/**
+ * `core show codecs audio` as Asterisk 18.23.1 on the owner's Issabel prints it (format, type,
+ * name, codec name, description). The fake AMI answers it unless a test makes the listing
+ * unreadable: a Manager interface that answers knows Asterisk's codecs.
+ */
+const CODEC_LISTING = ['alaw', 'g722', 'opus', 'ulaw'].map(
+  (codec, index) => `${String(index + 2).padStart(8)} audio ${codec.padEnd(12)} ${codec.padEnd(16)} (${codec})`,
+);
+/** The codec list the Desk writes for that Asterisk: wideband first. */
+const WIDE = 'opus,g722,ulaw,alaw';
 /** The AMI calls that change anything: every call but the two read-only listings. */
 const writes = () =>
   (amiAction as jest.Mock).mock.calls.filter((c) => !(c[0] === 'Command' && READ_COMMANDS.includes(String(c[1]?.Command))));
@@ -70,7 +80,7 @@ const DENIED = "UPDATE command denied to user 'opdesk'@'localhost' for table 'as
 const astdb = new Map<string, string>();
 
 /** The AMI of Asterisk 20 for the four actions the sidecar uses. */
-function fakeAmi(name: string, params: Record<string, string>): { response: Record<string, string>; events: Array<Record<string, string>> } {
+function fakeAmi(name: string, params: Record<string, string>): { response: Record<string, string | string[]>; events: Array<Record<string, string>> } {
   if (name === 'DBGet') {
     const val = astdb.get(`${params.Family}/${params.Key}`);
     if (val === undefined) return { response: { Response: 'Error', Message: 'Key not found' }, events: [] };
@@ -88,7 +98,14 @@ function fakeAmi(name: string, params: Record<string, string>): { response: Reco
     return { response: { Response: 'Success', Message: 'Key deleted' }, events: [] };
   }
   if (name === 'Command') {
-    return { response: { Response: 'Success', Message: 'Command output follows' }, events: [{ Event: 'CommandOutput', Output: params.Command }] };
+    return {
+      response: {
+        Response: 'Success',
+        Message: 'Command output follows',
+        ...(params.Command === READ_COMMANDS[1] ? { Output: CODEC_LISTING } : {}),
+      },
+      events: [{ Event: 'CommandOutput', Output: params.Command }],
+    };
   }
   return { response: { Response: 'Error', Message: 'Action not found' }, events: [] };
 }
@@ -730,15 +747,16 @@ describe('ensureExtensionWebrtc', () => {
   });
 
   test.each([
-    ['(ulaw|alaw|gsm|opus|g729)', false],
-    ['(gsm|g729)', true],
-  ] as const)('the live Allow list %s decides the codec fix (%s)', async (allow, fixCodecs) => {
+    ['(ulaw|alaw|gsm)', { fixCodecs: false }],
+    ['(ulaw|alaw|gsm|opus|g729)', { fixCodecs: true, codecs: 'opus,ulaw,alaw,gsm,g729' }],
+    ['(gsm|g729)', { fixCodecs: true, codecs: WIDE }],
+  ] as const)('the live Allow list %s decides the codec rows (%j)', async (allow, rows) => {
     mocked(liveEndpointDetail)
       .mockResolvedValueOnce({ ...LIVE_PLAIN, Allow: allow })
       .mockResolvedValue({ ...LIVE_READY, DtlsCertFile: '', DtlsAutoGenerateCert: 'Yes' });
     mocked(endpointContacts).mockResolvedValue([contact(WS_URI)]);
     await ensure();
-    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', rows);
   });
 
   test('an empty live Allow list: the profile decides, and only an empty profile asks the PBX-wide list', async () => {
@@ -758,7 +776,7 @@ describe('ensureExtensionWebrtc', () => {
     emptyLiveAllow();
     mocked(dbm.getExtensionSipProfile).mockResolvedValue({ ...PROFILE_PLAIN, allow: 'gsm' });
     await ensure();
-    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith(EXT, true, 'Issabel', { fixCodecs: true });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: WIDE });
     expect(dbm.getPbxDefaultCodecs).not.toHaveBeenCalled();
 
     readiness.resetProvisioningState();
@@ -767,7 +785,7 @@ describe('ensureExtensionWebrtc', () => {
     mocked(dbm.getPbxDefaultCodecs).mockResolvedValue(['gsm', 'g729']);
     await ensure();
     expect(dbm.getPbxDefaultCodecs).toHaveBeenCalledTimes(1);
-    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith(EXT, true, 'Issabel', { fixCodecs: true });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenLastCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: WIDE });
   });
 
   test('applied but not live yet: pending_apply, and the settings stay written', async () => {
@@ -1089,6 +1107,61 @@ describe('a WebRTC-ready endpoint a desk phone is registered on', () => {
     expect(writes()).toEqual([]);
   });
 
+  test('calls are up when the plain profile is written: put off -- pending_apply with webrtc.busyLine, recorded as put off, no sidecar yet', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'calls are active', deferred: true });
+    const errors = errorLines();
+    const out = await ensure();
+    expect(out).toEqual({
+      webrtc_ready: false,
+      provisioning: 'pending_apply',
+      notice: {
+        code: 'webrtc.busyLine',
+        message: 'The plain media profile of the extension was saved. Calls are active on the PBX, so it is applied as soon as the line is free.',
+      },
+      source: 'live',
+      sidecar: null,
+    });
+    // The strict write with the plain profile happened; the Desk applies it itself once the line is free.
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, false, 'Issabel', { fixCodecs: false });
+    expect(mocked(dbm.setUsersWebrtcFlag).mock.calls).toEqual([[EXT, 'no']]);
+    expect(dbm.getExtensionDialContext).not.toHaveBeenCalled();
+    expect(fs.existsSync(confPath)).toBe(false);
+    expect(writes()).toEqual([]);
+    // One attempt, recorded as put off -- never as a failure: no error line, and the audit row says it.
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+    expect(auditRow()).toMatchObject({ entityId: EXT, summary: 'auto-provision WebRTC: pending_apply' });
+    expect(JSON.parse(auditRow().detail as string)).toEqual({
+      trigger: 'webrtc-config',
+      extension: EXT,
+      provisioning: 'pending_apply',
+      source: 'live',
+      notice: 'webrtc.busyLine',
+      error: null,
+    });
+    expect(errors).not.toHaveBeenCalled();
+    // Remembered like any not-yet-live attempt: the next request inside the window writes nothing again.
+    expect(await ensure()).toEqual(out);
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
+    expect(dbm.insertAuditLog).toHaveBeenCalledTimes(1);
+  });
+
+  test('the shared-extension guard records the put-off repair the same way, and repairs nothing', async () => {
+    mocked(liveEndpointDetail).mockResolvedValue(READY_DETAIL());
+    mocked(endpointContacts).mockResolvedValue(DESK);
+    mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'calls are active', deferred: true });
+    const errors = errorLines();
+    const out = await readiness.reconcileSharedExtension(EXT, 'Issabel');
+    expect(out.repaired).toBe(false);
+    expect(out.result).toMatchObject({ webrtc_ready: false, provisioning: 'pending_apply', notice: { code: 'webrtc.busyLine' }, sidecar: null });
+    expect(fs.existsSync(confPath)).toBe(false);
+    expect(writes()).toEqual([]);
+    expect(auditRow()).toMatchObject({ entityId: EXT, summary: 'shared-extension repair: pending_apply' });
+    expect(JSON.parse(auditRow().detail as string)).toMatchObject({ trigger: 'shared-guard', provisioning: 'pending_apply', notice: 'webrtc.busyLine' });
+    expect(errors).not.toHaveBeenCalled();
+  });
+
   const deviceCases: Array<[string, ReturnType<typeof contact>[] | null]> = [
     ['no contact', []],
     ['WebSocket-only contacts', [contact(WS_URI, 'SIP.js/0.21.1')]],
@@ -1237,7 +1310,8 @@ describe('an endpoint with WebRTC media behind a non-WebSocket transport', () =>
     mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(PINNED()).mockResolvedValue(USABLE());
     expect(await ensure()).toEqual({ webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live', sidecar: null });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledTimes(1);
-    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false }); // the live Allow list has opus
+    // The live Allow list has opus, behind the narrowband codecs: it is rewritten wideband first, nothing lost.
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: 'opus,ulaw,alaw,gsm,g729' });
     expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'yes');
     expect(reloadAsteriskSipDetail).toHaveBeenCalledTimes(1);
     expect(mocked(liveEndpointDetail).mock.calls.map((c) => c[0])).toEqual([EXT, EXT]);
@@ -1249,7 +1323,7 @@ describe('an endpoint with WebRTC media behind a non-WebSocket transport', () =>
     mocked(liveEndpointDetail).mockResolvedValue(PINNED());
     const out = await ensure();
     expect(out).toMatchObject({ webrtc_ready: false, provisioning: 'pending_apply', notice: { code: 'webrtc.pendingApply' } });
-    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: 'opus,ulaw,alaw,gsm,g729' });
     expect(fs.existsSync(confPath)).toBe(false);
   });
 
@@ -1313,7 +1387,7 @@ describe('an endpoint with WebRTC media behind a non-WebSocket transport', () =>
     transportsFile = ISSABEL_TRANSPORTS;
     mocked(liveEndpointDetail).mockReset().mockResolvedValueOnce(PINNED()).mockResolvedValue(USABLE());
     expect(await manual(true)).toEqual({ webrtc_ready: true, provisioning: 'provisioned', notice: null, source: 'live', sidecar: null });
-    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: false });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: 'opus,ulaw,alaw,gsm,g729' });
     expect(fs.existsSync(confPath)).toBe(false);
   });
 
@@ -1553,6 +1627,43 @@ describe('setExtensionWebrtcManual', () => {
     expect(writes()).toEqual([]);
   });
 
+  test('off, a chan_sip device: its rows are never written -- the companion endpoint goes, and the Desk\'s flag is back to no', async () => {
+    // A chan_sip device has no endpoint Asterisk shows; enabling WebRTC gave it the companion endpoint.
+    const legacyLive = () => mocked(liveEndpointDetail).mockImplementation(async (ext: string) => (ext === '100w' ? SIDE_LIVE() : null));
+    mocked(dbm.getExtensionDeviceTech).mockResolvedValue('sip');
+    legacyLive();
+    expect(await manual(true)).toMatchObject({ provisioning: 'sidecar' });
+    expect(astdb.get('AMPUSER/100/device')).toBe('100&100w');
+    jest.clearAllMocks();
+    legacyLive();
+    expect(await manual(false)).toEqual(DONE);
+    // The companion endpoint goes the way of every sidecar: the group, one reload, the astdb routing.
+    expect(writes()).toEqual([
+      ['Command', { Command: 'pjsip reload' }, 15],
+      ['DBDelTree', { Family: 'DEVICE', Key: '100w' }],
+      ['DBGet', { Family: 'AMPUSER', Key: '100/device' }],
+      ['DBPut', { Family: 'AMPUSER', Key: '100/device', Val: '100' }],
+    ]);
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'no');
+    // The rows of a chan_sip device are chan_sip options: Issabel's WebRTC-off profile (its codecs
+    // blanked, the device pinned to UDP) is never written into them, and no apply runs for them.
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+
+    // Without any companion endpoint (WebRTC was never on for it): nothing left to take off but
+    // the astdb routing, and the flag. The rows are still never written.
+    jest.clearAllMocks();
+    expect(await manual(false)).toEqual(DONE);
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(dbm.getExtensionSipProfile).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).toHaveBeenCalledWith(EXT, 'no');
+    expect(writes()).toEqual([
+      ['DBDelTree', { Family: 'DEVICE', Key: '100w' }],
+      ['DBGet', { Family: 'AMPUSER', Key: '100/device' }],
+    ]);
+  });
+
   test('off, a refused removal: failed with the sanitized reason, the flag untouched, never a success', async () => {
     await withSidecar();
     const refused = { response: { Response: 'Error', Message: 'Permission denied' }, events: [] };
@@ -1659,7 +1770,7 @@ describe('setExtensionWebrtcManual', () => {
   test('the codec fix follows the live Allow list, as in the automatic path', async () => {
     mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN, Allow: '(gsm|g729)' });
     await manual(true);
-    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: WIDE });
   });
 
   test('shadow mode: blocked, and nothing is read or written', async () => {
@@ -1920,6 +2031,8 @@ describe('the codecs of a browser endpoint (1.3.0)', () => {
   });
 
   test('without a fact about the codecs the sidecar keeps the list of before, and is rewritten once Asterisk is known', async () => {
+    // A Desk that has not read Asterisk's codecs: the list of before is the one it has.
+    sidecar.setSidecarCodecs(['ulaw', 'alaw', 'g722', 'opus']);
     asteriskWith(null);
     chanSipDevice();
     sidecarIsLive();
@@ -1942,6 +2055,88 @@ describe('the codecs of a browser endpoint (1.3.0)', () => {
     expect(reloads()).toBe(0);
   });
 
+  test('a moment without the codec listing (the Manager interface does not answer): an existing sidecar keeps its list, nothing is written or reloaded', async () => {
+    asteriskWith(ASTERISK);
+    chanSipDevice();
+    sidecarIsLive();
+    expect(await ensure()).toMatchObject({ provisioning: 'sidecar' });
+    const written = block();
+    expect(written).toContain(`allow=${WIDE}\n`);
+    // Asterisk was just restarted: the listing cannot be read. The narrowband-first list of before
+    // must not go over the wideband-first one in the file.
+    jest.clearAllMocks();
+    readiness.resetProvisioningState();
+    asteriskWith(null);
+    const rename = jest.spyOn(fs.promises, 'rename');
+    expect(await ensure()).toMatchObject({ webrtc_ready: true, provisioning: 'sidecar' });
+    expect(block()).toBe(written);
+    expect(rename).not.toHaveBeenCalled();
+    expect(reloads()).toBe(0);
+    // Still unknown on the next request: still nothing.
+    jest.clearAllMocks();
+    readiness.resetProvisioningState();
+    expect(await ensure()).toMatchObject({ webrtc_ready: true, provisioning: 'sidecar' });
+    expect(block()).toBe(written);
+    expect(reloads()).toBe(0);
+    expect(rename).not.toHaveBeenCalled();
+    // The listing is read again: the sidecar has the list already, so nothing changes.
+    jest.clearAllMocks();
+    readiness.resetProvisioningState();
+    asteriskWith(ASTERISK);
+    expect(await ensure()).toMatchObject({ webrtc_ready: true, provisioning: 'sidecar' });
+    expect(block()).toBe(written);
+    expect(reloads()).toBe(0);
+  });
+
+  test('while the codec listing cannot be read no endpoint is converted: unknown, nothing written, and the next request asks again', async () => {
+    asteriskWith(null);
+    const narrowbandFirst = { ...LIVE_PLAIN, Allow: '(ulaw|alaw|gsm|opus|g729)' };
+    mocked(liveEndpointDetail).mockResolvedValue(narrowbandFirst);
+    const out = await ensure();
+    expect(out).toEqual({
+      webrtc_ready: false,
+      provisioning: 'unknown',
+      notice: {
+        code: 'webrtc.unknown',
+        message: 'The audio codecs of Asterisk could not be read, so WebRTC was not enabled automatically.',
+      },
+      source: 'live',
+      sidecar: null,
+    });
+    // A conversion written now would stay narrowband-first for good, a ready endpoint never being rewritten.
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+    expect(dbm.setUsersWebrtcFlag).not.toHaveBeenCalled();
+    expect(reloadAsteriskSipDetail).not.toHaveBeenCalled();
+    expect(writes()).toEqual([]);
+    // Not an attempt: no audit row, and nothing remembered.
+    expect(dbm.insertAuditLog).not.toHaveBeenCalled();
+    // Asterisk answers the listing again: the very next request converts, wideband first.
+    asteriskWith(ASTERISK);
+    mocked(liveEndpointDetail).mockResolvedValueOnce(narrowbandFirst).mockResolvedValue(READY_LIVE('(opus|ulaw|alaw|gsm|g729)'));
+    expect(await ensure()).toMatchObject({ webrtc_ready: true, provisioning: 'provisioned' });
+    expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: 'opus,ulaw,alaw,gsm,g729' });
+    // The same on the database fallback path: no conversion without the codecs either.
+    jest.clearAllMocks();
+    readiness.resetProvisioningState();
+    asteriskWith(null);
+    mocked(liveEndpointDetail).mockResolvedValue(null);
+    expect(await ensure()).toMatchObject({ webrtc_ready: false, provisioning: 'unknown', source: 'database', notice: { code: 'webrtc.unknown' } });
+    expect(dbm.writeExtensionWebrtc).not.toHaveBeenCalled();
+  });
+
+  test('a listing that told nothing is not kept: the next request reads it again', async () => {
+    asteriskWith(null);
+    expect(await readiness.asteriskAudioCodecs()).toBeNull();
+    expect(await readiness.asteriskAudioCodecs()).toBeNull();
+    expect(reads(READ_COMMANDS[1])).toBe(2);
+    // Asterisk answers in the same minute: the next read has it, without a cached null in the way.
+    asteriskWith(ASTERISK);
+    expect(await readiness.asteriskAudioCodecs()).toEqual(ASTERISK);
+    expect(reads(READ_COMMANDS[1])).toBe(3);
+    expect(await readiness.asteriskAudioCodecs()).toEqual(ASTERISK);
+    expect(reads(READ_COMMANDS[1])).toBe(3); // a reading that told something is reused
+  });
+
   test('an endpoint without a browser codec gets the list for the codecs Asterisk has', async () => {
     asteriskWith(ASTERISK);
     mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN, Allow: '(gsm|g729)' });
@@ -1949,10 +2144,11 @@ describe('the codecs of a browser endpoint (1.3.0)', () => {
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true, codecs: 'opus,g722,ulaw,alaw' });
   });
 
-  test('without a fact about the codecs the write is the one of before', async () => {
+  test('without a fact about the codecs the manual toggle still writes, and writes the one of before', async () => {
+    // The automatic path waits for the listing (no endpoint is converted without it); the administrator asked for the change.
     asteriskWith(null);
     mocked(liveEndpointDetail).mockResolvedValue({ ...LIVE_PLAIN, Allow: '(gsm|g729)' });
-    await ensure();
+    expect(await readiness.setExtensionWebrtcManual(EXT, true, 'Issabel')).toMatchObject({ provisioning: 'pending_apply' });
     expect(dbm.writeExtensionWebrtc).toHaveBeenCalledWith(EXT, true, 'Issabel', { fixCodecs: true });
   });
 
@@ -1994,7 +2190,7 @@ describe('the codecs of a browser endpoint (1.3.0)', () => {
   });
 
   test('a busy line makes the provisioning pending, not failed, and the answer is remembered', async () => {
-    asteriskWith(null);
+    asteriskWith(ASTERISK);
     mocked(reloadAsteriskSipDetail).mockResolvedValue({ ok: false, error: 'calls are active', deferred: true });
     const out = await ensure();
     expect(out).toMatchObject({

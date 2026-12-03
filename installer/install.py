@@ -2,8 +2,10 @@
 
 Code is immutable and root-owned; the service runs as the PBX asterisk user.
 The installer owns one database/account, AMI include, Apache prefix and unit, and one block in
-chan_sip's custom file that leaves the SIP WebSocket to PJSIP (a chan_sip reload, never a restart).
-It does not restart Asterisk, rewrite trunks, or replace the PBX runtime.
+chan_sip's custom file that leaves the SIP WebSocket to PJSIP (a chan_sip reload, not a restart).
+The installer itself never restarts Asterisk: a run that loads the PJSIP WebSocket transport into an
+Asterisk it had run in before only asks Asterisk to restart once no call is up (`core restart when
+convenient`). It does not rewrite trunks or replace the PBX runtime.
 """
 import argparse
 import base64
@@ -178,17 +180,33 @@ def render_env(values):
     return '\n'.join(lines) + '\n'
 
 
-def database_sql(password):
+def database_sql(password, reset=False):
+    """The installer's own database and account. `reset` is for an install after `myteldesk uninstall`: the account was
+    retained and may hold a password the environment file no longer has, so it gets the file's password again."""
     if not re.fullmatch(r'[A-Za-z0-9_-]{32,128}', password):
         raise ValueError('Invalid generated database secret')
     lines = ['CREATE DATABASE IF NOT EXISTS `myteldesk` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;']
     for host in ('localhost', '127.0.0.1'):
         who = "'myteldesk'@'{}'".format(host)
-        lines.extend(["CREATE USER IF NOT EXISTS {} IDENTIFIED BY '{}';".format(who, password),
-                      'GRANT ALL PRIVILEGES ON `myteldesk`.* TO ' + who + ';',
+        lines.append("CREATE USER IF NOT EXISTS {} IDENTIFIED BY '{}';".format(who, password))
+        if reset: lines.append("ALTER USER IF EXISTS {} IDENTIFIED BY '{}';".format(who, password))
+        lines.extend(['GRANT ALL PRIVILEGES ON `myteldesk`.* TO ' + who + ';',
                       'GRANT SELECT, INSERT, UPDATE, DELETE ON `asterisk`.* TO ' + who + ';',
                       'GRANT SELECT ON `asteriskcdrdb`.* TO ' + who + ';'])
     return '\n'.join(lines) + '\n'
+
+
+def new_env_values(public_url):
+    """The environment of a first install: a new secret for every secret, the domain and the origin of the public URL."""
+    return dict(OS='Linux', PBX='Issabel', DB_HOST='127.0.0.1', DB_PORT='3306', DB_USER='myteldesk',
+                DB_PASSWORD=random_secret(), DB_NAME='asterisk', DB_CDR='asteriskcdrdb', DB_OpDesk='myteldesk',
+                AMI_HOST='127.0.0.1', AMI_PORT='5038', AMI_USERNAME='myteldesk', AMI_SECRET=random_secret(), AMI_CONTEXT='ext-local',
+                PORT='8765', OPDESK_BIND_HOST='127.0.0.1', OPDESK_BASE_PATH='/MytellDesk/',
+                OPDESK_DOMAIN=public_url.split('/')[2], CORS_ALLOWED_ORIGINS=public_url.split('/MytellDesk/')[0],
+                JWT_SECRET=random_secret(), OPDESK_BRIDGE_PW=random_secret(), MYTELDESK_DIRECT_PBX='1',
+                OPDESK_ADMIN_INIT_HASH_FILE=str(DATA / 'bootstrap-admin.hash'),
+                SETTINGS_ENCRYPTION_KEY_FILE=str(DATA / 'secrets/settings.key'),
+                ASTERISK_RECORDING_ROOT_DIR='/var/spool/asterisk/monitor')
 
 
 def run(argv, input_text=None, env=None, timeout=180, check=True):
@@ -865,6 +883,22 @@ def legacy_release(unit_text):
     return {'release': str(release), 'version': found.group(1), 'node': match.group(1)}
 
 
+def check_legacy_account():
+    """The environment of the 1.1.0-era Desk, checked for the database account it names; raises before anything changes.
+
+    The account name reaches SQL; the schema name reaches mysqldump/mysql argv and a backup
+    file name. Plain identifiers only.
+    """
+    old = read_key_values(LEGACY_ENV)
+    for key in ('DB_USER', 'DB_PASSWORD', 'DB_OpDesk'):
+        if not old.get(key):
+            raise RuntimeError('Legacy environment /etc/mytellpbx/opdesk.env does not define ' + key)
+    for key, pattern in (('DB_USER', r'[A-Za-z0-9_]{1,32}'), ('DB_OpDesk', r'[A-Za-z0-9_]{1,64}')):
+        if not re.fullmatch(pattern, old[key]):
+            raise RuntimeError('Legacy database account or schema name in /etc/mytellpbx/opdesk.env needs unsupported SQL quoting')
+    return old
+
+
 def legacy_evidence(public_url):
     """Read-only proof that this host runs a complete 1.1.0-era Desk that can be adopted.
 
@@ -885,15 +919,7 @@ def legacy_evidence(public_url):
     if '/opt/myteldesk/releases/' not in unit_text:
         raise RuntimeError('Legacy adoption needs a unit that runs a release under /opt/myteldesk/releases/')
     legacy = legacy_release(unit_text)
-    old = read_key_values(LEGACY_ENV)
-    for key in ('DB_USER', 'DB_PASSWORD', 'DB_OpDesk'):
-        if not old.get(key):
-            raise RuntimeError('Legacy environment /etc/mytellpbx/opdesk.env does not define ' + key)
-    # The account name reaches SQL; the schema name reaches mysqldump/mysql argv and a
-    # backup file name. Plain identifiers only.
-    for key, pattern in (('DB_USER', r'[A-Za-z0-9_]{1,32}'), ('DB_OpDesk', r'[A-Za-z0-9_]{1,64}')):
-        if not re.fullmatch(pattern, old[key]):
-            raise RuntimeError('Legacy database account or schema name in /etc/mytellpbx/opdesk.env needs unsupported SQL quoting')
+    old = check_legacy_account()
     origin = old.get('CORS_ALLOWED_ORIGINS', '')
     if ',' in origin:
         raise RuntimeError('The legacy environment does not name a single CORS origin, so the public URL of this Desk cannot be verified; leave one origin in CORS_ALLOWED_ORIGINS before adopting')
@@ -981,6 +1007,18 @@ def legacy_env_values(old, public_url, vad_environment):
     values.update(vad_environment)
     render_env(values)
     return values
+
+
+def adopted_env_values(public_url, vad_environment):
+    """The environment of an adopted Desk that is installed again after its uninstall, from the 1.1.0-era file again.
+
+    The adoption wrote /etc/myteldesk/myteldesk.env through its transaction, so the uninstall took it with the
+    rest; /etc/mytellpbx/opdesk.env stayed. The database the uninstall retained is the 1.1.0-era account's,
+    reached through that file, so the environment is built from it as the adoption built it.
+    """
+    if not LEGACY_ENV.is_file():
+        raise RuntimeError('The uninstalled Desk kept the database account of the 1.1.0-era Desk, and its environment file went with the uninstall; restore /etc/mytellpbx/opdesk.env before installing again')
+    return legacy_env_values(check_legacy_account(), public_url, vad_environment)
 
 
 def restore_legacy(legacy):
@@ -1111,6 +1149,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
         # The Desk owns the WebSocket switch for as long as its block is in chan_sip's custom file, as after install().
         if websocket_disabled_block(sip_general_custom_text()) is None: state['sip_websocket'] = 'pjsip'
         restart_asked = note_loaded_transport(websocket_taken, ran_before, state)
+        note_created_custom_file(transaction, state)
         state['uninstall_journal'] = state['last_journal']; save_state(state)
     except BaseException as error:
         if recording.started:
@@ -1125,10 +1164,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
     emit('Legacy Desk adopted. URL: ' + public_url)
     emit('Previous release kept: ' + legacy['release'] + '; myteldesk rollback returns to the previous unit. Backups: ' + str(transaction.directory))
     emit('Database account {} keeps its name, password and schema and may now write PBX settings; the previous AMI account is untouched.'.format(user))
-    if restart_asked:
-        print_restart_report(request_asterisk_restart())
-    else:
-        print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
+    print_closing_lines(restart_asked)
 
 
 # `adopt` selects `install --adopt-legacy`; the parameter cannot carry the flag's own
@@ -1161,15 +1197,27 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     if adopt:
         # An installation already owned by the installer is refused by legacy_evidence().
         return adopt_legacy(bundle, manifest, platform, fetch, bool(offline_media), public_url)
+    # A Desk that was uninstalled keeps its database with its users, its secrets and its data (uninstall() says so,
+    # and the README says to run the install command to install again). That install is a first one on top of what
+    # was retained: nothing of the removed release is recovered, and no previous release is kept for a rollback. What
+    # the install cannot make again is carried over: the public URL (the settings of the database keep it), the
+    # account of an adopted Desk, and the Asterisk the WebSocket transport last ran in.
+    again = bool(state and state.get('status') == 'removed')
+    if again:
+        state = dict(owner='MytelDesk', schema=1, status='preparing', public_url=state.get('public_url'), platform=platform, retained_database=True,
+                     **{key: state[key] for key in ('adopted_from', 'sip_websocket_loaded_in') if key in state})
     if not state:
         for path in (Path('/opt/opdesk'), Path('/opt/OpDesk'), ROOT, CONFIG, DATA, UNIT, PROXY, AMI, ENV, Path('/usr/local/sbin/myteldesk')):
             if path.exists(): raise RuntimeError('Existing Desk installation/configuration detected; no settings changed. See migration documentation or run install --adopt-legacy for a 1.1.0-era Desk installation.')
+    if not state or again:
+        # What a first install and an install after an uninstall share: the Desk's port and URL must be free.
         with socket.socket() as probe:
             if probe.connect_ex(('127.0.0.1', 8765)) == 0: raise RuntimeError('Backend port 8765 is already occupied')
         for conf in Path('/etc/httpd/conf.d').glob('*.conf'):
             if '/MytellDesk' in conf.read_text(errors='replace'): raise RuntimeError('Product URL already owned by another Apache configuration')
     password = root_database_password()
-    if not state or state.get('status') == 'preparing':
+    # The database and the account of a retained Desk are the installer's own: they are no collision.
+    if not state or (state.get('status') == 'preparing' and not state.get('retained_database')):
         collisions = mysql("SELECT User FROM mysql.user WHERE User='myteldesk'; SHOW DATABASES LIKE 'myteldesk';", password)
         if collisions: raise RuntimeError('Database/account myteldesk already exists without installer ownership; refusing to reset it')
     for directory, mode in ((ROOT, 0o755), (CONFIG, 0o700), (DATA, 0o750)):
@@ -1213,6 +1261,22 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     admin_password = None
     if state.get('status') != 'preparing':
         values = read_key_values(ENV)
+    elif state.get('retained_database'):
+        # The database of the uninstalled Desk is still there, with its administrator and operators. Its secrets
+        # are read from the environment file when that is still there too, and only what is missing is generated.
+        # No initial administrator is written: the backend creates one, from that hash, into an empty users table only.
+        if ENV.exists():
+            values = new_env_values(public_url)
+            values.update(read_key_values(ENV))
+        elif state.get('adopted_from'):
+            values = adopted_env_values(public_url, vad_environment)
+        else:
+            values = new_env_values(public_url)
+        values.update(vad_environment)
+        atomic(ENV, render_env(values), 0o640, 0, group.gr_gid)
+        ensure_settings_key(account, group)
+        state['status'] = 'prepared'
+        save_state(state)
     else:
         admin_password = random_secret()
         initial_admin = CONFIG / 'initial-admin.txt'
@@ -1221,15 +1285,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
             if not password_line:
                 raise RuntimeError('Initial administrator record is incomplete; restore its private backup')
             admin_password = password_line.split(': ', 1)[1]
-        values = read_key_values(ENV) if ENV.exists() else dict(OS='Linux', PBX='Issabel', DB_HOST='127.0.0.1', DB_PORT='3306', DB_USER='myteldesk',
-                      DB_PASSWORD=random_secret(), DB_NAME='asterisk', DB_CDR='asteriskcdrdb', DB_OpDesk='myteldesk',
-                      AMI_HOST='127.0.0.1', AMI_PORT='5038', AMI_USERNAME='myteldesk', AMI_SECRET=random_secret(), AMI_CONTEXT='ext-local',
-                      PORT='8765', OPDESK_BIND_HOST='127.0.0.1', OPDESK_BASE_PATH='/MytellDesk/',
-                      OPDESK_DOMAIN=public_url.split('/')[2], CORS_ALLOWED_ORIGINS=public_url.split('/MytellDesk/')[0],
-                      JWT_SECRET=random_secret(), OPDESK_BRIDGE_PW=random_secret(), MYTELDESK_DIRECT_PBX='1',
-                      OPDESK_ADMIN_INIT_HASH_FILE=str(DATA / 'bootstrap-admin.hash'),
-                      SETTINGS_ENCRYPTION_KEY_FILE=str(DATA / 'secrets/settings.key'),
-                      ASTERISK_RECORDING_ROOT_DIR='/var/spool/asterisk/monitor')
+        values = read_key_values(ENV) if ENV.exists() else new_env_values(public_url)
         values.update(vad_environment)
         atomic(ENV, render_env(values), 0o640, 0, group.gr_gid)
         # EnvironmentFile is read by systemd, directory remains root-private.
@@ -1247,13 +1303,15 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     if adopted:
         mysql(legacy_database_sql(values, desk_account_hosts(values['DB_USER'], password)), password)
     else:
-        mysql(database_sql(values['DB_PASSWORD']), password)
+        mysql(database_sql(values['DB_PASSWORD'], bool(state.get('retained_database'))), password)
     # INST-02 gate: the grants were just applied and no transaction has started,
     # so a failure here changes no service and needs no rollback.
     check_db_grants(values)
     transaction = Transaction()
     previous = dict(state)
-    if previous.get('status') == 'ready': backup_database(password, transaction.directory, values.get('DB_OpDesk', 'myteldesk'))
+    # An install after an uninstall starts a new release on the retained database: like an upgrade, it backs that up first.
+    if previous.get('status') == 'ready' or previous.get('retained_database'):
+        backup_database(password, transaction.directory, values.get('DB_OpDesk', 'myteldesk'))
     was_active = run(['systemctl', 'is-active', '--quiet', 'myteldesk'], check=False).returncode == 0
     previous_current = os.readlink(str(ROOT / 'current')) if (ROOT / 'current').is_symlink() else None
     atomic(transaction.directory / 'previous-state.json', json.dumps(previous))
@@ -1313,6 +1371,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         state['owned_hashes'] = {entry['path']: entry['after'] for entry in transaction.entries}
         state.pop('pending_journal', None); state.pop('pending_current', None); state.pop('pending_recording', None)
         restart_asked = note_loaded_transport(websocket_taken, ran_before, state)
+        note_created_custom_file(transaction, state)
         save_state(state)
     except BaseException:
         if not recording.started:
@@ -1338,10 +1397,10 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     print('URL: ' + public_url)
     if admin_password:
         print('Administrator credentials: /etc/myteldesk/initial-admin.txt (root only). Read once and store securely.')
-    if restart_asked:
-        print_restart_report(request_asterisk_restart())
-    else:
-        print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
+    # Only the run that installed again finds its own state from before it: a later upgrade finds a ready one.
+    if previous.get('status') == 'prepared' and previous.get('retained_database'):
+        emit('Installed again on the database, the users and the secrets the uninstall retained; the database as it was before is backed up under /etc/myteldesk/backups.')
+    print_closing_lines(restart_asked)
 
 
 def doctor():
@@ -1573,6 +1632,22 @@ def websocket_taken_over(entries):
     return any(entry['path'] == str(sip_general_custom()) and entry.get('note') == WEBSOCKET_TAKEOVER for entry in entries)
 
 
+def created_custom_file(entries):
+    """True when a transaction journal holds the Desk's block entry for a file that was not there before: that run created chan_sip's custom file."""
+    return any(entry['path'] == str(sip_general_custom()) and not entry['before'] for entry in entries)
+
+
+def note_created_custom_file(transaction, state):
+    """Keep in the state that this run created /etc/asterisk/sip_general_custom.conf for its block.
+
+    uninstall() asks the journal of the first install whether the Desk created that file. A later run can
+    create it too (a same-release rerun, an upgrade from a release that wrote no block), and that is not
+    its journal: the state key says it for every run, so the removal takes the empty file away again.
+    """
+    if created_custom_file(transaction.entries):
+        state['sip_websocket_file_created'] = True
+
+
 def undo_pjsip_websocket(entries, taken=False):
     """After the files of a failed or undone run were restored, the SIP WebSocket is what it was before that run.
 
@@ -1589,8 +1664,13 @@ def undo_pjsip_websocket(entries, taken=False):
 
 
 def count_chan_sip_websocket_phones(password):
-    """How many chan_sip peers register over a WebSocket: Issabel's sip table and chan_sip's own files."""
-    rows = mysql("SELECT id, data FROM asterisk.sip WHERE keyword='transport';", password)
+    """How many chan_sip peers register over a WebSocket: chan_sip's devices in Issabel's sip table and chan_sip's own files.
+
+    Issabel keeps the options of its PJSIP endpoints in the same sip table, so a `transport` row there
+    belongs to chan_sip only when the device it names is a chan_sip device (asterisk.devices.tech) or no
+    device at all: a trunk row has none.
+    """
+    rows = mysql("SELECT s.id, s.data FROM asterisk.sip s LEFT JOIN asterisk.devices d ON d.id = s.id WHERE (d.id IS NULL OR d.tech = 'sip') AND s.keyword = 'transport';", password)
     texts = []
     for name in CHAN_SIP_CUSTOM_FILES:
         path = Path('/etc/asterisk') / name
@@ -1659,6 +1739,19 @@ def wait_for_quiet_line(seconds=None, pause=None):
         time.sleep(pause); waited += pause
         count = active_channel_count()
     return waited, count in (0, None)
+
+
+def wait_before_chan_sip_reload():
+    """Wait for a free line before chan_sip is reloaded, and say what the wait came to.
+
+    The hand-over and the hand-back reload chan_sip the same way: at once when no call is up, after
+    the seconds spent waiting for a free line, or with one WARN line once the bound of the wait is past.
+    """
+    waited, quiet = wait_for_quiet_line()
+    if waited and quiet:
+        emit('chan_sip was not reloaded under a call: {} seconds were spent waiting for a free line.'.format(waited))
+    elif not quiet:
+        emit('WARN: calls were still up after {} seconds, so chan_sip is reloaded now: a configuration reload does not end a call, but Asterisk opens its SIP socket afresh.'.format(waited))
 
 
 def apply_native_when_quiet(release, run):
@@ -1734,14 +1827,11 @@ def ensure_pjsip_websocket(transaction, password):
     if content is not None:
         write_websocket_block(transaction, content, None if running else WEBSOCKET_TAKEOVER)
     if running:
-        emit('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, so the next Asterisk restart keeps it with PJSIP. Nothing was reloaded.')
+        # Issabel's apply at the end of the run reloads the configuration; this says that none of it was for the WebSocket.
+        emit('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, so the next Asterisk restart keeps it with PJSIP. Nothing was loaded or reloaded for the WebSocket.')
         return False, False
     # The order matters: chan_sip releases the `sip` sub-protocol first, then the transport takes it.
-    waited, quiet = wait_for_quiet_line()
-    if waited and quiet:
-        emit('chan_sip was not reloaded under a call: {} seconds were spent waiting for a free line.'.format(waited))
-    elif not quiet:
-        emit('WARN: calls were still up after {} seconds, so chan_sip is reloaded now: a configuration reload does not end a call, but Asterisk opens its SIP socket afresh.'.format(waited))
+    wait_before_chan_sip_reload()
     asterisk_cli('sip reload')
     attempts = load_pjsip_websocket(module)
     emit('PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no {} /etc/asterisk/sip_general_custom.conf)'.format('added to' if content is not None else 'was already in'))
@@ -1775,8 +1865,9 @@ def asterisk_start_epoch():
     found = re.search(r'System uptime:\s*([^\n]*)', uptime)
     if not found:
         return None
-    units = {'week': 7 * 24 * 3600, 'day': 24 * 3600, 'hour': 3600, 'minute': 60, 'second': 1}
-    seconds = sum(int(amount) * units[unit] for amount, unit in re.findall(r'(\d+)\s+(week|day|hour|minute|second)', found.group(1)))
+    # Asterisk counts a year as 365 days and prints one from then on.
+    units = {'year': 365 * 24 * 3600, 'week': 7 * 24 * 3600, 'day': 24 * 3600, 'hour': 3600, 'minute': 60, 'second': 1}
+    seconds = sum(int(amount) * units[unit] for amount, unit in re.findall(r'(\d+)\s+(year|week|day|hour|minute|second)', found.group(1)))
     return int(time.time()) - seconds
 
 
@@ -1801,11 +1892,18 @@ def websocket_ran_before(status_before):
 
 
 def note_loaded_transport(taken, ran_before, state):
-    """Keep in the state what a run that loaded the WebSocket transport has to remember; True when Asterisk is to be asked to restart."""
-    state.pop('sip_websocket_restart', None)
+    """Keep in the state what a run that loaded the WebSocket transport has to remember; True when Asterisk is to be asked to restart.
+
+    A run that loaded nothing leaves the state alone: a restart an earlier run asked Asterisk for is
+    still wanted until Asterisk has restarted, and the doctor finds it in the state.
+    """
     if not taken:
         return False
+    state.pop('sip_websocket_restart', None)
     state['sip_websocket_loaded_in'] = asterisk_start_epoch()
+    # This installation moved the WebSocket to PJSIP or loaded the transport itself: its removal gives the WebSocket
+    # back to chan_sip. A run that only wrote the block changed nothing live, and a later removal touches nothing live.
+    state['sip_websocket_taken_over'] = True
     if ran_before:
         # The moment of the request, for the doctor: it warns until Asterisk has started again after it.
         state['sip_websocket_restart'] = time.time()
@@ -1867,12 +1965,32 @@ def ensure_pjsip_websocket_standalone(state, password):
         shutil.rmtree(str(transaction.directory), ignore_errors=True)
     owned = websocket_disabled_block(sip_general_custom_text()) is None
     restart_asked = note_loaded_transport(taken, ran_before, state)
-    if owned != (state.get('sip_websocket') == 'pjsip') or taken:
+    note_created_custom_file(transaction, state)
+    # The state key follows the block, and a run that wrote the file keeps what it came to know about it.
+    if owned != (state.get('sip_websocket') == 'pjsip') or taken or transaction.entries:
         if owned: state['sip_websocket'] = 'pjsip'
         else: state.pop('sip_websocket', None)
         save_state(state)
     if restart_asked:
         print_restart_report(request_asterisk_restart())
+    else:
+        warn_restart_still_pending()
+
+
+def print_closing_lines(restart_asked):
+    """The closing lines of a run about Asterisk: the restart this run asked for, or the request of an earlier run that
+    Asterisk has not carried out yet (it had no free line), and the promise that this run restarted nothing itself."""
+    if restart_asked:
+        print_restart_report(request_asterisk_restart())
+    else:
+        warn_restart_still_pending()
+        print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
+
+
+def warn_restart_still_pending():
+    """One WARN line when a restart an earlier run asked for is still waiting: a run that loads nothing must not read as if nothing were."""
+    pending = websocket_restart_pending()
+    if pending: emit('WARN: ' + pending)
 
 
 def restore_chan_sip_websocket():
@@ -1880,8 +1998,11 @@ def restore_chan_sip_websocket():
 
     The PJSIP WebSocket transport is unloaded first; then `sip reload` makes chan_sip re-read
     websocket_enabled=yes and register the `sip` sub-protocol PJSIP just released. The reload keeps the
-    registrations of its phones. Nothing is raised: each command that failed comes back in the list.
+    registrations of its phones, and like the one of the hand-over it comes only once no call is up,
+    as far as the wait of wait_before_chan_sip_reload() goes. Nothing is raised: each command that
+    failed comes back in the list.
     """
+    wait_before_chan_sip_reload()
     problems = []
     for command in ('module unload ' + PJSIP_WEBSOCKET_MODULE + '.so', 'sip reload'):
         try:
@@ -1898,44 +2019,53 @@ def warn_websocket_hand_back(problems):
              + PJSIP_WEBSOCKET_MODULE + '.so\'" and then "asterisk -rx \'sip reload\'" ran.')
 
 
-def remove_websocket_switch(created=False):
+def remove_websocket_switch(created=False, taken_over=False):
     """Take the Desk's chan_sip block out of /etc/asterisk/sip_general_custom.conf and give chan_sip the WebSocket back.
 
-    Returns (removed, reloaded, problems). Nothing is written or run when the file has no block. Only
-    the block goes: the file is replaced atomically and keeps its mode and owner; `created` (the
-    journal says the Desk created the file) removes the file when nothing else is left in it. The
-    WebSocket goes back to chan_sip only while the PJSIP transport is running: that transport is
-    unloaded and chan_sip reloaded, as restore_chan_sip_websocket() does, and `reloaded` says whether
-    it was tried.
+    Returns (removed, reloaded, running, problems). Nothing is written or run when the file has no block. Only
+    the block goes: the file is replaced atomically and keeps its mode and owner; `created` (the journal or
+    the state says the Desk created the file) removes the file when nothing else is left in it. The WebSocket
+    goes back to chan_sip only when this installation moved it (`taken_over`: one of its runs loaded the
+    transport, or handed the WebSocket over) and the PJSIP transport is running: that transport is unloaded
+    and chan_sip reloaded, as restore_chan_sip_websocket() does, and `reloaded` says whether it was tried. A
+    host where PJSIP served the WebSocket before the Desk keeps it: the block is all that goes there, and
+    `running` says whether the transport is up.
     """
     path = sip_general_custom()
     if path.is_symlink():
         raise RuntimeError('/etc/asterisk/sip_general_custom.conf is a symlink and was not replaced')
-    if not path.is_file(): return False, False, []
+    if not path.is_file(): return False, False, False, []
     cleaned = without_websocket_disabled_block(sip_general_custom_text())
-    if cleaned is None: return False, False, []
+    if cleaned is None: return False, False, False, []
     if not cleaned and created:
         path.unlink()
     else:
         # A file that was empty before the Desk stays, empty: it is the operator's.
         info = path.stat()
         atomic(path, cleaned.encode('utf-8', 'surrogateescape'), stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid)
-    problems, reloaded = [], False
+    problems, reloaded, running = [], False, False
     if asterisk_module_status(PJSIP_WEBSOCKET_MODULE) == 'running':
-        reloaded = True
-        problems = restore_chan_sip_websocket()
-    return True, reloaded, problems
+        # The module table cannot tell who loaded the transport (Issabel loads it at every start, and PJSIP may
+        # have had the WebSocket before the Desk): only the state can, so a transport of the host's own stays.
+        running = True
+        if taken_over:
+            reloaded = True
+            problems = restore_chan_sip_websocket()
+    return True, reloaded, running, problems
 
 
-def remove_websocket_switch_reported(created=False):
+def remove_websocket_switch_reported(created=False, taken_over=False):
     """remove_websocket_switch() for uninstall(): what became of it is one line, each problem one WARN line."""
     try:
-        removed, reloaded, problems = remove_websocket_switch(created)
+        removed, reloaded, running, problems = remove_websocket_switch(created, taken_over)
     except Exception as error:
-        removed, reloaded, problems = False, False, ['the chan_sip WebSocket block in /etc/asterisk/sip_general_custom.conf was not removed (' + str(error) + ')']
+        removed, reloaded, running, problems = False, False, False, ['the chan_sip WebSocket block in /etc/asterisk/sip_general_custom.conf was not removed (' + str(error) + ')']
     if removed:
         if reloaded:
             emit('Removed the Desk\'s chan_sip block from /etc/asterisk/sip_general_custom.conf; the PJSIP WebSocket transport was unloaded and chan_sip reloaded, so chan_sip serves the SIP WebSocket again.')
+        elif running:
+            emit('Removed the Desk\'s chan_sip block from /etc/asterisk/sip_general_custom.conf; this installation never handed the SIP WebSocket to PJSIP, '
+                 'so nothing was unloaded or reloaded and PJSIP keeps serving it.')
         else:
             emit('Removed the Desk\'s chan_sip block from /etc/asterisk/sip_general_custom.conf; the PJSIP WebSocket transport was not running, so nothing was handed back to chan_sip.')
     for problem in problems:
@@ -1976,9 +2106,10 @@ def uninstall():
     entries = json.loads(Path(state['uninstall_journal']).read_text())
     # The Desk's chan_sip block is the Desk's own part of a file the operator edits freely: it goes
     # below like the sidecar block, whatever else was written into that file since. Nothing of that
-    # file is validated or restored from here; the journal only tells whether the Desk created it.
+    # file is validated or restored from here; the journal of the first install only tells whether the
+    # Desk created it, and the state key does for a later run that did (note_created_custom_file).
     block = str(sip_general_custom())
-    created = any(entry['path'] == block and not entry['before'] for entry in entries)
+    created = bool(state.get('sip_websocket_file_created')) or created_custom_file(entries)
     entries = [entry for entry in entries if entry['path'] != block]
     # Updates replace generated files. Validate against the latest successful
     # install, then restore their original pre-install versions.
@@ -1989,11 +2120,16 @@ def uninstall():
         entry['after'] = digest(path)
     recording = prepare_recording_module(Path(state['release']),run,state['recording_module']) if state.get('recording_module') else None
     run(['systemctl', 'stop', 'myteldesk'], check=False)
+    # A restart an install asked Asterisk for is not wanted any more: the Desk is going, and its block with it.
+    # It is cancelled before anything waits for a free line: a free line is what Asterisk restarts on, in the
+    # middle of the removal.
+    if state.pop('sip_websocket_restart', None):
+        run(['asterisk', '-rx', ASTERISK_CANCEL_COMMAND], check=False)
     # With the Desk stopped nothing writes its sidecar block while it is removed. A failure here
     # is reported and does not stop the removal of the Desk itself.
     remove_browser_sidecars()
-    # The Desk's chan_sip block goes the same way, and chan_sip gets the SIP WebSocket back.
-    remove_websocket_switch_reported(created)
+    # The Desk's chan_sip block goes the same way, and chan_sip gets the SIP WebSocket back where this installation moved it.
+    remove_websocket_switch_reported(created, bool(state.get('sip_websocket_taken_over')))
     if recording: recording.remove()
     restore_entries(entries)
     if recording: apply_native_when_quiet(recording.release,run)
@@ -2003,7 +2139,7 @@ def uninstall():
     run(['asterisk', '-rx', 'manager reload'])
     state['status'] = 'removed'; state.pop('sip_websocket', None)
     # sip_websocket_loaded_in stays: a later load of the transport into the same Asterisk has to know it ran before.
-    state.pop('sip_websocket_restart', None); save_state(state)
+    state.pop('sip_websocket_taken_over', None); save_state(state)
     print('Service/proxy/AMI include removed. Database, accounts, credentials, data and backups retained.')
 
 
@@ -2016,7 +2152,7 @@ def rollback():
     for item in entries:
         path = Path(item['path'])
         if path.is_symlink() or not path.is_file() or digest(path) != item['after']:
-            raise RuntimeError('Configuration edited since upgrade; automatic rollback stopped')
+            raise RuntimeError('Configuration edited since upgrade; automatic rollback stopped ({})'.format(path))
     if state['previous'].get('legacy'): return rollback_adoption(state, entries)
     recording = recording_for_restore(Path(state['release']),run,state['recording_module'],
                                        state['previous'].get('recording_module')) if state.get('recording_module') else None
@@ -2026,6 +2162,13 @@ def rollback():
     if not release_has_sidecars(state['previous'].get('version')): remove_browser_sidecars()
     if recording: recording.before_restore()
     restore_entries(entries)
+    # The restart an upgrade asked Asterisk for is not wanted any more once that upgrade moved the SIP WebSocket to
+    # PJSIP: the rollback gives it back to chan_sip below. It is cancelled before anything waits for a free line: a
+    # free line is what Asterisk restarts on, in the middle of the rollback. A restart an earlier run asked for
+    # stays: this upgrade changed nothing live, so the transport it loaded still needs it.
+    moved = websocket_taken_over(entries)
+    if moved and state.pop('sip_websocket_restart', None):
+        run(['asterisk', '-rx', ASTERISK_CANCEL_COMMAND], check=False)
     if recording:
         recording.after_restore()
         apply_native_when_quiet(recording.release,run)
@@ -2033,11 +2176,12 @@ def rollback():
     # again, so the transport goes and chan_sip registers the WebSocket as before the upgrade. An upgrade
     # that only wrote the block for the next start gets the file back and touches nothing live.
     undo_pjsip_websocket(entries)
-    # A restart this upgrade asked Asterisk for is not wanted any more: the WebSocket is chan_sip's again.
-    if state.pop('sip_websocket_restart', None):
-        run(['asterisk', '-rx', ASTERISK_CANCEL_COMMAND], check=False)
     if websocket_block_written(entries):
         state.pop('sip_websocket', None)
+    # The upgrade that moved the WebSocket gave it back above: this installation does not hold it any more.
+    if moved: state.pop('sip_websocket_taken_over', None)
+    # An upgrade that created chan_sip's custom file takes it with it (restore_entries above): so does the state.
+    if created_custom_file(entries): state.pop('sip_websocket_file_created', None)
     run(['systemctl', 'daemon-reload']); run(['httpd', '-t'])
     run(['systemctl', 'start', 'myteldesk']); wait_health()
     run(['systemctl', 'reload', 'httpd'])
