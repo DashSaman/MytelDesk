@@ -653,23 +653,38 @@ class SipWebSocketFlow(unittest.TestCase):
         self.assertIn('Loaded the PJSIP WebSocket transport', output.splitlines())
         self.assertNotIn('sip_websocket', self.state()); self.assertIn('sip_websocket_restart', self.state())
 
-    def test_a_transport_that_never_ran_in_this_asterisk_needs_no_restart(self):
-        # chan_sip owns the WebSocket and the transport is not in the module table at all: this run loads it for the
-        # first time in this Asterisk, PJSIP's first transport type is the one in use, and the promise stays as it was.
+    def test_on_a_chan_sip_host_every_load_needs_the_restart_however_the_module_table_looks(self):
+        # chan_sip owns the WebSocket and the transport is not in the module table at all, as the uninstall of an earlier
+        # build left it on the owner's test fleet. Issabel loads the module at every Asterisk start, where it declined
+        # because chan_sip had the sub-protocol, so this load is a second one: the restart is asked for all the same. The
+        # load without it left the browsers registering with no call reaching them, and nothing warned.
         self.pbx.modules = {'chan_sip.so': 'Running'}; self.pbx.owner, self.pbx.chan_sip_websocket = 'chan_sip', True
         output = self.run_install()
         self.assertEqual(self.pbx.owner, 'pjsip')
-        self.assertEqual(self.asterisk()[-4:], [SHOW, UPTIME, COUNT, UPTIME])
+        self.assertEqual(self.asterisk()[-5:], [LOAD, SHOW, COUNT, UPTIME, RESTART])
+        self.assertEqual(self.pbx.restarts, 1)
+        self.assertNotIn(PROMISE, output.splitlines()); self.assertIn(mod.RESTART_WHY, output.splitlines())
+        state = self.state()
+        self.assertIn('sip_websocket_restart', state); self.assertIn('sip_websocket_loaded_in', state)
+        self.assertEqual((mod.websocket_ran_before('not-running', True), mod.websocket_ran_before('missing', True)), (True, True))
+
+    def test_without_chan_sip_a_transport_that_never_ran_in_this_asterisk_needs_no_restart(self):
+        # chan_sip is not loaded and the transport is not in the module table: nothing loaded it at the start of this
+        # Asterisk, so this run is its first load, PJSIP's first transport type is the one in use, and the promise stays.
+        self.pbx.modules = {}; self.pbx.owner, self.pbx.chan_sip_websocket = None, False
+        output = self.run_install()
+        self.assertEqual(self.pbx.owner, 'pjsip')
+        self.assertEqual(self.asterisk()[-7:], [SHOW, SHOW_CHAN_SIP, UPTIME, LOAD, SHOW, COUNT, UPTIME])
         self.assertEqual(self.pbx.restarts, 0)
         self.assertIn(PROMISE, output.splitlines())
         # The Asterisk it was loaded into is kept: a later load into the same Asterisk knows the module ran before.
         state = self.state()
         self.assertNotIn('sip_websocket_restart', state); self.assertIn('sip_websocket_loaded_in', state)
-        self.assertEqual(mod.websocket_ran_before('not-running'), True)
-        self.assertEqual(mod.websocket_ran_before('missing'), True)
+        self.assertEqual(mod.websocket_ran_before('not-running', False), True)
+        self.assertEqual(mod.websocket_ran_before('missing', False), True)
         # Another Asterisk (it was restarted since): the module never ran in it.
         self.pbx.uptime = 'System uptime: 3 minutes, 2 seconds\n'
-        self.assertEqual(mod.websocket_ran_before('missing'), False)
+        self.assertEqual(mod.websocket_ran_before('missing', False), False)
 
     def test_an_asterisk_up_for_more_than_a_year_is_dated_in_years_too(self):
         # Asterisk counts a year as 365 days and prints one from then on. Read without the year, such an Asterisk seems
@@ -1023,6 +1038,14 @@ class SipWebSocketFlow(unittest.TestCase):
             self.assertEqual(lines[lines.index(pending) + 1], 'OK: chan_sip_jitterbuffer')
             # After the restart Asterisk is young: the check is OK again, and the same doctor run still reads the jitter buffer.
             later['seconds'] = 600; self.pbx.uptime = 'System uptime: 1 minute, 37 seconds\n'
+            self.calls.clear(); output, error = self.run_doctor()
+            lines = output.splitlines()
+            self.assertIsNone(error); self.assertIn('OK: sip_websocket_server', lines)
+            self.assertFalse([line for line in lines if line.startswith('WARN: sip_websocket_server')], lines)
+            # A quiet host: Asterisk carried the request out a second after it (the owner's test fleet: 1.2 s). An
+            # Asterisk that young is a new one, not the one the transport was loaded into: the check is OK, not a warning
+            # that would stay for as long as that Asterisk runs.
+            later['seconds'] = 1; self.pbx.uptime = 'System uptime: 1 second\n'
             self.calls.clear(); output, error = self.run_doctor()
             lines = output.splitlines()
             self.assertIsNone(error); self.assertIn('OK: sip_websocket_server', lines)

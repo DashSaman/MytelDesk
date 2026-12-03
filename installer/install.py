@@ -1807,7 +1807,7 @@ def ensure_pjsip_websocket(transaction, password):
     if asterisk_module_status(CHAN_SIP_MODULE) != 'running':
         if running:
             return False, False
-        ran_before = websocket_ran_before(status_before)
+        ran_before = websocket_ran_before(status_before, False)
         asterisk_cli('module load ' + module + '.so')
         if asterisk_module_status(module) != 'running':
             raise RuntimeError('res_pjsip_transport_websocket could not be loaded; the browser phone cannot register')
@@ -1840,7 +1840,7 @@ def ensure_pjsip_websocket(transaction, password):
     emit('chan_sip was reloaded to hand the WebSocket to PJSIP: a configuration reload, not a restart; its phones stayed registered.')
     if attempts > 1:
         emit('chan_sip released the WebSocket only after its reload had run: the transport was loaded {} times and runs now.'.format(attempts))
-    return True, websocket_ran_before(status_before)
+    return True, websocket_ran_before(status_before, True)
 
 
 # ---- Why a run that loads the WebSocket transport can need an Asterisk restart ----
@@ -1871,7 +1871,7 @@ def asterisk_start_epoch():
     return int(time.time()) - seconds
 
 
-def websocket_ran_before(status_before):
+def websocket_ran_before(status_before, chan_sip_running):
     """Whether the PJSIP WebSocket transport had run in the running Asterisk before this run loaded it.
 
     res_pjsip_transport_websocket registers its `ws` transport type every time it is loaded and never takes it
@@ -1883,8 +1883,13 @@ def websocket_ran_before(status_before):
     sub-protocol then), so it ran. 'missing' means it is not in the table: never loaded in this Asterisk, or
     unloaded since, which this Desk did when it handed the WebSocket back; the Asterisk the Desk last loaded
     the transport into is kept in the state (sip_websocket_loaded_in, its start time) for that case.
+    `chan_sip_running`: Issabel loads the module at every Asterisk start, and with chan_sip loaded it declined
+    there, because chan_sip had the sub-protocol. So with chan_sip loaded every load of this run is a second one,
+    whatever the table says. (On the owner's test fleet the uninstall of an earlier build left the transport out
+    of the table and no record in the state; the next install loaded it without asking for the restart, no call
+    reached a browser, and nothing warned.)
     """
-    if status_before != 'missing':
+    if status_before != 'missing' or chan_sip_running:
         return True
     loaded_in = (read_state() or {}).get('sip_websocket_loaded_in')
     started = asterisk_start_epoch()
@@ -1932,12 +1937,24 @@ def print_restart_report(failure):
 
 
 def websocket_restart_pending():
-    """The warning while Asterisk has not restarted since the Desk asked it to; None afterwards or when nothing was asked."""
-    requested = (read_state() or {}).get('sip_websocket_restart')
+    """The warning while Asterisk has not restarted since the Desk asked it to; None afterwards or when nothing was asked.
+
+    Whether Asterisk restarted is read from its start time against the start time of the Asterisk the transport was
+    loaded into (sip_websocket_loaded_in), not against the moment of the request: on a quiet host Asterisk carries the
+    request out a second after it (measured on the owner's test fleet: 1.2 s), and a start within a few seconds of the
+    request would else read as "not restarted" for as long as that Asterisk runs.
+    """
+    state = read_state() or {}
+    requested = state.get('sip_websocket_restart')
     if not requested:
         return None
     started = asterisk_start_epoch()
-    if started is None or started > requested + 2:
+    loaded_in = state.get('sip_websocket_loaded_in')
+    if started is None:
+        return None
+    if loaded_in is not None:
+        if started > loaded_in + 3: return None
+    elif started > requested + 2:
         return None
     return ('Asterisk has not restarted since {}, when the PJSIP WebSocket transport was loaded into it; until it has, no request '
             'reaches a browser phone. It restarts by itself as soon as no call is up, or: asterisk -rx "{}"'
