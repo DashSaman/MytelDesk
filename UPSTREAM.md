@@ -127,6 +127,10 @@ with 403. `scripts/test-web-browser.cjs` gained a mock registrar that answers a 
 the two regressions. The README became a short Persian front page with screenshots in `docs/screenshots/`
 (taken on a test system; long numbers are masked); the earlier README is kept as `docs/guide.fa.md`.
 
+**2026-12-03 (1.2.2):** `frontend/package-lock.json` takes `i18next` 26.7.2 in place of 26.0.4 and
+`frontend/package.json` asks for `^26.3.4`. Releases before 26.3.4 carry GHSA-6jcc-5g8w-32mx (moderate),
+which made the repository's `npm audit --omit=dev` step fail on every run. No application source changes.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and
