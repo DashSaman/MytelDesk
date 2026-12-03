@@ -49,7 +49,7 @@ MytelDesk is a web operator desk for an existing Issabel PBX: a browser softphon
 
 Prerequisites: an Issabel PBX with Asterisk 16, 18, 20 or 22 on Rocky Linux 8 or 9, root access and a trusted HTTPS address, which the browser needs for the microphone.
 
-Up to version 1.2.2, the install and browser calls were tested in a lab on fresh Issabel 5 with Asterisk 18 and 20. The installer accepts Asterisk 16 and 22 and covers them with its automated tests. Issabel 4 (CentOS 7) is not supported: the installer refuses it.
+Up to version 1.2.2, the install and browser calls were tested in a lab on fresh Issabel 5 with Asterisk 18 and 20. Version 1.3.0 was tested on a real server with Issabel 5 and Asterisk 18 whose extensions are on the old SIP driver: the extensions signed in with their own passwords and browser-to-browser calls connected in Opus; where the old driver held the SIP WebSocket, the hand-over needs one restart of Asterisk, which the installer requests without ending a call. The installer accepts Asterisk 16 and 22 and covers them with its automated tests. Issabel 4 (CentOS 7) is not supported: the installer refuses it.
 
 As root on the Issabel server:
 
