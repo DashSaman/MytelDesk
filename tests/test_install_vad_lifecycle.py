@@ -387,11 +387,11 @@ class VadInstallLifecycle(unittest.TestCase):
         self.assertEqual(self.checks['check_ami_pjsip_reload'].call_args[0][0]['AMI_USERNAME'],'mytellpbx_opdesk')
 
     def test_doctor_output_matches_the_readme_sample(self):
-        # The README documents a healthy run: it must stay exactly the run the doctor prints,
+        # The guide documents a healthy run: it must stay exactly the run the doctor prints,
         # check names, order and summary line. Only the example address differs.
         self.ready_for_doctor()
         with mock.patch('sys.stdout', io.StringIO()) as output:mod.doctor()
-        readme=(Path(__file__).resolve().parents[1]/'README.md').read_text(encoding='utf-8')
+        readme=(Path(__file__).resolve().parents[1]/'docs'/'guide.fa.md').read_text(encoding='utf-8')
         sample=[line for line in readme.splitlines() if line.startswith('OK: ')]
         actual=[line.replace('https://pbx.example/MytellDesk/','https://pbx.example.com/MytellDesk/') for line in output.getvalue().splitlines()]
         self.assertEqual(len(sample),16,sample)

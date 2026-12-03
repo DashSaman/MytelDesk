@@ -115,6 +115,18 @@ A live call showed the earlier order `2 <Name>` reaching the callee as `From: "2
 name as the calling number. The parser of an existing group reads the name in front of the brackets; a block of
 the earlier build reads as the number, which the next provisioning replaces with the Desk user's display name.
 
+**2026-12-03 (1.2.1):** `frontend/src/lib/webPhone.ts` asks for one registration at start-up. The transport's
+`onConnect` used to register on the first connection as well, while `connect()` registered right after `start()`;
+sip.js refuses a second REGISTER while the first has no final response, so every sign-in logged
+`Connection error: REGISTER request already in progress, waiting for final response` and passed through the
+`error` status while the first request went on to register. `onConnect` now registers only on a later connection,
+after a drop, and the one refusal it may still get is not reported. `frontend/src/components/DashboardPanel.tsx`
+asks for today's figures and the weekly trend only once the user's role is known: a page opened through the panel
+bridge renders before `/api/auth/me` answers, and for an operator it made two requests that the server refused
+with 403. `scripts/test-web-browser.cjs` gained a mock registrar that answers a REGISTER, a reconnect case and
+the two regressions. The README became a short Persian front page with screenshots in `docs/screenshots/`
+(taken on a test system; long numbers are masked); the earlier README is kept as `docs/guide.fa.md`.
+
 ## Third-party materials
 
 Dependencies keep their own licenses. `backend/package-lock.json` and

@@ -26,4 +26,4 @@ Reference material for operating OpDesk and for integrating with it.
 > admin-only routes. The files above describe the *supported integration contract*, which
 > is a deliberately smaller set.
 
-For an overview of OpDesk, see the [project README](../README.md).
+For an overview of the product, see the [project README](../README.en.md).
