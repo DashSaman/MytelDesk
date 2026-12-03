@@ -1075,7 +1075,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
                    pending_journal=str(transaction.directory / 'journal.json'), pending_current=previous_current,
                    pending_recording=recording.intent, pending_legacy=legacy)
     save_state(pending)
-    websocket_taken = False
+    websocket_taken, ran_before, restart_asked = False, False, False
     try:
         def recording_started():
             # The record must say that writes began before the first one does, or a crash right
@@ -1096,7 +1096,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
         # account stays as it is; the legacy account keeps serving the legacy unit.
         configure_ami(transaction, values, account, group, parent=Path('/etc/asterisk/manager.conf'))
         # An adopted Desk has the browser phone too: its host may keep the SIP WebSocket with chan_sip.
-        websocket_taken = ensure_pjsip_websocket(transaction, password)
+        websocket_taken, ran_before = ensure_pjsip_websocket(transaction, password)
         progress(6, 'Starting MytelDesk and checking database/AMI readiness', total=7)
         run(['systemctl', 'enable', 'myteldesk']); run(['systemctl', 'restart', 'myteldesk']); wait_health()
         verify_app(password, release, database)
@@ -1110,6 +1110,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
                      previous={'legacy': legacy, 'release': legacy['release'], 'node': legacy['node'], 'version': legacy['version']})
         # The Desk owns the WebSocket switch for as long as its block is in chan_sip's custom file, as after install().
         if websocket_disabled_block(sip_general_custom_text()) is None: state['sip_websocket'] = 'pjsip'
+        restart_asked = note_loaded_transport(websocket_taken, ran_before, state)
         state['uninstall_journal'] = state['last_journal']; save_state(state)
     except BaseException as error:
         if recording.started:
@@ -1124,7 +1125,10 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
     emit('Legacy Desk adopted. URL: ' + public_url)
     emit('Previous release kept: ' + legacy['release'] + '; myteldesk rollback returns to the previous unit. Backups: ' + str(transaction.directory))
     emit('Database account {} keeps its name, password and schema and may now write PBX settings; the previous AMI account is untouched.'.format(user))
-    print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
+    if restart_asked:
+        print_restart_report(request_asterisk_restart())
+    else:
+        print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
 
 
 # `adopt` selects `install --adopt-legacy`; the parameter cannot carry the flag's own
@@ -1256,7 +1260,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     state.update(pending_journal=str(transaction.directory / 'journal.json'), pending_current=previous_current,
                  pending_recording=recording.intent)
     save_state(state)
-    websocket_taken = False
+    websocket_taken, ran_before, restart_asked = False, False, False
     try:
         def recording_started():
             state['pending_recording'] = recording.intent
@@ -1269,7 +1273,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         # An adopted installation includes the account from manager.conf itself, as adopt_legacy() did.
         configure_ami(transaction, values, account, group, parent=Path('/etc/asterisk/manager.conf') if adopted else None)
         progress(6, 'Making PJSIP the server of the SIP WebSocket')
-        websocket_taken = ensure_pjsip_websocket(transaction, password)
+        websocket_taken, ran_before = ensure_pjsip_websocket(transaction, password)
         progress(7, 'Configuring unprivileged service and scoped Apache proxy')
         transaction.write(UNIT, service_unit(node, release))
         # An adopted host keeps serving the routes of its 1.1.0-era Apache file.
@@ -1308,6 +1312,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
             state['uninstall_journal'] = state['last_journal']
         state['owned_hashes'] = {entry['path']: entry['after'] for entry in transaction.entries}
         state.pop('pending_journal', None); state.pop('pending_current', None); state.pop('pending_recording', None)
+        restart_asked = note_loaded_transport(websocket_taken, ran_before, state)
         save_state(state)
     except BaseException:
         if not recording.started:
@@ -1333,7 +1338,10 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
     print('URL: ' + public_url)
     if admin_password:
         print('Administrator credentials: /etc/myteldesk/initial-admin.txt (root only). Read once and store securely.')
-    print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
+    if restart_asked:
+        print_restart_report(request_asterisk_restart())
+    else:
+        print('No Asterisk restart or test call was performed. Use myteldesk doctor for diagnostics.')
 
 
 def doctor():
@@ -1674,33 +1682,41 @@ def ensure_pjsip_websocket(transaction, password):
       loaded, and the block only decides the next start.
     With the block in the file chan_sip never asks for the WebSocket again at start, so the state survives
     an Asterisk restart.
+
+    Returns (the host was changed live, the transport had run in this Asterisk before). The first is True
+    when the transport was loaded, or chan_sip was reloaded to hand the WebSocket over, and False when the
+    WebSocket was PJSIP's before the run as it is after, whether or not the block was written for the next
+    start. The second is websocket_ran_before(): a run that loaded the transport asks Asterisk to restart
+    then (request_asterisk_restart()).
     """
     module = PJSIP_WEBSOCKET_MODULE
-    running = asterisk_module_status(module) == 'running'
+    status_before = asterisk_module_status(module)
+    running = status_before == 'running'
     if asterisk_module_status(CHAN_SIP_MODULE) != 'running':
         if running:
-            return False
+            return False, False
+        ran_before = websocket_ran_before(status_before)
         asterisk_cli('module load ' + module + '.so')
         if asterisk_module_status(module) != 'running':
             raise RuntimeError('res_pjsip_transport_websocket could not be loaded; the browser phone cannot register')
         emit('Loaded the PJSIP WebSocket transport')
-        return True
+        return True, ran_before
     # chan_sip is loaded. None means the block is already in the file.
     content = websocket_disabled_block(sip_general_custom_text())
     if running and content is None:
-        return False
+        return False, False
     phones = count_chan_sip_websocket_phones(password)
     if phones:
         if running:
             emit('WARN: chan_sip WebSocket phones exist ({}); websocket_enabled=no was not written, so the next Asterisk restart may give the SIP WebSocket back to chan_sip. PJSIP serves it now.'.format(phones))
         else:
             emit('WARN: chan_sip WebSocket phones exist ({}); the SIP WebSocket was left with chan_sip and the browser phone cannot register until they are moved to PJSIP'.format(phones))
-        return False
+        return False, False
     if content is not None:
         write_websocket_block(transaction, content, None if running else WEBSOCKET_TAKEOVER)
     if running:
         emit('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, so the next Asterisk restart keeps it with PJSIP. Nothing was reloaded.')
-        return False
+        return False, False
     # The order matters: chan_sip releases the `sip` sub-protocol first, then the transport takes it.
     waited, quiet = wait_for_quiet_line()
     if waited and quiet:
@@ -1715,7 +1731,100 @@ def ensure_pjsip_websocket(transaction, password):
     emit('chan_sip was reloaded to hand the WebSocket to PJSIP: a configuration reload, not a restart; its phones stayed registered.')
     if attempts > 1:
         emit('chan_sip released the WebSocket only after its reload had run: the transport was loaded {} times and runs now.'.format(attempts))
-    return True
+    return True, websocket_ran_before(status_before)
+
+
+# ---- Why a run that loads the WebSocket transport can need an Asterisk restart ----
+
+ASTERISK_RESTART_COMMAND = 'core restart when convenient'
+ASTERISK_CANCEL_COMMAND = 'core cancel shutdown'
+RESTART_WHY = ('Asterisk will restart by itself as soon as no call is up. The PJSIP WebSocket transport had run in this '
+               'Asterisk before this run loaded it, and until Asterisk has restarted no request reaches a browser phone: '
+               'a call to a browser fails, while browsers register and call out now.')
+RESTART_HOW = ('The transport registers its WebSocket type at every load and PJSIP answers the name with the first one '
+               'registered. myteldesk doctor reports the state until the restart has happened. To stop it: '
+               'asterisk -rx "core cancel shutdown".')
+NO_TEST_CALL = 'No test call was performed. Use myteldesk doctor for diagnostics.'
+
+
+def asterisk_start_epoch():
+    """When the running Asterisk was started, in seconds since the epoch, from `core show uptime`; None when it did not say."""
+    try:
+        uptime = asterisk_cli('core show uptime')
+    except RuntimeError:
+        return None
+    found = re.search(r'System uptime:\s*([^\n]*)', uptime)
+    if not found:
+        return None
+    units = {'week': 7 * 24 * 3600, 'day': 24 * 3600, 'hour': 3600, 'minute': 60, 'second': 1}
+    seconds = sum(int(amount) * units[unit] for amount, unit in re.findall(r'(\d+)\s+(week|day|hour|minute|second)', found.group(1)))
+    return int(time.time()) - seconds
+
+
+def websocket_ran_before(status_before):
+    """Whether the PJSIP WebSocket transport had run in the running Asterisk before this run loaded it.
+
+    res_pjsip_transport_websocket registers its `ws` transport type every time it is loaded and never takes it
+    back; PJSIP answers a transport name with the first type registered under it. A transport loaded a second
+    time into one Asterisk therefore cannot send to a browser: on the owner's host (2026-12-03) every NOTIFY to a
+    browser endpoint and every call to a browser failed with PJSIP_EUNSUPTRANSPORT while the browsers registered
+    and called out, until Asterisk was restarted. `status_before` is what the module table said before the load:
+    'not-running' means Asterisk had loaded the module at its start and it declined (chan_sip had the
+    sub-protocol then), so it ran. 'missing' means it is not in the table: never loaded in this Asterisk, or
+    unloaded since, which this Desk did when it handed the WebSocket back; the Asterisk the Desk last loaded
+    the transport into is kept in the state (sip_websocket_loaded_in, its start time) for that case.
+    """
+    if status_before != 'missing':
+        return True
+    loaded_in = (read_state() or {}).get('sip_websocket_loaded_in')
+    started = asterisk_start_epoch()
+    return loaded_in is not None and started is not None and abs(loaded_in - started) < 5
+
+
+def note_loaded_transport(taken, ran_before, state):
+    """Keep in the state what a run that loaded the WebSocket transport has to remember; True when Asterisk is to be asked to restart."""
+    state.pop('sip_websocket_restart', None)
+    if not taken:
+        return False
+    state['sip_websocket_loaded_in'] = asterisk_start_epoch()
+    if ran_before:
+        # The moment of the request, for the doctor: it warns until Asterisk has started again after it.
+        state['sip_websocket_restart'] = time.time()
+    return ran_before
+
+
+def request_asterisk_restart():
+    """`core restart when convenient`: None when Asterisk took it, the reason of the console when it did not.
+
+    The command ends no call: Asterisk restarts itself at a moment without channels.
+    """
+    try:
+        asterisk_cli(ASTERISK_RESTART_COMMAND)
+    except RuntimeError as error:
+        return str(error)
+
+
+def print_restart_report(failure):
+    """The closing lines of a run that asked Asterisk to restart, or could not."""
+    if failure is None:
+        print(RESTART_WHY)
+        print(RESTART_HOW)
+    else:
+        emit('WARN: Asterisk could not be asked to restart ({}). Until Asterisk has restarted no request reaches a browser phone; restart it when no call is up: asterisk -rx "{}"'.format(failure, ASTERISK_RESTART_COMMAND))
+    print(NO_TEST_CALL)
+
+
+def websocket_restart_pending():
+    """The warning while Asterisk has not restarted since the Desk asked it to; None afterwards or when nothing was asked."""
+    requested = (read_state() or {}).get('sip_websocket_restart')
+    if not requested:
+        return None
+    started = asterisk_start_epoch()
+    if started is None or started > requested + 2:
+        return None
+    return ('Asterisk has not restarted since {}, when the PJSIP WebSocket transport was loaded into it; until it has, no request '
+            'reaches a browser phone. It restarts by itself as soon as no call is up, or: asterisk -rx "{}"'
+            .format(time.strftime('%Y-%m-%d %H:%M', time.localtime(requested)), ASTERISK_RESTART_COMMAND))
 
 
 def ensure_pjsip_websocket_standalone(state, password):
@@ -1728,9 +1837,9 @@ def ensure_pjsip_websocket_standalone(state, password):
     WebSocket included, and raises: the host is not called healthy then.
     """
     transaction = Transaction()
-    taken = False
+    taken, ran_before = False, False
     try:
-        taken = ensure_pjsip_websocket(transaction, password)
+        taken, ran_before = ensure_pjsip_websocket(transaction, password)
     except BaseException:
         transaction.rollback()
         undo_pjsip_websocket(transaction.entries, taken)
@@ -1738,10 +1847,13 @@ def ensure_pjsip_websocket_standalone(state, password):
     if not transaction.entries:
         shutil.rmtree(str(transaction.directory), ignore_errors=True)
     owned = websocket_disabled_block(sip_general_custom_text()) is None
-    if owned != (state.get('sip_websocket') == 'pjsip'):
+    restart_asked = note_loaded_transport(taken, ran_before, state)
+    if owned != (state.get('sip_websocket') == 'pjsip') or taken:
         if owned: state['sip_websocket'] = 'pjsip'
         else: state.pop('sip_websocket', None)
         save_state(state)
+    if restart_asked:
+        print_restart_report(request_asterisk_restart())
 
 
 def restore_chan_sip_websocket():
@@ -1817,7 +1929,8 @@ def check_sip_websocket_server():
     # Read-only: the PJSIP WebSocket transport must be the module that serves the `sip` sub-protocol.
     # A 101 on the WebSocket path (check_sip_ws_upgrade) does not tell which module answered it.
     if asterisk_module_status(PJSIP_WEBSOCKET_MODULE) == 'running':
-        return None
+        # Running, but loaded into an Asterisk it had run in before? Then no request reaches a browser yet.
+        return websocket_restart_pending()
     if asterisk_module_status(CHAN_SIP_MODULE) == 'running':
         raise RuntimeError('chan_sip (the old SIP driver) serves the SIP WebSocket; the browser phone cannot register. Run the MytelDesk installer again: it hands the WebSocket to PJSIP')
     raise RuntimeError('res_pjsip_transport_websocket is not loaded; the browser phone cannot register over the WebSocket')
@@ -1869,7 +1982,9 @@ def uninstall():
     run(['systemctl', 'daemon-reload'])
     run(['httpd', '-t']); run(['systemctl', 'reload', 'httpd'])
     run(['asterisk', '-rx', 'manager reload'])
-    state['status'] = 'removed'; state.pop('sip_websocket', None); save_state(state)
+    state['status'] = 'removed'; state.pop('sip_websocket', None)
+    # sip_websocket_loaded_in stays: a later load of the transport into the same Asterisk has to know it ran before.
+    state.pop('sip_websocket_restart', None); save_state(state)
     print('Service/proxy/AMI include removed. Database, accounts, credentials, data and backups retained.')
 
 
@@ -1899,6 +2014,9 @@ def rollback():
     # again, so the transport goes and chan_sip registers the WebSocket as before the upgrade. An upgrade
     # that only wrote the block for the next start gets the file back and touches nothing live.
     undo_pjsip_websocket(entries)
+    # A restart this upgrade asked Asterisk for is not wanted any more: the WebSocket is chan_sip's again.
+    if state.pop('sip_websocket_restart', None):
+        run(['asterisk', '-rx', ASTERISK_CANCEL_COMMAND], check=False)
     if websocket_block_written(entries):
         state.pop('sip_websocket', None)
     run(['systemctl', 'daemon-reload']); run(['httpd', '-t'])
@@ -1925,6 +2043,9 @@ def rollback_adoption(state, entries):
     `rollback()` has validated every journal entry against its recorded hash before coming here.
     """
     # The 1.1.0-era installation had no installer-owned native module, so there is none to put back.
+    # A restart the adoption asked Asterisk for is not wanted any more: the WebSocket is chan_sip's again.
+    if state.get('sip_websocket_restart'):
+        run(['asterisk', '-rx', ASTERISK_CANCEL_COMMAND], check=False)
     recording = recording_for_restore(Path(state['release']), run, state['recording_module'], None) if state.get('recording_module') else None
     return_to_legacy(state['previous']['legacy'], entries, recording, None)
     STATE.unlink()

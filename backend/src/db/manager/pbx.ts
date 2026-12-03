@@ -536,17 +536,6 @@ export async function setExtensionUsernameInPbx(extension: string, username: str
   return upsertSipKeyword(extension, 'username', username);
 }
 
-/**
- * The codec list of an extension's endpoint (`allow`, in priority order): what a browser-only
- * endpoint gets wideband first (services/webrtc-readiness widebandFirst). Issabel reads one
- * comma-separated row; an empty value is refused, since it would leave the endpoint without a codec.
- */
-export async function setExtensionCodecsInPbx(extension: string, codecs: string): Promise<boolean> {
-  const list = String(codecs ?? '').trim();
-  if (!list) return false;
-  return upsertSipKeyword(extension, 'allow', list);
-}
-
 // How many devices may hold a registration on one extension at the same time. FreePBX and
 // Issabel provision every AOR with max_contacts=1 and remove_existing=yes, so the second
 // client to REGISTER evicts the first: a user signed in on the web softphone and the mobile

@@ -1,17 +1,11 @@
 /**
- * The codec list of an endpoint a browser registers on (1.3.0): what db-manager writes into the
- * PBX for it, and what the browser sidecar is rendered with. Pool boundary: no database, no AMI.
+ * The codec list of an endpoint the Desk makes ready for a browser (1.3.0): the rows db-manager
+ * writes for a converted endpoint, and what the browser sidecar is rendered with. An endpoint that
+ * is a WebSocket endpoint already is not touched, so it has no rows here. Pool boundary: no
+ * database, no AMI.
  */
-jest.mock('../src/db/pool', () => ({
-  ...jest.requireActual('../src/db/pool'),
-  execute: jest.fn(),
-  query: jest.fn(),
-  queryOne: jest.fn(),
-  withTransaction: jest.fn(),
-}));
 jest.mock('../src/services/sip-push', () => ({ amiAction: jest.fn() }));
 
-import * as pool from '../src/db/pool';
 import * as pbx from '../src/db/manager/pbx';
 import * as sidecar from '../src/services/webrtc-sidecar';
 import { setLogLevel } from '../src/core/logger';
@@ -21,7 +15,6 @@ const mocked = (fn: unknown) => fn as jest.Mock;
 beforeAll(() => setLogLevel('CRITICAL'));
 beforeEach(() => {
   jest.clearAllMocks();
-  mocked(pool.execute).mockResolvedValue({ affectedRows: 1 });
   // The list verified before 1.3.0: every test starts from it.
   sidecar.setSidecarCodecs(['ulaw', 'alaw', 'g722', 'opus']);
 });
@@ -41,28 +34,6 @@ describe('issabelWebrtcOnKeywords: the allow row', () => {
     const base = pbx.issabelWebrtcOnKeywords({ certificate: false, fixCodecs: false });
     const wide = pbx.issabelWebrtcOnKeywords({ certificate: false, fixCodecs: true, codecs: 'opus,ulaw' });
     expect(wide).toEqual([...base, ['allow', 'opus,ulaw']]);
-  });
-});
-
-describe('setExtensionCodecsInPbx', () => {
-  test("writes the extension's allow row as one list, in the order given", async () => {
-    expect(await pbx.setExtensionCodecsInPbx('100', 'opus,ulaw,alaw,gsm')).toBe(true);
-    expect(mocked(pool.execute)).toHaveBeenCalledWith(
-      'INSERT INTO sip (id, keyword, data, flags) VALUES (?, ?, ?, 0) ON DUPLICATE KEY UPDATE data = VALUES(data)',
-      ['100', 'allow', 'opus,ulaw,alaw,gsm'],
-      'pbx',
-    );
-  });
-
-  test('an empty list is refused: it would leave the endpoint without a codec', async () => {
-    expect(await pbx.setExtensionCodecsInPbx('100', '')).toBe(false);
-    expect(await pbx.setExtensionCodecsInPbx('100', '   ')).toBe(false);
-    expect(pool.execute).not.toHaveBeenCalled();
-  });
-
-  test('a failed write is false, and says nothing else', async () => {
-    mocked(pool.execute).mockRejectedValue(new Error('denied'));
-    expect(await pbx.setExtensionCodecsInPbx('100', 'opus')).toBe(false);
   });
 });
 

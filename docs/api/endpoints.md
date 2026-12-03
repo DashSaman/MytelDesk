@@ -768,12 +768,12 @@ user's display name — whose message then says the change is applied once the l
 
 **Codecs.** Asterisk answers a browser's offer with the first codec of the endpoint's own list,
 so the endpoint's order decides the width of the audio. Every endpoint the Desk writes for a
-browser offers the wideband codecs first — `opus`, `g722`, then `ulaw`, `alaw`, each only when
-Asterisk has it (`core show codecs audio` over AMI, read again every minute) — and a converted
-endpoint that already has codecs keeps them all with the wideband ones in front. An endpoint
-that is ready and narrowband-first is rewritten the same way on its next config request, by the
-browser's own request, as long as a browser alone registers on it; the answer stays `ready`
-whatever that apply did.
+browser — a converted one, a sidecar — offers the wideband codecs first: `opus`, `g722`, then
+`ulaw`, `alaw`, each only when Asterisk has it (`core show codecs audio` over AMI, read again
+every minute); a converted endpoint that already has codecs keeps them all with the wideband ones
+in front. An endpoint that is ready already is left exactly as it is, its codec order included:
+it is the administrator's WebSocket endpoint, and nothing is read of its rows, written or applied
+for it.
 
 **Browser sidecar.** One PJSIP endpoint cannot carry both a desk phone's plain media and a
 browser's secure media, so an extension with another device registered keeps that endpoint

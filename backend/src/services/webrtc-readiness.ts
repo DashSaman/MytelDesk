@@ -390,13 +390,14 @@ export function codecsOutdated(codecs: readonly string[], available: readonly st
 }
 
 /**
- * The names of the audio codecs in the output of `core show codecs audio`
- * (`audio    opus       48000/2   (Opus Codec)`), lowercase; empty when the text names none. Pure.
+ * The names of the audio codecs in the output of `core show codecs audio`, lowercase; empty when the text
+ * names none. Asterisk 18 prints `      4 audio alaw         alaw             (G.711 a-law)`; a newer one
+ * may add rate and channels to the name (`audio    opus       48000/2   (Opus Codec)`). Both are read. Pure.
  */
 export function parseAudioCodecs(text: string): string[] {
   const names: string[] = [];
   for (const line of String(text ?? '').split(/\r?\n/)) {
-    const found = line.match(/^\s*audio\s+([a-z0-9_]+)\s+\d+\s*\/\s*\d+/i);
+    const found = line.match(/^\s*(?:\d+\s+)?audio\s+([a-z0-9_]+)(?:\/\d+(?:\/\d+)?)?(?=\s|$)/i);
     if (found && !names.includes(found[1].toLowerCase())) names.push(found[1].toLowerCase());
   }
   return names;
@@ -623,7 +624,6 @@ const remembered = new Map<string, Remembered>();
 export function resetProvisioningState(): void {
   inflight.clear();
   remembered.clear();
-  codecUpgradeWaiting.clear();
   resetCodecCache();
   serverRead = null;
   transportsUnreadable = false;
@@ -975,7 +975,7 @@ async function sharedRepairNeeded(ext: string): Promise<boolean> {
 
 /**
  * The repair for a caller that has no browser answer to give (the shared-extension guard):
- * the decision of step 1b read again from the live state, then -- under the retry memory and
+ * the decision of step 1a read again from the live state, then -- under the retry memory and
  * the one-run rule -- the same steps, recorded with the trigger `shared-guard`. Answers
  * `repaired: true` only when the browser was given the companion endpoint in this call, and
  * `{ repaired: false }` alone when nothing was attempted. Never throws: an error of the
@@ -1102,7 +1102,7 @@ async function toggleExtensionWebrtc(ext: string, enabled: boolean, pbx: string 
 }
 
 /**
- * Step 1b of ensureExtensionWebrtc: an endpoint Asterisk loads as WebRTC. Ready was the whole
+ * Step 1a of ensureExtensionWebrtc: an endpoint Asterisk loads as WebRTC. Ready was the whole
  * answer once; it still is unless the extension is shared with a desk phone or a mobile app
  * (an endpoint that became shared after it was made WebRTC-ready):
  *   * an extension that already has a sidecar answers the sidecar, whatever is registered now:
@@ -1127,85 +1127,6 @@ async function readyEndpoint(ext: string, pbx: string | null, actor: EnsureInput
   return runAttempt(ext, 'live', actor, () => restoreSharedExtension(ext, pbx, 'live', actor, 'webrtc-config'));
 }
 
-/** How long a codec upgrade whose apply was put off or failed is left alone before it is asked for again. */
-export const CODEC_UPGRADE_RETRY_SECONDS = 300;
-/** extension -> when its codec upgrade last did not complete. */
-const codecUpgradeWaiting = new Map<string, number>();
-
-/**
- * The codec upgrade of a ready endpoint that Asterisk has not shown yet is not asked for again
- * before CODEC_UPGRADE_RETRY_SECONDS: the line was busy or the apply failed, the endpoint works
- * as it is, and the put-off apply runs on its own once no call is up.
- */
-function codecUpgradeWaits(ext: string): boolean {
-  const at = codecUpgradeWaiting.get(ext);
-  return at !== undefined && monotonic() - at < CODEC_UPGRADE_RETRY_SECONDS;
-}
-
-/**
- * A ready endpoint a browser registers on alone (tier 1) keeps the codec order Asterisk loaded:
- * Issabel's own list, narrowband first. Write the list wideband first (widebandFirst), apply, and
- * read the endpoint again. The answer stays ready whatever the apply did -- the endpoint carries
- * calls as it is, only the width of its audio is still the old one.
- */
-async function upgradeEndpointCodecs(
-  ext: string,
-  pbx: string | null,
-  codecs: readonly string[],
-  available: string[] | null,
-  actor: EnsureInput['actor'],
-): Promise<EnsureResult> {
-  const wanted = widebandFirst(codecs, available);
-  if (!(await dbm.setExtensionCodecsInPbx(ext, wanted.join(',')))) {
-    log.error('The codecs of extension %s were not updated in the PBX (wanted %s)', ext, wanted.join(','));
-    codecUpgradeWaiting.set(ext, monotonic());
-    return ready('live');
-  }
-  const applied = await reloadAsteriskSipDetail(pbx);
-  if (!applied.ok) {
-    log.warning('The codecs of extension %s were saved (%s), but the PBX did not apply them: %s', ext, wanted.join(','), applied.error);
-    codecUpgradeWaiting.set(ext, monotonic());
-    return ready('live');
-  }
-  const after = await liveEndpointDetail(ext);
-  const now = after ? readinessFromLiveDetail(after) : null;
-  if (now && isWebRTCReady(now, loadTransportProtocols()) && !codecsOutdated(now.codecs, available)) {
-    codecUpgradeWaiting.delete(ext);
-    log.info('Codecs of extension %s are now wideband first: %s', ext, now.codecs.join(','));
-  } else {
-    codecUpgradeWaiting.set(ext, monotonic());
-    log.warning('The codecs of extension %s were saved (%s), but Asterisk shows %s', ext, wanted.join(','), now ? now.codecs.join(',') : 'nothing');
-  }
-  return ready('live');
-}
-
-/**
- * Step 1a of ensureExtensionWebrtc for a ready endpoint: when the browser's wideband codecs
- * Asterisk has are not in front of its list, the list is rewritten once (upgradeEndpointCodecs).
- * Null when nothing is to do, or when it is not asked for again yet.
- *
- * An extension with a sidecar answers the sidecar, whose codecs provisionSidecarTier writes; an
- * endpoint a desk phone or a mobile app sits on is not rewritten. Both are decided here, before
- * the one-run rule: readyEndpoint applies that rule itself, and a run waiting on its own entry
- * would never answer.
- */
-async function upgradeCodecsIfOutdated(
-  ext: string,
-  pbx: string | null,
-  codecs: readonly string[],
-  actor: EnsureInput['actor'],
-): Promise<EnsureResult | null> {
-  if (shadowMode() || (await autoProvisionDisabled())) return null;
-  if (codecUpgradeWaits(ext)) return null;
-  if ((await listSidecars()).some((g) => g.extension === ext)) return null;
-  const contacts = await endpointContacts(ext);
-  // Not on a guess either: the devices on the endpoint could not be read.
-  if (contacts === null || classifyContacts(contacts) !== 'browser-only') return null;
-  const available = await asteriskAudioCodecs();
-  if (!codecsOutdated(codecs, available)) return null;
-  return runAttempt(ext, 'live', actor, () => upgradeEndpointCodecs(ext, pbx, codecs, available, actor));
-}
-
 /**
  * The readiness answer for one extension, provisioning it when that is allowed:
  *
@@ -1215,9 +1136,9 @@ async function upgradeCodecsIfOutdated(
  *  1. Live endpoint (AMI), media and transport: the browser registers over a WebSocket, and
  *     an endpoint pinned to a non-WebSocket transport cannot be sent a single request. Not
  *     ready -> step 4. Ready -> step 1a.
- *  1a. Ready: the codec order wideband first for an endpoint a browser registers on alone
- *      (upgradeCodecsIfOutdated). The answer stays ready whatever the apply did. Then step 1b.
- *  1b. Ready, unless the extension is shared: an extension that already has a sidecar answers
+ *  1a. Ready, unless the extension is shared: an endpoint that already carries a browser is
+ *      the administrator's and is left as it is, its codec order included; an extension that
+ *      already has a sidecar answers
  *      the sidecar whatever is registered now; a desk phone or mobile app registered on the
  *      endpoint gets its plain profile written back first (restoreSharedExtension) and the
  *      sidecar once Asterisk shows it plain. Shadow mode and WEBRTC_AUTO_PROVISION=false are
@@ -1264,9 +1185,9 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   if (detail) {
     liveFacts = readinessFromLiveDetail(detail);
     if (isWebRTCReady(liveFacts, protocols)) {
-      // Step 1a: the codec order, wideband first, for an endpoint a browser registers on alone.
-      const upgraded = await upgradeCodecsIfOutdated(ext, pbx, liveFacts.codecs, input.actor);
-      if (upgraded) return upgraded;
+      // Ready as it is. An endpoint that already carries a browser is the administrator's and is
+      // left alone, its codec order included (the owner's order of 2026-12-03): nothing is read of
+      // its rows, written or applied, whatever its list starts with.
       return readyEndpoint(ext, pbx, input.actor);
     }
     liveCodecs = liveFacts.codecs;
@@ -1325,7 +1246,7 @@ export async function ensureExtensionWebrtc(input: EnsureInput): Promise<EnsureR
   const hasSidecar = sidecars.some((g) => g.extension === ext);
   // A DTLS endpoint with a desk phone on it, unusable for another reason (its transport, say):
   // the sidecar tier alone would never write the main endpoint, and the desk phone would stay
-  // on media it cannot negotiate. The plain profile goes back first, as in step 1b. On the
+  // on media it cannot negotiate. The plain profile goes back first, as in step 1a. On the
   // database fallback path there are no live facts, so nothing is repaired on a guess.
   if (needsSharedRepair({ sidecar: hasSidecar, dtlsMedia: dtlsMedia(liveFacts), contacts })) {
     return runAttempt(ext, source, input.actor, () => restoreSharedExtension(ext, pbx, source, input.actor, 'webrtc-config'));
