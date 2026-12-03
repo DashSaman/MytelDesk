@@ -30,6 +30,7 @@ SHOW_CHAN_SIP = 'module show like chan_sip.so'
 LOAD = 'module load ' + PJSIP + '.so'
 UNLOAD = 'module unload ' + PJSIP + '.so'
 SIP_RELOAD = 'sip reload'
+COUNT = 'core show channels count'
 PHONES_SQL = "SELECT id, data FROM asterisk.sip WHERE keyword='transport';"
 MODULE_HEADER = 'Module                         Description                              Use Count    Status      Support Level\n'
 BEGIN = '; BEGIN MytellDesk browser phone (PJSIP serves the SIP WebSocket; do not edit inside this block)'
@@ -75,6 +76,9 @@ class FakeAsterisk:
         self.decline = False          # the transport cannot start, whatever chan_sip does
         self.reloads = []             # sip_general_custom.conf as it was at every `sip reload`
         self.settings = None          # what `sip show settings` prints; a console line that is not a jitter setting when None
+        self.reload_after = None      # a number: console commands that pass before chan_sip's monitor thread carries a `sip reload` out
+        self.pending = None           # a `sip reload` the monitor thread has not carried out yet
+        self.channel_script = []      # active channels `core show channels count` answers, in order; 0 once the list is used up
 
     def chan_sip_serves(self):
         """The owner's host: chan_sip won the WebSocket; the transport is loaded, but declined, so not running."""
@@ -109,6 +113,10 @@ class FakeAsterisk:
 
     def answer(self, command):
         """(stdout, exit code) of `asterisk -rx <command>`."""
+        # The monitor thread of chan_sip carries an asked-for reload out while other console commands come in.
+        if self.pending is not None:
+            if self.pending > 0: self.pending -= 1
+            else: self.pending = None; self.reload_chan_sip()
         if command in self.fail: return 'fixture: the command failed\n', 1
         if command.startswith('module show like '):
             pattern = command[len('module show like '):]
@@ -130,18 +138,28 @@ class FakeAsterisk:
             self.reloads.append(self.custom())
             if 'chan_sip.so' not in self.modules:
                 return "No such command 'sip reload' (type 'core show help sip reload' for other possible commands)\n", 1
-            enabled = self.websocket_enabled()
-            if enabled and not self.chan_sip_websocket:
-                # chan_sip registers the sub-protocol unless another module holds it; then the error is ignored.
-                if self.owner != 'pjsip': self.owner = 'chan_sip'
-                self.chan_sip_websocket = True
-            elif not enabled and self.chan_sip_websocket:
-                if self.owner == 'chan_sip': self.owner = None
-                self.chan_sip_websocket = False
+            if self.reload_after is None: return self.reload_chan_sip()
+            # `sip reload` only sets a flag; the monitor thread of chan_sip reloads some console commands later.
+            self.pending = self.reload_after
             return '', 0
+        if command == COUNT:
+            channels = self.channel_script.pop(0) if self.channel_script else 0
+            return '{} active channels\n{} active calls\n'.format(channels, channels), 0
         if command == 'sip show settings':
             return self.settings or 'Manager (AMI): Yes', 0
         return 'Manager (AMI): Yes', 0
+
+    def reload_chan_sip(self):
+        """What the monitor thread of chan_sip does for a reload: takes or releases the `sip` sub-protocol as its files say."""
+        enabled = self.websocket_enabled()
+        if enabled and not self.chan_sip_websocket:
+            # chan_sip registers the sub-protocol unless another module holds it; then the error is ignored.
+            if self.owner != 'pjsip': self.owner = 'chan_sip'
+            self.chan_sip_websocket = True
+        elif not enabled and self.chan_sip_websocket:
+            if self.owner == 'chan_sip': self.owner = None
+            self.chan_sip_websocket = False
+        return '', 0
 
 
 class SipWebSocketFlow(unittest.TestCase):
@@ -229,6 +247,9 @@ class SipWebSocketFlow(unittest.TestCase):
                             ('recording_for_restore', mock.Mock(return_value=self.recording)),
                             ('apply_native_recording', mock.Mock())]:
             patch = mock.patch.object(mod, name, value, create=True); patch.start(); self.addCleanup(patch.stop)
+        # The transport is loaded again with a pause between attempts: no test waits, and four attempts are enough here.
+        for patch in (mock.patch.object(mod.time, 'sleep', mock.Mock()), mock.patch.object(mod, 'WEBSOCKET_LOAD_ATTEMPTS', 4)):
+            patch.start(); self.addCleanup(patch.stop)
 
     # ---- what the tests look at ----
 
@@ -401,8 +422,8 @@ class SipWebSocketFlow(unittest.TestCase):
         # The block is appended to what the file had, with the file's own mode and owner.
         self.assertEqual(self.custom.read_bytes(), bytes_of(FOREIGN + BLOCK))
         self.assertEqual(self.block_writes(atomic)[0][0][1:], (bytes_of(FOREIGN + BLOCK), stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid))
-        # chan_sip was looked at, released the WebSocket, and the transport took it: in that order.
-        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, SIP_RELOAD, LOAD, SHOW])
+        # The channel count is read first, then chan_sip was looked at, released the WebSocket, and the transport took it.
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT, SIP_RELOAD, LOAD, SHOW])
         self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK])
         self.assertEqual((self.pbx.modules, self.pbx.owner, self.pbx.chan_sip_websocket), ({PJSIP + '.so': 'Running', 'chan_sip.so': 'Running'}, 'pjsip', False))
         # chan_sip's phones were looked for in the table and in its files, through the installer's database access.
@@ -431,7 +452,7 @@ class SipWebSocketFlow(unittest.TestCase):
         with self.written() as atomic:
             output = self.run_install()
         self.assertEqual(self.block_writes(atomic), [])
-        self.assertEqual(self.asterisk()[-4:], [SHOW_CHAN_SIP, SIP_RELOAD, LOAD, SHOW])
+        self.assertEqual(self.asterisk()[-5:], [SHOW_CHAN_SIP, COUNT, SIP_RELOAD, LOAD, SHOW])
         self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('pjsip', False))
         self.assertIn('PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no was already in /etc/asterisk/sip_general_custom.conf)', output.splitlines())
         self.assertEqual(self.state()['sip_websocket'], 'pjsip')
@@ -485,6 +506,48 @@ class SipWebSocketFlow(unittest.TestCase):
         self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('chan_sip', True))
         state = self.state()
         self.assertEqual(state['status'], 'prepared'); self.assertNotIn('sip_websocket', state)
+
+    def test_the_transport_is_loaded_again_until_chan_sip_has_carried_its_reload_out(self):
+        # The owner's host, 2026-12-03: `sip reload` returns at once, and the monitor thread of chan_sip released
+        # the sub-protocol about a second later. A transport loaded before that declines without a line in the log.
+        self.pbx.chan_sip_serves(); self.pbx.reload_after = 4
+        output = self.run_install()
+        commands = self.asterisk()
+        # Two loads declined while the reload was still pending, the third took the sub-protocol; nothing was unloaded.
+        self.assertEqual(commands[commands.index(SIP_RELOAD):], [SIP_RELOAD, LOAD, SHOW, LOAD, SHOW, LOAD, SHOW])
+        self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner, self.pbx.chan_sip_websocket), ('Running', 'pjsip', False))
+        self.assertEqual((mod.time.sleep.call_count, UNLOAD in commands), (2, False))
+        self.assertIn('chan_sip released the WebSocket only after its reload had run: the transport was loaded 3 times and runs now.', output.splitlines())
+        self.assertEqual((self.state()['sip_websocket'], self.state()['status']), ('pjsip', 'ready'))
+
+    def test_a_chan_sip_that_never_releases_stops_the_install_after_the_last_attempt(self):
+        self.pbx.chan_sip_serves(); self.pbx.reload_after = 10 ** 9; before = self.custom.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, r'PJSIP could not take over the SIP WebSocket; chan_sip still serves it \(websocket_enabled\)'):
+            self.run_install()
+        commands = self.asterisk()
+        # Four loads (the bound of this fixture), a pause after each but the last; then the rollback gives chan_sip the WebSocket back.
+        self.assertEqual(commands[:commands.index(UNLOAD)].count(LOAD), 4)
+        self.assertEqual(mod.time.sleep.call_count, 3)
+        self.assertEqual(self.custom.read_bytes(), before)
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('chan_sip', True))
+        self.assertNotIn('sip_websocket', self.state()); self.assertEqual(self.state()['status'], 'prepared')
+
+    def test_chan_sip_is_not_reloaded_under_a_live_call(self):
+        # Two calls are up, then one for a while: the reload comes after the line is free, and nothing else waits.
+        self.pbx.chan_sip_serves(); self.pbx.channel_script = [2, 1, 1, 0]
+        output = self.run_install()
+        commands = self.asterisk()
+        self.assertEqual(commands[commands.index(SHOW_CHAN_SIP):commands.index(LOAD)], [SHOW_CHAN_SIP, COUNT, COUNT, COUNT, COUNT, SIP_RELOAD])
+        self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('pjsip', False))
+        self.assertIn('chan_sip was not reloaded under a call: 15 seconds were spent waiting for a free line.', output.splitlines())
+        self.assertNotIn('WARN', output)
+
+    def test_calls_that_do_not_end_do_not_stop_the_hand_over(self):
+        self.pbx.chan_sip_serves(); self.pbx.channel_script = [1] * 50
+        with mock.patch.object(mod, 'QUIET_LINE_SECONDS', 10): output = self.run_install()
+        self.assertEqual(self.asterisk().count(COUNT), 3)
+        self.assertIn('WARN: calls were still up after 10 seconds, so chan_sip is reloaded now: a configuration reload does not end a call, but Asterisk opens its SIP socket afresh.', output.splitlines())
+        self.assertEqual((self.pbx.owner, self.state()['sip_websocket']), ('pjsip', 'pjsip'))
 
     def test_a_failure_after_the_takeover_gives_chan_sip_the_websocket_back(self):
         self.pbx.chan_sip_serves(); before = self.custom.read_bytes()
@@ -595,7 +658,7 @@ class SipWebSocketFlow(unittest.TestCase):
         output = self.run_install()
         self.assertEqual(output.splitlines(), CHECKS + [MOVED, RELOADED, HEALTHY])
         self.assertEqual(self.text(), FOREIGN + BLOCK)
-        self.assertEqual(self.asterisk(), ['manager show settings', SHOW, SHOW_CHAN_SIP, SIP_RELOAD, LOAD, SHOW])
+        self.assertEqual(self.asterisk(), ['manager show settings', SHOW, SHOW_CHAN_SIP, COUNT, SIP_RELOAD, LOAD, SHOW])
         # The running Desk is not touched: no service is stopped, restarted or enabled, and the release is the same.
         changes = ('stop', 'restart', 'start', 'disable', 'enable')
         self.assertFalse([argv for argv in self.calls if argv[0] == 'systemctl' and argv[1] in changes], self.calls)

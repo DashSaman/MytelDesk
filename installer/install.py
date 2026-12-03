@@ -66,6 +66,16 @@ CHAN_SIP_MODULE = 'chan_sip'
 WEBSOCKET_TAKEOVER = 'chan_sip gave the SIP WebSocket to PJSIP in this run'
 # The chan_sip files a peer with a WebSocket transport can be written in, besides Issabel's sip table.
 CHAN_SIP_CUSTOM_FILES = ('sip_custom.conf', 'sip_additional.conf', 'sip_custom_post.conf', 'sip_registrations_custom.conf')
+# `sip reload` only sets the flag the monitor thread of chan_sip reads, and the console command returns at
+# once; that thread releases the `sip` sub-protocol at the end of the reload. The transport is loaded again
+# until chan_sip has let go of it: at most this often, with this pause in seconds between two attempts.
+WEBSOCKET_LOAD_ATTEMPTS = 30
+WEBSOCKET_LOAD_PAUSE = 2.0
+# chan_sip is not reloaded under a live call when the line gets free in time: Asterisk opens its SIP socket
+# afresh for the reload. At most this many seconds are waited, looking at the channel count this often.
+QUIET_LINE_COMMAND = 'core show channels count'
+QUIET_LINE_SECONDS = 60
+QUIET_LINE_PAUSE = 5
 
 
 def digest(path):
@@ -1599,6 +1609,50 @@ def write_websocket_block(transaction, content, note=None):
                       oldinfo.st_uid if oldinfo else account.pw_uid, oldinfo.st_gid if oldinfo else group.gr_gid, note)
 
 
+def load_pjsip_websocket(module, attempts=None, pause=None):
+    """`module load` of the PJSIP WebSocket transport until it runs: the number of attempts it took.
+
+    `sip reload` does not reload chan_sip: it only sets the flag the monitor thread of chan_sip reads,
+    and the console command returns at once. The release of the `sip` sub-protocol is the last step of
+    the reload that thread then carries out, so a transport loaded before that step declines without
+    a line in the log (measured on the owner's host on 2026-12-03, where the first run of the installer
+    stopped here). The load is repeated, with a pause between attempts, until the transport runs;
+    Asterisk unloads a transport that declined and loads it afresh at every attempt.
+    """
+    attempts = WEBSOCKET_LOAD_ATTEMPTS if attempts is None else attempts
+    pause = WEBSOCKET_LOAD_PAUSE if pause is None else pause
+    for attempt in range(1, attempts + 1):
+        asterisk_cli('module load ' + module + '.so')
+        if asterisk_module_status(module) == 'running':
+            return attempt
+        if attempt < attempts: time.sleep(pause)
+    raise RuntimeError('PJSIP could not take over the SIP WebSocket; chan_sip still serves it (websocket_enabled)')
+
+
+def active_channel_count():
+    """The number of active channels Asterisk reports, or None when it did not say (a console that does not answer says nothing here)."""
+    try:
+        found = re.search(r'(\d+)\s+active channel', asterisk_cli(QUIET_LINE_COMMAND))
+    except RuntimeError:
+        return None
+    return int(found.group(1)) if found else None
+
+
+def wait_for_quiet_line(seconds=None, pause=None):
+    """(seconds waited, whether no call is up): waits, at most `seconds`, until Asterisk reports no active channel.
+
+    A count Asterisk does not give counts as no call: the reload that follows reports a console that
+    does not answer in its own words.
+    """
+    seconds = QUIET_LINE_SECONDS if seconds is None else seconds
+    pause = QUIET_LINE_PAUSE if pause is None else pause
+    waited, count = 0, active_channel_count()
+    while count not in (0, None) and waited < seconds:
+        time.sleep(pause); waited += pause
+        count = active_channel_count()
+    return waited, count in (0, None)
+
+
 def ensure_pjsip_websocket(transaction, password):
     """Make PJSIP the server of the `sip` WebSocket the browser phone registers over (step 6 of install()).
 
@@ -1613,7 +1667,7 @@ def ensure_pjsip_websocket(transaction, password):
       register over it would lose their transport, so such a host is left as it is, with a warning.
       Otherwise the Desk's block (websocket_enabled=no) goes into /etc/asterisk/sip_general_custom.conf
       through `transaction`, `sip reload` makes chan_sip release the WebSocket (a configuration reload:
-      its phones stay registered) and the transport is loaded.
+      its phones stay registered) and the transport is loaded, again if the reload has not run yet.
     - chan_sip is running and the transport is: PJSIP owns the WebSocket now, but whichever module is
       loaded first after the next Asterisk start owns it then. With no chan_sip phone on a WebSocket the
       block goes in the same way, so that start keeps it with PJSIP; nothing is reloaded, nothing is
@@ -1648,14 +1702,19 @@ def ensure_pjsip_websocket(transaction, password):
         emit('PJSIP already serves the SIP WebSocket; websocket_enabled=no was added to /etc/asterisk/sip_general_custom.conf, so the next Asterisk restart keeps it with PJSIP. Nothing was reloaded.')
         return False
     # The order matters: chan_sip releases the `sip` sub-protocol first, then the transport takes it.
+    waited, quiet = wait_for_quiet_line()
+    if waited and quiet:
+        emit('chan_sip was not reloaded under a call: {} seconds were spent waiting for a free line.'.format(waited))
+    elif not quiet:
+        emit('WARN: calls were still up after {} seconds, so chan_sip is reloaded now: a configuration reload does not end a call, but Asterisk opens its SIP socket afresh.'.format(waited))
     asterisk_cli('sip reload')
-    asterisk_cli('module load ' + module + '.so')
-    if asterisk_module_status(module) != 'running':
-        raise RuntimeError('PJSIP could not take over the SIP WebSocket; chan_sip still serves it (websocket_enabled)')
+    attempts = load_pjsip_websocket(module)
     emit('PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no {} /etc/asterisk/sip_general_custom.conf)'.format('added to' if content is not None else 'was already in'))
     # Said where it happened: the closing line of install() promises that Asterisk was not restarted, and
     # this reload is not a restart.
     emit('chan_sip was reloaded to hand the WebSocket to PJSIP: a configuration reload, not a restart; its phones stayed registered.')
+    if attempts > 1:
+        emit('chan_sip released the WebSocket only after its reload had run: the transport was loaded {} times and runs now.'.format(attempts))
     return True
 
 
