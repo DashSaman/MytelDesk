@@ -55,7 +55,12 @@ function HeroStat({
  */
 export function DashboardPanel({ state, connected, lastUpdate }: DashboardPanelProps) {
   const { t } = useTranslation();
-  const isAgent = getUser()?.role === 'agent';
+  // The role decides which figures the dashboard asks for. A page opened through the panel
+  // bridge learns its user from /api/auth/me after the first render: until a role is known,
+  // asking for the supervisor figures only earns a refused request.
+  const role = getUser()?.role;
+  const roleKnown = role != null;
+  const isAgent = role === 'agent';
 
   // ── Live figures derived from the WebSocket state ──
   const live = useMemo(() => {
@@ -142,6 +147,7 @@ export function DashboardPanel({ state, connected, lastUpdate }: DashboardPanelP
   const [trend, setTrend] = useState<VolumeTrendPoint[]>([]);
 
   useEffect(() => {
+    if (!roleKnown) return;
     let cancelled = false;
     const load = async () => {
       const d = todayStr();
@@ -167,11 +173,11 @@ export function DashboardPanel({ state, connected, lastUpdate }: DashboardPanelP
     load();
     const id = window.setInterval(load, 60000);
     return () => { cancelled = true; window.clearInterval(id); };
-  }, [isAgent]);
+  }, [isAgent, roleKnown]);
 
   // ── Rolling 7-day volume trend (admin/supervisor only) ──
   useEffect(() => {
-    if (isAgent) { setTrend([]); return; }
+    if (!roleKnown || isAgent) { setTrend([]); return; }
     let cancelled = false;
     const load = async () => {
       const to = todayStr();
@@ -188,7 +194,7 @@ export function DashboardPanel({ state, connected, lastUpdate }: DashboardPanelP
     load();
     const id = window.setInterval(load, 300000);
     return () => { cancelled = true; window.clearInterval(id); };
-  }, [isAgent]);
+  }, [isAgent, roleKnown]);
 
   const trendHasData = trend.some((p) => p.total_calls > 0 || p.outbound_total > 0);
   const tip = (name: string, label: string, fallback: string): Tip =>

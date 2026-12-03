@@ -23,6 +23,13 @@ function webrtcConfig(ready){return {server:origin.replace(/^http/,'ws')+sipPath
     id and is shown the real number (never the id) in `display_extension`. */
 function sidecarConfig(){return {...webrtcConfig(true),extension:'2w',extension_secret:'sidecar-secret',provisioning:'sidecar',display_extension:'2'};}
 const sipSockets=sockets=>sockets.filter(href=>new URL(href).pathname===sipPath);
+/** Answer a REGISTER on the mock end with the 200 OK a registrar sends: the same dialog headers, and the
+    Contact the request asked for, with its expiry. */
+function answerRegister(route,text){
+ const header=name=>{const m=text.match(new RegExp('^'+name+':[ \\t]*(.*)$','mi'));return m?m[1].trim():'';};
+ let to=header('To');if(!/;tag=/i.test(to))to+=';tag=mock-'+Math.random().toString(36).slice(2,8);
+ route.send(['SIP/2.0 200 OK',`Via: ${header('Via')}`,`Call-ID: ${header('Call-ID')}`,`CSeq: ${header('CSeq')}`,`From: ${header('From')}`,`To: ${to}`,`Contact: ${header('Contact')}`,'Content-Length: 0','',''].join('\r\n'));
+}
 const notReadyApi={'/api/auth/me':agentUser,'/api/webrtc/config':()=>webrtcConfig(false)};
 const state={extensions:{},active_calls:{},queues:{},queue_members:{},queue_entries:{},agent_states:{},stats:{total_extensions:0,online_extensions:0,total_queues:0,total_waiting:0,active_calls_count:0}};
 let server,previewServer,browser,origin;
@@ -40,14 +47,16 @@ function responseFor(pathname,api){
  if(apiPath==='/api/analytics/overview')return{};
  return{};
 }
-async function withPage(run,{width=390,theme='light',api,lang='en',refreshMs}={}){
+async function withPage(run,{width=390,theme='light',api,lang='en',refreshMs,sipAnswer,noStoredUser}={}){
+ // noStoredUser: a page opened before its user is known (the panel bridge), so /api/auth/me names it.
  const context=await browser.newContext({viewport:{width,height:900},serviceWorkers:'block'});
  const requests=[],errors=[],sockets=[];
  /** What the page sent on the SIP sockets: `opens` lists them in order, by their 1-based position in `sockets`;
-    `frames` holds `{socket, text}` for every message. The REGISTER a socket carries names its SIP identity. */
- const sip={opens:[],frames:[]};
- await context.addInitScript(({user,theme,lang,refreshMs})=>{
-  localStorage.setItem('opdesk_token','fixture-token');localStorage.setItem('opdesk_user',JSON.stringify(user));
+    `frames` holds `{socket, text}` for every message; `routes` holds the mock end of each SIP socket, to close it;
+    `answer`, when a case sets it, is called with every message and may answer on the mock end. */
+ const sip={opens:[],frames:[],routes:[],answer:sipAnswer||null};
+ await context.addInitScript(({user,theme,lang,refreshMs,noStoredUser})=>{
+  localStorage.setItem('opdesk_token','fixture-token');if(!noStoredUser)localStorage.setItem('opdesk_user',JSON.stringify(user));
   localStorage.setItem('opdesk:theme',theme);localStorage.setItem('opdesk-lang',lang);
   window.__workerRegistrations=[];
   // The interval of the quiet WebRTC config refresh (30 s in the product), for the case that needs several.
@@ -55,13 +64,13 @@ async function withPage(run,{width=390,theme='light',api,lang='en',refreshMs}={}
   if('serviceWorker' in navigator)Object.defineProperty(navigator.serviceWorker,'register',{value:async(url,options)=>{
    window.__workerRegistrations.push({url:String(url),scope:options?.scope||null});return{scope:new URL('./',new URL(url,location.href)).href};
   }});
- },{user,theme,lang,refreshMs});
+ },{user,theme,lang,refreshMs,noStoredUser});
  await context.routeWebSocket('**/*',socket=>{
   const u=new URL(socket.url());sockets.push(u.href);
   // The SIP socket is held open and never answered: sip.js opens it and its REGISTER simply
   // stays pending (no error, no reconnect), which is all these cases need to observe.
   if(u.pathname===sipPath&&u.origin.replace(/^ws/,'http')===origin){
-   sip.opens.push(sockets.length);socket.onMessage(message=>sip.frames.push({socket:sockets.length,text:String(message)}));
+   sip.opens.push(sockets.length);sip.routes.push(socket);socket.onMessage(message=>{const text=String(message);sip.frames.push({socket:sockets.length,text});if(sip.answer)sip.answer(socket,text);});
    return;
   }
   if(u.origin.replace(/^ws/,'http')!==origin||u.pathname!=='/MytellDesk/ws'){return socket.close();}
@@ -222,6 +231,51 @@ async function hiddenTabStops(page,kind){
   assert.equal(sipSockets(sockets).length,1,'the start-up double connect is gone');
   assert.equal(await page.locator('.softphone-webrtc-chip').count(),0);
  },{api:{...notReadyApi,'/api/webrtc/config':()=>webrtcConfig(true)}}));
+ await check('while the registrar has not answered, one REGISTER is pending and the log reports no connection error',()=>withPage(async(page,requests,sockets,sip)=>{
+  // sip.js refuses a second REGISTER before the first has its final response. At start-up two callers ask
+  // for the same registration (the transport's onConnect and the registration that follows start()).
+  await page.waitForTimeout(600);
+  assert.equal(sip.frames.filter(f=>/^REGISTER /m.test(f.text)).length,1,'one REGISTER is pending');
+  await page.locator('.softphone-fab').click();await page.waitForTimeout(200);
+  await page.locator('.softphone-log-toggle').click();
+  const entries=page.locator('.softphone-log-content > div');
+  const refused=await entries.filter({hasText:'already in progress'}).count();
+  assert.equal(refused,0,'no refused second registration; the log says: '+(await entries.allInnerTexts()).join(' | '));
+  assert.equal(await entries.filter({hasText:'Connection error'}).count(),0,'no connection error while the registration is pending');
+  assert.equal(await page.locator('.softphone-hint a').count(),0,'no certificate hint');
+ },{api:{...notReadyApi,'/api/webrtc/config':()=>webrtcConfig(true)}}));
+ await check('after the SIP connection drops, the phone opens a new one and registers again on it',()=>withPage(async(page,requests,sockets,sip)=>{
+  const registers=socket=>sip.frames.filter(f=>f.socket===socket&&/^REGISTER /m.test(f.text)).length;
+  for(let i=0;i<40&&(sip.opens.length<1||registers(sip.opens[0])<1);i++)await page.waitForTimeout(100);
+  await page.waitForTimeout(400);
+  const first=sip.opens[0];
+  sip.routes[0].close();
+  for(let i=0;i<100&&sip.opens.length<2;i++)await page.waitForTimeout(100);
+  assert.equal(sip.opens.length,2,'a new SIP connection was opened');
+  for(let i=0;i<40&&registers(sip.opens[1])<1;i++)await page.waitForTimeout(100);
+  await page.waitForTimeout(300);
+  const second=sip.opens[1];
+  await page.locator('.softphone-fab').click();await page.waitForTimeout(200);
+  await page.locator('.softphone-log-toggle').click();
+  const entries=page.locator('.softphone-log-content > div');
+  const seen=' (REGISTERs on the first connection: '+registers(first)+', on the second: '+registers(second)+'; the log says: '+(await entries.allInnerTexts()).join(' | ')+')';
+  assert.equal(registers(second),1,'the new connection registers once'+seen);
+  assert.equal(await entries.filter({hasText:'Transport connected, re-registering...'}).count(),1,'one line for the re-registration'+seen);
+  assert.equal(await entries.filter({hasText:'Re-registration failed'}).count(),0,'the re-registration is not refused'+seen);
+  assert.equal(await entries.filter({hasText:'Connection error'}).count(),0);
+  assert.ok((await entries.filter({hasText:'Registered successfully'}).count())>=1,'the registration succeeded'+seen);
+ },{api:{...notReadyApi,'/api/webrtc/config':()=>webrtcConfig(true)},
+   // The mock registrar answers each REGISTER, as a real one does, so nothing is pending when the connection drops.
+   sipAnswer:(route,text)=>{if(/^REGISTER /m.test(text))answerRegister(route,text);}}));
+ await check('a page opened before its user is known asks for no supervisor figures once it learns the user is an operator',()=>withPage(async(page,requests)=>{
+  // The dashboard is where the figures are asked for; the role is unknown until /api/auth/me answers.
+  await page.goto(origin+'/MytellDesk/dashboard',{waitUntil:'networkidle'});
+  await page.waitForTimeout(600);
+  const paths=requests.map(r=>r.path).filter(p=>p.includes('/api/'));
+  const seen='; the page asked for: '+paths.join(', ')+'; it shows: '+(await page.locator('body').innerText()).replace(/\s+/g,' ').slice(0,160);
+  assert.equal(paths.filter(p=>p.startsWith('/MytellDesk/api/analytics/')).length,0,'no analytics request was made'+seen);
+  assert.ok(paths.some(p=>p==='/MytellDesk/api/call-log'),'the operator\'s own call log is asked for'+seen);
+ },{api:{...notReadyApi,'/api/auth/me':{...agentUser,role:'agent',name:'Fixture Operator'},'/api/webrtc/config':()=>webrtcConfig(true)},noStoredUser:true}));
  await check('a sidecar identity registers once and its companion id is never shown',()=>withPage(async(page,requests,sockets)=>{
   await page.waitForTimeout(400);
   assert.equal(sipSockets(sockets).length,1);

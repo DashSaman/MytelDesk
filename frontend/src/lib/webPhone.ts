@@ -13,6 +13,7 @@ import {
   Session,
   Web,
 } from 'sip.js';
+import { RequestPendingError } from 'sip.js/lib/api/exceptions';
 import type { UserAgentOptions } from 'sip.js';
 import type { InviterOptions } from 'sip.js';
 import type { InvitationAcceptOptions } from 'sip.js';
@@ -60,6 +61,8 @@ function parseDomain(server: string): string {
 export class WebPhone {
   private userAgent: UserAgent | null = null;
   private registerer: Registerer | null = null;
+  /** True once connect() has sent the first registration; a later transport connection registers again. */
+  private started: boolean = false;
   private session: Inviter | Invitation | null = null;
   private localStream: MediaStream | null = null;
   private callStartTime: number | null = null;
@@ -340,6 +343,7 @@ export class WebPhone {
       return;
     }
     this.stopping = false;
+    this.started = false;
     this.serverUrl = server.trim();
     this.domain = parseDomain(this.serverUrl);
     this.updateStatus('connecting');
@@ -390,9 +394,15 @@ export class WebPhone {
       this.userAgent = new UserAgent(configuration);
       this.userAgent.delegate = {
         onConnect: () => {
-          // Transport (re)connected — re-register so the PBX can reach this extension.
+          // Transport (re)connected. The first connection is registered by connect() itself, so
+          // the start-up asks for one registration and not two: sip.js refuses a second REGISTER
+          // while the first has no final response (RFC 3261 §10.2). A later connection, after a
+          // drop, registers again so the PBX can reach this extension.
+          if (!this.started) return;
           this.log('Transport connected, re-registering...', 'info');
           this.registerer?.register().catch((err) => {
+            // A REGISTER still waiting for its final response is the one refusal that needs no report.
+            if (err instanceof RequestPendingError) return;
             this.log(`Re-registration failed: ${err}`, 'error');
           });
         },
@@ -491,6 +501,7 @@ export class WebPhone {
 
       await this.userAgent.start();
       await this.registerer.register();
+      this.started = true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.log(`Connection error: ${message}`, 'error');
@@ -503,6 +514,7 @@ export class WebPhone {
     // firing mid-ring) is visible in the softphone log panel instead of silent.
     this.log(`Disconnecting (${reason})`, 'warn');
     this.stopping = true;
+    this.started = false;
     if (this.onVisibilityChange) {
       document.removeEventListener('visibilitychange', this.onVisibilityChange);
       this.onVisibilityChange = null;
