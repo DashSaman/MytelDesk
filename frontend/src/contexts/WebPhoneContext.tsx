@@ -1,7 +1,7 @@
 import React, { createContext, useContext, type ReactNode } from 'react';
 import type { WebRtcConfig } from '../hooks/useWebPhone';
 import type { WebRtcNotice, WebRtcProvisioning } from '../lib/webrtcConfig';
-import type { WebPhoneStatus, IncomingCallInfo } from '../lib/webPhone';
+import type { WebPhoneStatus, IncomingCallInfo, MicrophoneProblemInfo } from '../lib/webPhone';
 import type { CallStats } from '../lib/callStats';
 
 export interface WebPhoneContextValue {
@@ -23,6 +23,8 @@ export interface WebPhoneContextValue {
   hasActiveCall: boolean;
   isCallAnswered: boolean;
   isOutgoingRinging: boolean;
+  /** Why the browser handed over no microphone for the last call attempt; null when none did. */
+  microphoneProblem: MicrophoneProblemInfo | null;
   /** Why the browser phone cannot be used right now; null when it can. */
   notice: WebRtcNotice | null;
   /** False while the server says this extension cannot carry WebRTC media. */
@@ -39,6 +41,7 @@ export interface WebPhoneContextValue {
   clearNumber: () => void;
   backspace: () => void;
   clearLogs: () => void;
+  clearMicrophoneProblem: () => void;
   refetchConfig: () => Promise<void>;
   remoteAudioRef: React.RefObject<HTMLAudioElement>;
   localStream: MediaStream | null;

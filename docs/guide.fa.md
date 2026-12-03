@@ -11,16 +11,16 @@ MytellDesk یک میز کار تحت وب برای مشاهدهٔ وضعیت د�
 در شل **root روی سرور Issabel** اجرا کنید:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash
 ```
 
 برای تعیین دامنهٔ HTTPS، به‌خصوص اگر با IP به SSH وصل شده‌اید:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash -s -- --public-url https://pbx.example.com
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash -s -- --public-url https://pbx.example.com
 ```
 
-نصاب آخرین [انتشار](https://github.com/DashSaman/MytelDesk/releases) را دریافت و SHA-256 آرشیو و فایل‌های آن را بررسی می‌کند. مراحل نصب و نتیجهٔ بررسی سرویس، دیتابیس و AMI در ترمینال نمایش داده می‌شوند. بدون `--public-url`، نشانی موجود نصب قبلی یا نشانی محلی سرور انتخاب می‌شود.
+نصاب آخرین [انتشار](https://github.com/mytel-one/MytelDesk/releases) را دریافت و SHA-256 آرشیو و فایل‌های آن را بررسی می‌کند. مراحل نصب و نتیجهٔ بررسی سرویس، دیتابیس و AMI در ترمینال نمایش داده می‌شوند. بدون `--public-url`، نشانی موجود نصب قبلی یا نشانی محلی سرور انتخاب می‌شود.
 
 پس از نصب، اطلاعات **حساب محلی مدیر MytellDesk** را با root بخوانید:
 
@@ -42,7 +42,7 @@ cat /etc/myteldesk/initial-admin.txt
 | دریافت فایل | دسترسی HTTPS به GitHub، nodejs.org، files.pythonhosted.org و مخازن رسمی BaseOS/AppStream راکی |
 | مرورگر | مرورگر به‌روز؛ HTTPS مورد اعتماد برای میکروفون و قابلیت‌های مرورگری |
 
-این جدول، نسخه‌های پذیرفته‌شده در بررسی اولیهٔ نصاب را مشخص می‌کند. دامنهٔ نصب‌های واقعی و مسیرهای آزموده‌شدهٔ هر نسخه در یادداشت همان [انتشار](https://github.com/DashSaman/MytelDesk/releases) ثبت می‌شود؛ پذیرش نسخه توسط نصاب، نتیجهٔ آزمون همهٔ قابلیت‌های تلفنی روی آن نسخه نیست.
+این جدول، نسخه‌های پذیرفته‌شده در بررسی اولیهٔ نصاب را مشخص می‌کند. دامنهٔ نصب‌های واقعی و مسیرهای آزموده‌شدهٔ هر نسخه در یادداشت همان [انتشار](https://github.com/mytel-one/MytelDesk/releases) ثبت می‌شود؛ پذیرش نسخه توسط نصاب، نتیجهٔ آزمون همهٔ قابلیت‌های تلفنی روی آن نسخه نیست.
 
 Asterisk 16 از **۹ اکتبر ۲۰۲۳** و Asterisk 18 از **۲۰ اکتبر ۲۰۲۵** به پایان پشتیبانی upstream رسیده‌اند. سازگاری MytellDesk با این نسخه‌ها به معنی دریافت به‌روزرسانی امنیتی برای خود Asterisk نیست. [چرخهٔ رسمی نسخه‌های Asterisk](https://docs.asterisk.org/About-the-Project/Asterisk-Versions/)
 
@@ -110,7 +110,7 @@ OK: service, local health, AMI, application schema, administrator, CPU voice ana
 **ارتقای نصب نسخهٔ ۱.۱.۰:** نصبی که با چیدمان نسخهٔ ۱.۱.۰ نصب شده (سرویس `mytellpbx-opdesk` و فایل `/etc/mytellpbx/opdesk.env`) و زیر مالکیت این نصاب نیست، با گزینهٔ `--adopt-legacy` در همان محل ارتقا می‌یابد:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash -s -- --adopt-legacy
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash -s -- --adopt-legacy
 ```
 
 نصاب پیش از هر تغییر، شواهد نصب قدیمی را کامل می‌خواهد: سرویس `mytellpbx-opdesk` که یکی از نسخه‌های `/opt/myteldesk/releases/` را اجرا می‌کند، فایل `/etc/mytellpbx/opdesk.env` با `DB_USER`، `DB_PASSWORD` و `DB_OpDesk`، و نبودِ `/etc/myteldesk/installation.json`. نشانی عمومی از `CORS_ALLOWED_ORIGINS` همان فایل گرفته می‌شود؛ می‌توانید آن را با `--public-url` هم مشخص کنید، اما نشانی متفاوتی پذیرفته نمی‌شود. اگر هر کدام از این شواهد نباشد، نصاب بدون هیچ تغییری متوقف می‌شود.

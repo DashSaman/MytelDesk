@@ -411,6 +411,14 @@
     "levelMic": "Microfone (sua voz)",
     "levelSpeaker": "Alto-falante (volume recebido)",
     "lastCall": "Última chamada",
+    "microphone": {
+      "busy": "O microfone está em uso por outro programa, ou o Windows não deixa o navegador usá-lo; feche o outro programa ou verifique as configurações de microfone no Windows.",
+      "denied": "Permita o microfone para este site nas configurações de sites do navegador (ao lado do endereço) e recarregue a página.",
+      "insecure": "O microfone só funciona em uma página segura; abra o Desk pelo endereço HTTPS.",
+      "missing": "Nenhum microfone foi encontrado; conecte um microfone ou um fone de ouvido.",
+      "title": "O navegador não deu ao Desk um microfone, então a chamada não foi iniciada.",
+      "unknown": "O navegador não entrega o microfone ({{detail}})."
+    },
     "webrtc": {
       "autoDisabled": "A configuração automática de chamadas pelo navegador está desligada. Peça ao administrador para ativar o WebRTC neste ramal.",
       "identityChanged": "A identidade de registro do telefone do navegador mudou; ele está registrando novamente com a nova.",

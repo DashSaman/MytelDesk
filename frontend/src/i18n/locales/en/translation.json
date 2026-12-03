@@ -425,6 +425,14 @@
     "levelMic": "Microphone (your voice)",
     "levelSpeaker": "Speaker (incoming volume)",
     "lastCall": "Last call",
+    "microphone": {
+      "busy": "The microphone is in use by another program, or Windows does not let the browser use it; close the other program or check the microphone settings in Windows.",
+      "denied": "Allow the microphone for this site in the browser's site settings (next to the address), then reload the page.",
+      "insecure": "The microphone works only on a secure page; open the desk with its HTTPS address.",
+      "missing": "No microphone was found; connect a microphone or a headset.",
+      "title": "The browser did not give the desk a microphone, so the call was not started.",
+      "unknown": "The browser does not hand over the microphone ({{detail}})."
+    },
     "webrtc": {
       "autoDisabled": "Automatic setup of browser calls is switched off. Ask the administrator to enable WebRTC for this extension.",
       "identityChanged": "The browser phone's registration identity changed; registering again with the new one.",

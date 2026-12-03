@@ -1,6 +1,6 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import { WebPhone, type WebPhoneStatus, type WebPhoneCallbacks, type IncomingCallInfo } from '../lib/webPhone';
+import { WebPhone, type WebPhoneStatus, type WebPhoneCallbacks, type IncomingCallInfo, type MicrophoneProblemInfo } from '../lib/webPhone';
 import { normalizeWebRtcConfig, registrationKey, type WebRtcConfig } from '../lib/webrtcConfig';
 import { bindPageUnload } from '../lib/pageUnload';
 import type { CallStats } from '../lib/callStats';
@@ -39,6 +39,8 @@ export function useWebPhone() {
   const [configError, setConfigError] = useState<string | null>(null);
   const [status, setStatus] = useState<WebPhoneStatus>('disconnected');
   const [callStatus, setCallStatus] = useState('');
+  // Why the browser handed over no microphone for the last call attempt; null once a new one starts.
+  const [microphoneProblem, setMicrophoneProblem] = useState<MicrophoneProblemInfo | null>(null);
   const [callDuration, setCallDuration] = useState('');
   const [logs, setLogs] = useState<Array<{ message: string; type: 'info' | 'success' | 'warn' | 'error'; time: string }>>([]);
   const [incomingCall, setIncomingCall] = useState<IncomingCallInfo | null>(null);
@@ -204,6 +206,7 @@ export function useWebPhone() {
     onUnregistered: () => setStatus('disconnected'),
     onLocalStream: setLocalStream,
     onMutedChange: setIsMuted,
+    onMicrophoneProblem: (kind, detail) => setMicrophoneProblem({ kind, detail }),
     onIncomingCall: (info) => {
       const seq = ++callSeqRef.current;
       resolvedNameRef.current = '';
@@ -303,6 +306,8 @@ export function useWebPhone() {
     if (!phone) return;
     const target = dialNumber.trim() || lastDialedNumber;
     if (!target) return;
+    // A new attempt reports its own outcome; an earlier refusal does not stand for it.
+    setMicrophoneProblem(null);
     if (target !== lastDialedNumber) {
       setLastDialedNumber(target);
       localStorage.setItem('softphone_last_number', target);
@@ -368,6 +373,8 @@ export function useWebPhone() {
   }, []);
 
   const clearLogs = useCallback(() => setLogs([]), []);
+
+  const clearMicrophoneProblem = useCallback(() => setMicrophoneProblem(null), []);
 
   const transfer = useCallback(async (destination: string) => {
     const dest = destination.trim();
@@ -463,8 +470,9 @@ export function useWebPhone() {
     !!config?.extension?.trim() &&
     !!config?.extension_secret?.trim();
   const isConnected = status === 'connected';
+  // `Error` is the microphone's verdict on a call that never started: there is no call.
   const hasActiveCall =
-    !!incomingCall || (callStatus !== '' && callStatus !== 'Call error');
+    !!incomingCall || (callStatus !== '' && callStatus !== 'Call error' && callStatus !== 'Error');
   const isCallAnswered =
     callStatus === 'In call' || callStatus.startsWith('In call with ');
 
@@ -548,6 +556,7 @@ export function useWebPhone() {
     hasActiveCall,
     isCallAnswered,
     isOutgoingRinging,
+    microphoneProblem,
     notice: config?.notice ?? null,
     webrtcReady: config?.webrtcReady ?? false,
     provisioning: config?.provisioning ?? 'unknown',
@@ -560,6 +569,7 @@ export function useWebPhone() {
     clearNumber,
     backspace,
     clearLogs,
+    clearMicrophoneProblem,
     transfer,
     refetchConfig: fetchConfig,
     remoteAudioRef,

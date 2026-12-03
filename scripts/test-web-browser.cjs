@@ -47,24 +47,26 @@ function responseFor(pathname,api){
  if(apiPath==='/api/analytics/overview')return{};
  return{};
 }
-async function withPage(run,{width=390,theme='light',api,lang='en',refreshMs,sipAnswer,noStoredUser}={}){
+async function withPage(run,{width=390,theme='light',api,lang='en',refreshMs,sipAnswer,noStoredUser,refuseMicrophone}={}){
  // noStoredUser: a page opened before its user is known (the panel bridge), so /api/auth/me names it.
+ // refuseMicrophone: getUserMedia rejects with NotAllowedError, as it does when the user (or a policy) said no.
  const context=await browser.newContext({viewport:{width,height:900},serviceWorkers:'block'});
  const requests=[],errors=[],sockets=[];
  /** What the page sent on the SIP sockets: `opens` lists them in order, by their 1-based position in `sockets`;
     `frames` holds `{socket, text}` for every message; `routes` holds the mock end of each SIP socket, to close it;
     `answer`, when a case sets it, is called with every message and may answer on the mock end. */
  const sip={opens:[],frames:[],routes:[],answer:sipAnswer||null};
- await context.addInitScript(({user,theme,lang,refreshMs,noStoredUser})=>{
+ await context.addInitScript(({user,theme,lang,refreshMs,noStoredUser,refuseMicrophone})=>{
   localStorage.setItem('opdesk_token','fixture-token');if(!noStoredUser)localStorage.setItem('opdesk_user',JSON.stringify(user));
   localStorage.setItem('opdesk:theme',theme);localStorage.setItem('opdesk-lang',lang);
   window.__workerRegistrations=[];
   // The interval of the quiet WebRTC config refresh (30 s in the product), for the case that needs several.
   if(refreshMs)window.__MYTELDESK_WEBRTC_REFRESH_MS__=refreshMs;
+  if(refuseMicrophone)Object.defineProperty(navigator.mediaDevices,'getUserMedia',{value:()=>Promise.reject(new DOMException('Permission denied','NotAllowedError'))});
   if('serviceWorker' in navigator)Object.defineProperty(navigator.serviceWorker,'register',{value:async(url,options)=>{
    window.__workerRegistrations.push({url:String(url),scope:options?.scope||null});return{scope:new URL('./',new URL(url,location.href)).href};
   }});
- },{user,theme,lang,refreshMs,noStoredUser});
+ },{user,theme,lang,refreshMs,noStoredUser,refuseMicrophone});
  await context.routeWebSocket('**/*',socket=>{
   const u=new URL(socket.url());sockets.push(u.href);
   // The SIP socket is held open and never answered: sip.js opens it and its REGISTER simply
@@ -326,6 +328,34 @@ async function hiddenTabStops(page,kind){
    assert.equal(await entries.filter({hasText:'WebRTC config refresh failed'}).count(),1,'one warn line for the failed refresh');
    assert.equal(await entries.filter({hasText:'identity-changed'}).count(),0,'nothing moved');
   },{api:{...notReadyApi,'/api/auth/me':{...agentUser,extension:'2'},'/api/webrtc/config':config},refreshMs:700});
+ });
+ // ── A refused microphone: no call starts, and the dialer says why ─────────────
+ await check('a refused microphone keeps the call button a call button and names the reason',async()=>{
+  for(const lang of ['en','fa'])await withPage(async(page,requests,sockets,sip)=>{
+   // A call can only be asked for from a registered phone.
+   await page.locator('.softphone-fab.softphone-fab--registered').waitFor();
+   const fab=page.locator('.softphone-fab'),call=page.locator('.softphone-call-btn');
+   await fab.click();await page.waitForTimeout(200);
+   const callName=await call.getAttribute('aria-label');
+   await page.locator('.softphone-search-input').fill('201');
+   await call.click();
+   const alert=page.locator('.softphone-popover .softphone-alert[role="alert"]');await alert.waitFor();
+   assert.equal(await alert.isVisible(),true,'the warning is shown');
+   const text=await alert.innerText();
+   if(lang==='en'){assert.match(text,/did not give the desk a microphone, so the call was not started/);assert.match(text,/Allow the microphone for this site/);}
+   else{assert.equal(await page.evaluate(()=>document.documentElement.dir),'rtl');assert.match(text,/مرورگر میکروفون را به میز کار نداد/);}
+   assert.equal(await call.getAttribute('aria-label'),callName,'the button still offers a call, not its end');
+   assert.equal(await fab.evaluate(e=>e.classList.contains('softphone-fab--in-call')),false,'the floating button is not in a call');
+   assert.equal(await page.locator('.softphone-popover .agent-header-on_call').count(),0,'the header does not report a call');
+   assert.equal(await page.locator('.softphone-incall').count(),0,'no in-call view is shown');
+   assert.deepEqual(sip.frames.filter(f=>/^INVITE /m.test(f.text)),[],'no INVITE leaves the browser');
+   await page.locator('.softphone-log-toggle').click();
+   const entries=page.locator('.softphone-log-content > div');
+   assert.equal(await entries.filter({hasText:'Microphone access denied (NotAllowedError)'}).count(),1,'the log names the error; it says: '+(await entries.allInnerTexts()).join(' | '));
+   await page.screenshot({path:path.join(out,'microphone-refused-'+lang+'.png')});
+  },{api:{...notReadyApi,'/api/webrtc/config':()=>webrtcConfig(true)},lang,refuseMicrophone:true,
+   // The mock registrar answers, so the phone is registered and its call button can be pressed.
+   sipAnswer:(route,text)=>{if(/^REGISTER /m.test(text))answerRegister(route,text);}});
  });
  if(result.blockedExternal.length)throw new Error('Fixture attempted an external request');
  console.log(JSON.stringify({pass:result.cases.filter(x=>x.pass).length,total:result.cases.length,output:out}));

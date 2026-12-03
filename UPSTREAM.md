@@ -129,7 +129,16 @@ the two regressions. The README became a short Persian front page with screensho
 
 **2026-12-03 (1.2.2):** `frontend/package-lock.json` takes `i18next` 26.7.2 in place of 26.0.4 and
 `frontend/package.json` asks for `^26.3.4`. Releases before 26.3.4 carry GHSA-6jcc-5g8w-32mx (moderate),
-which made the repository's `npm audit --omit=dev` step fail on every run. No application source changes.
+which made the repository's `npm audit --omit=dev` step fail on every run.
+
+`frontend/src/lib/webPhone.ts` reports why the microphone could not be obtained (permission refused, no
+device, busy device, or a page without `getUserMedia`), the log line carries the error's name, and
+`frontend/src/hooks/useWebPhone.ts` no longer counts that `Error` status as an active call: the header used
+to say "in call", the floating button took the call state and the call button became "end call" while no call
+existed and nothing had been sent to the PBX (seen on a real host: the user waited and nothing rang).
+`frontend/src/components/Softphone.tsx` shows the reason and its remedy under the keypad, with the strings in
+the six locales. The repository's public home is `mytel-one/MytelDesk`: `install.sh` and the README and guide
+commands point there.
 
 ## Third-party materials
 

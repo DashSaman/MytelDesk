@@ -6,7 +6,7 @@
 
 **The Persian, right-to-left operator desk and browser phone for Issabel**
 
-[![Release](https://img.shields.io/github/v/release/DashSaman/MytelDesk?style=flat-square&color=2ea44f)](https://github.com/DashSaman/MytelDesk/releases/latest)
+[![Release](https://img.shields.io/github/v/release/mytel-one/MytelDesk?style=flat-square&color=2ea44f)](https://github.com/mytel-one/MytelDesk/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Asterisk](https://img.shields.io/badge/Asterisk-16%20%7C%2018%20%7C%2020%20%7C%2022-orange?style=flat-square)](https://docs.asterisk.org/About-the-Project/Asterisk-Versions/)
 [![Rocky Linux](https://img.shields.io/badge/Rocky%20Linux-8%20%7C%209-lightgrey?style=flat-square)](https://rockylinux.org/)
@@ -27,6 +27,7 @@ MytelDesk is a web operator desk for an existing Issabel PBX: a browser softphon
 - 🌙 **Light and dark themes** and six languages: Persian, English, Arabic, Spanish, Portuguese and Ukrainian.
 - 🔔 **Call notifications** with Web Push and mobile push, also while the tab is in the background.
 - 🗣 **Speech analysis:** speech and silence detection on the server's own CPU, with no external service.
+- 👥 **Sign-in with the Issabel account:** panel users sign in with their own account; the extensions and their live status are read from Issabel directly.
 - 🔐 **Three roles:** administrator, supervisor and operator, each with its own access.
 - 🛠 **Simple installation and maintenance:** one-command install, update, rollback, health check and removal.
 
@@ -38,6 +39,8 @@ MytelDesk is a web operator desk for an existing Issabel PBX: a browser softphon
 
 <img src="docs/screenshots/extensions.webp" alt="Extensions" width="49%"> <img src="docs/screenshots/dark-mode.webp" alt="Dark theme" width="49%">
 
+<img src="docs/screenshots/settings.webp" alt="Settings" width="49%"> <img src="docs/screenshots/login.webp" alt="Sign-in page" width="49%">
+
 ## Install
 
 Prerequisites: an Issabel PBX with Asterisk 16, 18, 20 or 22 on Rocky Linux 8 or 9, root access and a trusted HTTPS address, which the browser needs for the microphone.
@@ -45,10 +48,10 @@ Prerequisites: an Issabel PBX with Asterisk 16, 18, 20 or 22 on Rocky Linux 8 or
 As root on the Issabel server:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash
 ```
 
-The installer downloads the [latest release](https://github.com/DashSaman/MytelDesk/releases/latest), verifies its files and has the desk ready at `https://pbx.example.com/MytellDesk/` within a few minutes. Read the first administrator's password, then choose **Desk account** on the sign-in page:
+The installer downloads the [latest release](https://github.com/mytel-one/MytelDesk/releases/latest), verifies its files and has the desk ready at `https://pbx.example.com/MytellDesk/` within a few minutes. Read the first administrator's password, then choose **Desk account** on the sign-in page:
 
 ```bash
 cat /etc/myteldesk/initial-admin.txt
@@ -57,7 +60,7 @@ cat /etc/myteldesk/initial-admin.txt
 To set the HTTPS domain, for example when you connect by IP address:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash -s -- --public-url https://pbx.example.com
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash -s -- --public-url https://pbx.example.com
 ```
 
 ## Update
@@ -65,7 +68,7 @@ curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh
 Run the install command again. Data, users and passwords are kept, and the Desk's settings and database are backed up before the upgrade:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash
 ```
 
 ## Remove

@@ -32,6 +32,15 @@ export interface IncomingCallInfo {
   reject: () => void;
 }
 
+/** Why the browser handed over no microphone for a call. */
+export type MicrophoneProblem = 'denied' | 'missing' | 'busy' | 'insecure' | 'unknown';
+
+/** A refused microphone: which problem, and the DOMException name (the error text when the name is not a known one). */
+export interface MicrophoneProblemInfo {
+  kind: MicrophoneProblem;
+  detail: string;
+}
+
 export interface WebPhoneCallbacks {
   onStatus?: (status: WebPhoneStatus) => void;
   onLog?: (message: string, type: 'info' | 'success' | 'warn' | 'error') => void;
@@ -46,6 +55,8 @@ export interface WebPhoneCallbacks {
   onLocalStream?: (stream: MediaStream | null) => void;
   /** Called when mute state changes (true = muted). */
   onMutedChange?: (muted: boolean) => void;
+  /** Called when a call could not start because the browser handed over no microphone: why, and the error's name. */
+  onMicrophoneProblem?: (problem: MicrophoneProblem, detail: string) => void;
 }
 
 /** Max ms to wait for ICE gathering before sending INVITE (reduces call setup delay). */
@@ -56,6 +67,29 @@ function parseDomain(server: string): string {
   if (domain.includes('/')) domain = domain.split('/')[0];
   if (domain.includes(':')) domain = domain.split(':')[0];
   return domain;
+}
+
+/** The DOMException names getUserMedia throws, by what each means for the user. */
+const MICROPHONE_PROBLEM_NAMES: Readonly<Record<string, MicrophoneProblem>> = {
+  NotAllowedError: 'denied',
+  PermissionDeniedError: 'denied',
+  SecurityError: 'denied',
+  NotFoundError: 'missing',
+  DevicesNotFoundError: 'missing',
+  OverconstrainedError: 'missing',
+  NotReadableError: 'busy',
+  TrackStartError: 'busy',
+  AbortError: 'busy',
+};
+
+/** What a refused getUserMedia means for the user: the kind by the DOMException name, `unknown`
+ *  for any other. `detail` is that name, or the error text when the name says nothing. */
+function microphoneProblemInfo(e: unknown): MicrophoneProblemInfo {
+  const name = e instanceof Error ? e.name : '';
+  if (Object.prototype.hasOwnProperty.call(MICROPHONE_PROBLEM_NAMES, name)) {
+    return { kind: MICROPHONE_PROBLEM_NAMES[name], detail: name };
+  }
+  return { kind: 'unknown', detail: e instanceof Error ? e.message : String(e) };
 }
 
 export class WebPhone {
@@ -564,6 +598,7 @@ export class WebPhone {
     }
     if (!navigator.mediaDevices?.getUserMedia) {
       this.log('Microphone requires HTTPS or localhost', 'error');
+      this.callbacks.onMicrophoneProblem?.('insecure', 'getUserMedia unavailable');
       this.setCallStatus('Error');
       return;
     }
@@ -573,7 +608,9 @@ export class WebPhone {
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
     } catch (e) {
-      this.log('Microphone access denied', 'error');
+      const { kind, detail } = microphoneProblemInfo(e);
+      this.log(`Microphone access denied (${detail})`, 'error');
+      this.callbacks.onMicrophoneProblem?.(kind, detail);
       this.setCallStatus('Error');
       return;
     }

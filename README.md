@@ -6,7 +6,7 @@
 
 **میز کار اپراتور و تلفن مرورگری برای ایزابل**
 
-[![Release](https://img.shields.io/github/v/release/DashSaman/MytelDesk?style=flat-square&color=2ea44f)](https://github.com/DashSaman/MytelDesk/releases/latest)
+[![Release](https://img.shields.io/github/v/release/mytel-one/MytelDesk?style=flat-square&color=2ea44f)](https://github.com/mytel-one/MytelDesk/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Asterisk](https://img.shields.io/badge/Asterisk-16%20%7C%2018%20%7C%2020%20%7C%2022-orange?style=flat-square)](https://docs.asterisk.org/About-the-Project/Asterisk-Versions/)
 [![Rocky Linux](https://img.shields.io/badge/Rocky%20Linux-8%20%7C%209-lightgrey?style=flat-square)](https://rockylinux.org/)
@@ -29,6 +29,7 @@
 - 🌙 **تم روشن و تیره** و شش زبان: فارسی، انگلیسی، عربی، اسپانیایی، پرتغالی و اوکراینی.
 - 🔔 **اعلان تماس** با Web Push و اعلان موبایل، حتی وقتی برگه در پس‌زمینه است.
 - 🗣 **تحلیل گفتار:** تشخیص گفتار و سکوت روی پردازندهٔ خودِ سرور، بدون سرویس بیرونی.
+- 👥 **ورود با حساب Issabel:** کاربران پنل با همان حساب وارد می‌شوند؛ داخلی‌ها و وضعیت زندهٔ آن‌ها مستقیم از ایزابل خوانده می‌شود.
 - 🔐 **سه نقش** مدیر، سرپرست و اپراتور، هرکدام با دسترسی خودش.
 - 🛠 **نصب و نگهداری ساده:** نصب با یک فرمان، به‌روزرسانی، بازگشت به نسخهٔ قبلی، بررسی سلامت و حذف.
 
@@ -40,6 +41,8 @@
 
 <img src="docs/screenshots/extensions.webp" alt="داخلی‌ها" width="49%"> <img src="docs/screenshots/dark-mode.webp" alt="حالت تیره" width="49%">
 
+<img src="docs/screenshots/settings.webp" alt="تنظیمات" width="49%"> <img src="docs/screenshots/login.webp" alt="صفحهٔ ورود" width="49%">
+
 ## نصب
 
 پیش‌نیازها: مرکز تلفن Issabel با Asterisk ۱۶، ۱۸، ۲۰ یا ۲۲ روی Rocky Linux نسخهٔ ۸ یا ۹، دسترسی root و یک نشانی HTTPS معتبر؛ میکروفون مرورگر بدون آن کار نمی‌کند.
@@ -49,12 +52,12 @@
 <div dir="ltr">
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash
 ```
 
 </div>
 
-نصاب آخرین [انتشار](https://github.com/DashSaman/MytelDesk/releases/latest) را می‌گیرد، درستی فایل‌ها را بررسی می‌کند و پس از چند دقیقه میز کار را روی `https://pbx.example.com/MytellDesk/` آماده می‌کند. رمز نخستین مدیر را بخوانید و در صفحهٔ ورود **حساب میز کار** را انتخاب کنید:
+نصاب آخرین [انتشار](https://github.com/mytel-one/MytelDesk/releases/latest) را می‌گیرد، درستی فایل‌ها را بررسی می‌کند و پس از چند دقیقه میز کار را روی `https://pbx.example.com/MytellDesk/` آماده می‌کند. رمز نخستین مدیر را بخوانید و در صفحهٔ ورود **حساب میز کار** را انتخاب کنید:
 
 <div dir="ltr">
 
@@ -69,7 +72,7 @@ cat /etc/myteldesk/initial-admin.txt
 <div dir="ltr">
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash -s -- --public-url https://pbx.example.com
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash -s -- --public-url https://pbx.example.com
 ```
 
 </div>
@@ -81,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh
 <div dir="ltr">
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DashSaman/MytelDesk/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mytel-one/MytelDesk/main/install.sh | bash
 ```
 
 </div>

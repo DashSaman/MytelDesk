@@ -25,6 +25,7 @@ import type { LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { useWebPhoneContext } from '../contexts/WebPhoneContext';
 import { noticeTextKey } from '../lib/webrtcConfig';
+import type { MicrophoneProblem } from '../lib/webPhone';
 import { useAudioLevels } from '../hooks/useAudioLevels';
 import { AgentStatusHeader } from './AgentStatusHeader';
 import { Alert } from './ui';
@@ -49,6 +50,30 @@ const LOG_TONE: Record<string, string> = {
   error: 'u-fg-danger',
   success: 'u-fg-success',
   warn: 'u-fg-warning',
+};
+
+// The reason sentence for a refused microphone, by the problem the phone reported (lib/webPhone.ts).
+const MICROPHONE_REASON: Record<MicrophoneProblem, { key: string; text: string }> = {
+  denied: {
+    key: 'softphone.microphone.denied',
+    text: "Allow the microphone for this site in the browser's site settings (next to the address), then reload the page.",
+  },
+  missing: {
+    key: 'softphone.microphone.missing',
+    text: 'No microphone was found; connect a microphone or a headset.',
+  },
+  busy: {
+    key: 'softphone.microphone.busy',
+    text: 'The microphone is in use by another program, or Windows does not let the browser use it; close the other program or check the microphone settings in Windows.',
+  },
+  insecure: {
+    key: 'softphone.microphone.insecure',
+    text: 'The microphone works only on a secure page; open the desk with its HTTPS address.',
+  },
+  unknown: {
+    key: 'softphone.microphone.unknown',
+    text: 'The browser does not hand over the microphone ({{detail}}).',
+  },
 };
 
 const DIAL_PAD = [
@@ -79,6 +104,7 @@ export function Softphone() {
     hasActiveCall,
     isCallAnswered,
     isOutgoingRinging,
+    microphoneProblem,
     notice,
     webrtcReady,
     makeCall,
@@ -87,6 +113,7 @@ export function Softphone() {
     sendDtmf,
     backspace,
     clearLogs,
+    clearMicrophoneProblem,
     refetchConfig,
     connect,
     disconnect,
@@ -155,6 +182,8 @@ export function Softphone() {
   const dialDisabled = !isConnected || !webrtcReady;
   // A documented notice code has a localized reason; null for any other code.
   const noticeKey = notice ? noticeTextKey(notice.code) : null;
+  // A refused microphone: the reason sentence for its kind; null when the last call attempt had none.
+  const micReason = microphoneProblem ? MICROPHONE_REASON[microphoneProblem.kind] : null;
 
   // Force a fresh registration: drop the current (possibly stuck) WebPhone first so
   // connect()'s "already connecting" guard doesn't swallow the attempt.
@@ -500,6 +529,13 @@ export function Softphone() {
       {/* Config / Connect strip */}
       {configError && (
         <Alert className="softphone-alert">{configError}</Alert>
+      )}
+      {/* The last call could not start: the browser handed over no microphone. */}
+      {microphoneProblem && micReason && (
+        <Alert className="softphone-alert" onDismiss={clearMicrophoneProblem}>
+          <strong>{t('softphone.microphone.title', 'The browser did not give the desk a microphone, so the call was not started.')}</strong>
+          <div>{t(micReason.key, micReason.text, { detail: microphoneProblem.detail })}</div>
+        </Alert>
       )}
       {/* Why the browser phone cannot be used (WEBRTC-07): the full reason, with retry. */}
       {notice && (

@@ -19,7 +19,7 @@ done
 umask 077
 work=$(mktemp -d /tmp/myteldesk-install.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-base=https://github.com/DashSaman/MytelDesk/releases
+base=https://github.com/mytel-one/MytelDesk/releases
 version=${MYTELDESK_VERSION:-}
 if [[ -z "$version" ]]; then
   curl --fail --silent --show-error --location --retry 3 --connect-timeout 20 --max-time 120 "$base/latest/download/VERSION" -o "$work/VERSION"
