@@ -330,7 +330,7 @@ def recover_pending(state):
     undo_pjsip_websocket(entries)
     if recording:
         recording.after_restore()
-        apply_native_recording(recording.release, run)
+        apply_native_when_quiet(recording.release, run)
     restore_current(state.get('pending_current'))
     if legacy:
         restore_legacy(legacy)
@@ -1021,7 +1021,7 @@ def return_to_legacy(legacy, entries, recording, previous_current, websocket_tak
     # The SIP WebSocket is what it was before the adoption, the file first.
     undo_pjsip_websocket(entries, websocket_taken)
     recording.after_restore()
-    apply_native_recording(recording.release, run)
+    apply_native_when_quiet(recording.release, run)
     restore_current(previous_current)
     restore_legacy(legacy)
 
@@ -1100,7 +1100,7 @@ def adopt_legacy(bundle, manifest, platform, fetch, offline, public_url=None):
         progress(6, 'Starting MytelDesk and checking database/AMI readiness', total=7)
         run(['systemctl', 'enable', 'myteldesk']); run(['systemctl', 'restart', 'myteldesk']); wait_health()
         verify_app(password, release, database)
-        doctor_vad(release, values, run, service_user='asterisk'); apply_native_recording(release, run); recording.doctor()
+        doctor_vad(release, values, run, service_user='asterisk'); apply_native_when_quiet(release, run); recording.doctor()
         progress(7, 'Activating Apache configuration', total=7)
         run(['systemctl', 'reload', 'httpd']); wait_proxy_after_reload(public_url); activate_current(release)
         state = dict(owner='MytelDesk', schema=1, status='ready', version=manifest['version'], tree=manifest['source_tree'], release=str(release), node=str(node),
@@ -1293,7 +1293,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         else: wait_health(timeout=900)
         verify_app(password, release, values.get('DB_OpDesk', 'myteldesk'))
         doctor_vad(release, values, run, service_user='asterisk')
-        apply_native_recording(release, run)
+        apply_native_when_quiet(release, run)
         recording.doctor()
         progress(9, 'Activating Apache configuration')
         run(['systemctl', 'reload', 'httpd'])
@@ -1325,7 +1325,7 @@ def install(bundle, public_url=None, offline_media=None, offline_manifest_sha256
         # The SIP WebSocket is what it was before the run, the file first: chan_sip gets it back when this
         # run moved it to PJSIP, or the transport goes when this run only loaded it.
         undo_pjsip_websocket(transaction.entries, websocket_taken)
-        apply_native_recording(release, run)
+        apply_native_when_quiet(release, run)
         restore_current(previous_current)
         save_state(previous)
         run(['systemctl', 'daemon-reload'], check=False)
@@ -1661,6 +1661,25 @@ def wait_for_quiet_line(seconds=None, pause=None):
     return waited, count in (0, None)
 
 
+def apply_native_when_quiet(release, run):
+    """The installer's Issabel apply (recording.apply_native) once no call is up.
+
+    The recording module is a native Issabel module, so the end of every installer run is Issabel's own
+    apply: it regenerates the configuration and reloads every module, chan_sip with its SIP socket among
+    them, exactly what the Desk's backend no longer does under a call. The same bound as the hand-over
+    in ensure_pjsip_websocket(): up to QUIET_LINE_SECONDS of waiting, then the apply with a WARN line,
+    because the recording hooks are verified right after it (ModulePlan.doctor) and the run cannot end
+    with the configuration unapplied.
+    """
+    waited, quiet = wait_for_quiet_line()
+    if waited and quiet:
+        emit('The PBX configuration was not applied under a call: {} seconds were spent waiting for a free line.'.format(waited))
+    elif not quiet:
+        emit('WARN: calls were still up after {} seconds, so the PBX configuration is applied now: Issabel\'s apply reloads every '
+             'module, a configuration reload that ends no call, but chan_sip opens its SIP socket afresh.'.format(waited))
+    apply_native_recording(release, run)
+
+
 def ensure_pjsip_websocket(transaction, password):
     """Make PJSIP the server of the `sip` WebSocket the browser phone registers over (step 6 of install()).
 
@@ -1977,7 +1996,7 @@ def uninstall():
     remove_websocket_switch_reported(created)
     if recording: recording.remove()
     restore_entries(entries)
-    if recording: apply_native_recording(recording.release,run)
+    if recording: apply_native_when_quiet(recording.release,run)
     run(['systemctl', 'disable', 'myteldesk'], check=False)
     run(['systemctl', 'daemon-reload'])
     run(['httpd', '-t']); run(['systemctl', 'reload', 'httpd'])
@@ -2009,7 +2028,7 @@ def rollback():
     restore_entries(entries)
     if recording:
         recording.after_restore()
-        apply_native_recording(recording.release,run)
+        apply_native_when_quiet(recording.release,run)
     # An upgrade that moved the SIP WebSocket to PJSIP is undone as a whole: its block is out of the file
     # again, so the transport goes and chan_sip registers the WebSocket as before the upgrade. An upgrade
     # that only wrote the block for the next start gets the file back and touches nothing live.

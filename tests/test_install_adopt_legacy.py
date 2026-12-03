@@ -1052,8 +1052,8 @@ class AdoptLegacyTests(unittest.TestCase):
         self.adopt()
         self.calls.clear()
         output = self.uninstall()
-        # Only the manager reload that ends every uninstall.
-        self.assertEqual([argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']], ['manager reload'])
+        # The look at the line before Issabel's apply, and the manager reload that ends every uninstall.
+        self.assertEqual([argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']], ['core show channels count', 'manager reload'])
         self.assertNotIn('WARN: ', output); self.assertNotIn('sidecar', output)
         self.assert_desk_uninstalled()
 
@@ -1087,7 +1087,8 @@ class AdoptLegacyTests(unittest.TestCase):
         self.calls.clear()
         output = self.rollback()
         self.assertEqual(conf.read_bytes(), FOREIGN_HEAD + b'\n' + sidecar_block('1') + FOREIGN_TAIL)
-        self.assertEqual([argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']], [])
+        # No sidecar command; the one console command is the look at the line before Issabel's apply.
+        self.assertEqual([argv[2] for argv in self.calls if argv[:2] == ['asterisk', '-rx']], ['core show channels count'])
         self.assertNotIn('sidecar', output)
         self.assertEqual(self.state()['version'], '1.2.0')
 

@@ -456,7 +456,7 @@ class VadInstallLifecycle(unittest.TestCase):
         at=lambda argv:next(i for i,a in enumerate(self.calls) if a==argv)
         self.assertLess(at(['systemctl','stop','myteldesk']),at(['asterisk','-rx','pjsip reload']))
         self.assertLess(at(['asterisk','-rx','pjsip reload']),at(['systemctl','start','myteldesk']))
-        self.assertEqual([a[2] for a in self.calls if a[:2]==['asterisk','-rx']],['pjsip reload','database deltree DEVICE 1w','database get AMPUSER 1/device'])
+        self.assertEqual([a[2] for a in self.calls if a[:2]==['asterisk','-rx']],['pjsip reload','database deltree DEVICE 1w','database get AMPUSER 1/device','core show channels count'])
         self.assertIn('Previous code/config restored and healthy.',output.getvalue())
         self.assertEqual(json.loads(self.state_file.read_text())['version'],'1.0.0')
 

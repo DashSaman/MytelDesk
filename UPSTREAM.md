@@ -131,6 +131,23 @@ the two regressions. The README became a short Persian front page with screensho
 `frontend/package.json` asks for `^26.3.4`. Releases before 26.3.4 carry GHSA-6jcc-5g8w-32mx (moderate),
 which made the repository's `npm audit --omit=dev` step fail on every run.
 
+**2026-12-03 (1.3.0):** five places where the Desk leaves the upstream behaviour. `backend/src/core/extension-auth.ts`
+and `backend/src/api/routes/auth.controller.ts`: an extension signs in with its own SIP secret (the identity provider
+`issabel-extension`); a wrong secret is refused with 401, the operator account is created at the first sign-in, and an
+account with a wider role keeps its own password. `backend/src/services/webrtc-readiness.ts` and
+`backend/src/services/webrtc-sidecar.ts`: an extension whose device is on chan_sip gets the companion endpoint
+`<extension>w` in `/etc/asterisk/pjsip_custom.conf` and never a write to its chan_sip rows; the endpoints the Desk
+writes offer Opus and G.722 first, each only when Asterisk has it, while a WebSocket endpoint that is ready already
+is left as it is. `backend/src/services/dialplan.ts`: no apply of the PBX configuration while a call is up — up to
+45 seconds of waiting, then `pending_apply` with `webrtc.busyLine` and a background apply. `installer/install.py` and
+`installer/host.py`: step 6 hands the SIP WebSocket from chan_sip to PJSIP (the Desk's block in
+`/etc/asterisk/sip_general_custom.conf`, `sip reload` once no call is up, the transport loaded again until chan_sip's
+monitor thread has released the sub-protocol, and `core restart when convenient` when the module had run before in
+that Asterisk), Issabel's apply that ends every run (the recording module's) only once no call is up as well, the
+doctor's `sip_websocket_server` and `chan_sip_jitterbuffer` checks, and the hand-back on removal
+and rollback. `frontend/src/hooks/useWebPhone.ts` keeps the first remote stream at answer, and
+`frontend/src/hooks/useAudioLevels.ts` repaints at most ten times a second.
+
 `frontend/src/lib/webPhone.ts` reports why the microphone could not be obtained (permission refused, no
 device, busy device, or a page without `getUserMedia`), the log line carries the error's name, and
 `frontend/src/hooks/useWebPhone.ts` no longer counts that `Error` status as an active call: the header used

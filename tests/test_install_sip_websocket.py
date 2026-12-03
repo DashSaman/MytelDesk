@@ -382,8 +382,9 @@ class SipWebSocketFlow(unittest.TestCase):
             output = self.run_install()
         self.assertEqual(self.custom.read_bytes(), bytes_of(FOREIGN + BLOCK))
         self.assertEqual(self.block_writes(atomic)[0][0][1:], (bytes_of(FOREIGN + BLOCK), stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid))
-        # Two looks at the module table and one at the sip table; no reload, no load.
-        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        # Two looks at the module table and one at the sip table; no reload, no load. The channel count is the
+        # one look at the line before Issabel's apply at the end of the run.
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT])
         self.assertEqual(self.pbx.reloads, [])
         self.assertEqual((self.pbx.modules, self.pbx.owner, self.pbx.chan_sip_websocket), ({PJSIP + '.so': 'Running', 'chan_sip.so': 'Running'}, 'pjsip', False))
         self.assertEqual(self.sql[-1], (PHONES_SQL, 'fake'))
@@ -405,7 +406,7 @@ class SipWebSocketFlow(unittest.TestCase):
         self.put(FOREIGN + BLOCK); self.pbx.pjsip_serves()
         before, stamp = self.custom.read_bytes(), self.custom.stat().st_mtime_ns
         output = self.run_install()
-        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT])
         self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.custom.stat().st_mtime_ns, stamp)
         # The block answers before the sip table is asked.
         self.assertEqual([sql for sql, _ in self.sql if sql == PHONES_SQL], [])
@@ -416,7 +417,7 @@ class SipWebSocketFlow(unittest.TestCase):
         # Nothing competes for the WebSocket once chan_sip is not loaded: a block would change nothing.
         self.pbx.pjsip_serves(chan_sip=False)
         output = self.run_install()
-        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT])
         self.assertEqual(self.text(), FOREIGN)
         self.assertEqual([sql for sql, _ in self.sql if sql == PHONES_SQL], [])
         self.assertEqual(self.no_websocket_report(output), [])
@@ -439,8 +440,9 @@ class SipWebSocketFlow(unittest.TestCase):
         self.assertEqual(self.custom.read_bytes(), bytes_of(FOREIGN + BLOCK))
         self.assertEqual(self.block_writes(atomic)[0][0][1:], (bytes_of(FOREIGN + BLOCK), stat.S_IMODE(before.st_mode), before.st_uid, before.st_gid))
         # The channel count is read first, then chan_sip was looked at, released the WebSocket, and the transport took it;
-        # the Asterisk it was loaded into is read, and the restart is asked for last.
-        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT, SIP_RELOAD, LOAD, SHOW, UPTIME, RESTART])
+        # the Asterisk it was loaded into is read at the end of the run, after the one look at the line that precedes Issabel's
+        # apply; the restart is asked for last.
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT, SIP_RELOAD, LOAD, SHOW, COUNT, UPTIME, RESTART])
         self.assertEqual(self.pbx.reloads, [FOREIGN + BLOCK])
         self.assertEqual((self.pbx.modules, self.pbx.owner, self.pbx.chan_sip_websocket), ({PJSIP + '.so': 'Running', 'chan_sip.so': 'Running'}, 'pjsip', False))
         # chan_sip's phones were looked for in the table and in its files, through the installer's database access.
@@ -473,7 +475,7 @@ class SipWebSocketFlow(unittest.TestCase):
         with self.written() as atomic:
             output = self.run_install()
         self.assertEqual(self.block_writes(atomic), [])
-        self.assertEqual(self.asterisk()[-7:], [SHOW_CHAN_SIP, COUNT, SIP_RELOAD, LOAD, SHOW, UPTIME, RESTART])
+        self.assertEqual(self.asterisk()[-8:], [SHOW_CHAN_SIP, COUNT, SIP_RELOAD, LOAD, SHOW, COUNT, UPTIME, RESTART])
         self.assertEqual((self.pbx.owner, self.pbx.chan_sip_websocket), ('pjsip', False))
         self.assertIn('PJSIP now serves the SIP WebSocket (chan_sip had it; websocket_enabled=no was already in /etc/asterisk/sip_general_custom.conf)', output.splitlines())
         self.assertEqual(self.state()['sip_websocket'], 'pjsip')
@@ -487,7 +489,7 @@ class SipWebSocketFlow(unittest.TestCase):
         # Three phones: two rows of the table and one line of a file. Nothing changed; the rest of the install went on.
         self.assertIn('WARN: chan_sip WebSocket phones exist (3); the SIP WebSocket was left with chan_sip and the browser phone cannot register until they are moved to PJSIP', output.splitlines())
         self.assertEqual(self.custom.read_bytes(), before)
-        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT])
         self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner, self.pbx.chan_sip_websocket), ('Not Running', 'chan_sip', True))
         self.assertNotIn('sip_websocket', self.state()); self.assertEqual(self.state()['status'], 'ready')
         self.assertNotIn(str(self.custom), [entry['path'] for entry in self.journal()])
@@ -535,7 +537,7 @@ class SipWebSocketFlow(unittest.TestCase):
         output = self.run_install()
         commands = self.asterisk()
         # Two loads declined while the reload was still pending, the third took the sub-protocol; nothing was unloaded.
-        self.assertEqual(commands[commands.index(SIP_RELOAD):], [SIP_RELOAD, LOAD, SHOW, LOAD, SHOW, LOAD, SHOW, UPTIME, RESTART])
+        self.assertEqual(commands[commands.index(SIP_RELOAD):], [SIP_RELOAD, LOAD, SHOW, LOAD, SHOW, LOAD, SHOW, COUNT, UPTIME, RESTART])
         self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner, self.pbx.chan_sip_websocket), ('Running', 'pjsip', False))
         self.assertEqual((mod.time.sleep.call_count, UNLOAD in commands), (2, False))
         self.assertIn('chan_sip released the WebSocket only after its reload had run: the transport was loaded 3 times and runs now.', output.splitlines())
@@ -566,9 +568,24 @@ class SipWebSocketFlow(unittest.TestCase):
     def test_calls_that_do_not_end_do_not_stop_the_hand_over(self):
         self.pbx.chan_sip_serves(); self.pbx.channel_script = [1] * 50
         with mock.patch.object(mod, 'QUIET_LINE_SECONDS', 10): output = self.run_install()
-        self.assertEqual(self.asterisk().count(COUNT), 3)
+        # The hand-over and Issabel's apply each wait their bound: three looks at the line apiece.
+        self.assertEqual(self.asterisk().count(COUNT), 6)
         self.assertIn('WARN: calls were still up after 10 seconds, so chan_sip is reloaded now: a configuration reload does not end a call, but Asterisk opens its SIP socket afresh.', output.splitlines())
+        self.assertIn("WARN: calls were still up after 10 seconds, so the PBX configuration is applied now: Issabel's apply reloads every module, a configuration "
+                      'reload that ends no call, but chan_sip opens its SIP socket afresh.', output.splitlines())
+        self.assertEqual(mod.apply_native_recording.call_count, 1)
         self.assertEqual((self.pbx.owner, self.state()['sip_websocket']), ('pjsip', 'pjsip'))
+
+    def test_the_pbx_configuration_is_not_applied_under_a_live_call(self):
+        # PJSIP serves the WebSocket already, so nothing of the hand-over waits; two calls are up, then one, then none:
+        # Issabel's apply (it reloads every module) comes after the line is free, and the run says how long it waited.
+        self.pbx.pjsip_serves(); self.pbx.channel_script = [2, 1, 0]
+        looks = []
+        mod.apply_native_recording.side_effect = lambda *args: looks.append(self.asterisk().count(COUNT))
+        output = self.run_install()
+        self.assertEqual(looks, [3]); self.assertEqual(mod.time.sleep.call_count, 2)
+        self.assertIn('The PBX configuration was not applied under a call: 10 seconds were spent waiting for a free line.', output.splitlines())
+        self.assertNotIn('WARN', output); self.assertEqual(self.state()['status'], 'ready')
 
     def test_a_failure_after_the_takeover_gives_chan_sip_the_websocket_back(self):
         self.pbx.chan_sip_serves(); before = self.custom.read_bytes()
@@ -597,7 +614,7 @@ class SipWebSocketFlow(unittest.TestCase):
         # before, and the restart is asked for as after a hand-over.
         self.pbx.nothing_serves(); before = self.custom.read_bytes()
         output = self.run_install()
-        self.assertEqual(self.asterisk()[-6:], [SHOW, SHOW_CHAN_SIP, LOAD, SHOW, UPTIME, RESTART])
+        self.assertEqual(self.asterisk()[-7:], [SHOW, SHOW_CHAN_SIP, LOAD, SHOW, COUNT, UPTIME, RESTART])
         self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner), ('Running', 'pjsip'))
         self.assertEqual(self.custom.read_bytes(), before)
         self.assertIn('Loaded the PJSIP WebSocket transport', output.splitlines())
@@ -609,7 +626,7 @@ class SipWebSocketFlow(unittest.TestCase):
         self.pbx.modules = {'chan_sip.so': 'Running'}; self.pbx.owner, self.pbx.chan_sip_websocket = 'chan_sip', True
         output = self.run_install()
         self.assertEqual(self.pbx.owner, 'pjsip')
-        self.assertEqual(self.asterisk()[-3:], [SHOW, UPTIME, UPTIME])
+        self.assertEqual(self.asterisk()[-4:], [SHOW, UPTIME, COUNT, UPTIME])
         self.assertEqual(self.pbx.restarts, 0)
         self.assertIn(PROMISE, output.splitlines())
         # The Asterisk it was loaded into is kept: a later load into the same Asterisk knows the module ran before.
@@ -667,7 +684,7 @@ class SipWebSocketFlow(unittest.TestCase):
         self.upgrade(); output = self.run_install()
         # The transport runs: nothing is reloaded, written or warned; the file was not even touched.
         self.assertEqual(self.custom.read_bytes(), before); self.assertEqual(self.custom.stat().st_mtime_ns, stamp)
-        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP])
+        self.assertEqual(self.asterisk(), ['manager show settings', 'manager reload', SHOW, SHOW_CHAN_SIP, COUNT])
         self.assertNotIn('WARN', output); self.assertNotIn('PJSIP now serves', output)
         self.assertEqual(self.state()['sip_websocket'], 'pjsip')
         # The block is not in the journal of that upgrade: rolling the upgrade back leaves the WebSocket with PJSIP.
@@ -853,7 +870,7 @@ class SipWebSocketFlow(unittest.TestCase):
         self.pbx.modules.pop(PJSIP + '.so'); self.pbx.owner = None
         self.calls.clear(); output = self.run_uninstall()
         self.assertEqual(self.text(), FOREIGN)
-        self.assertEqual(self.asterisk(), [SHOW, 'manager reload'])
+        self.assertEqual(self.asterisk(), [SHOW, COUNT, 'manager reload'])
         self.assertIn("Removed the Desk's chan_sip block from /etc/asterisk/sip_general_custom.conf; the PJSIP WebSocket transport was not running, so nothing was handed back to chan_sip.", output.splitlines())
         self.assertEqual(self.state()['status'], 'removed')
 
@@ -882,7 +899,7 @@ class SipWebSocketFlow(unittest.TestCase):
         self.pbx.pjsip_serves(chan_sip=False); self.run_install(); self.calls.clear()
         output = self.run_uninstall()
         self.assertEqual(self.text(), FOREIGN)
-        self.assertEqual(self.asterisk(), ['manager reload'])
+        self.assertEqual(self.asterisk(), [COUNT, 'manager reload'])
         self.assertNotIn('chan_sip', output); self.assertNotIn('WARN', output)
         self.assertEqual(self.pbx.owner, 'pjsip')
 
@@ -930,7 +947,8 @@ class SipWebSocketFlow(unittest.TestCase):
         self.assertEqual(self.state()['sip_websocket'], 'pjsip')
         self.calls.clear(); self.run_rollback()
         self.assertEqual(self.text(), FOREIGN)
-        self.assertEqual(self.asterisk(), [])
+        # The one console command is the look at the line before Issabel's apply: nothing of the WebSocket was touched.
+        self.assertEqual(self.asterisk(), [COUNT])
         self.assertEqual((self.pbx.modules[PJSIP + '.so'], self.pbx.owner), ('Running', 'pjsip'))
         self.assertNotIn('sip_websocket', self.state()); self.assertEqual(self.state()['version'], '1.2.0')
 
